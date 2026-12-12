@@ -2,12 +2,13 @@
 # shellcheck disable=SC2119,SC2120
 # Telemt Dual-Hop - three VPS / two native MTProxy links
 # TDH_QUEUE_PROTOCOL=1
+# TDH_DIRECT_PROTOCOL=1
 # Supported OS: Debian 13, Ubuntu 22.04 (x86_64, aarch64)
 
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="1.7.10"
+readonly TDH_VERSION="1.8.0"
 readonly TDH_CONFIG_SCHEMA="5"
 readonly TDH_PROTOCOL_VERSION="1.2.1"
 readonly TELEMT_VERSION="3.5.17"
@@ -66,6 +67,12 @@ readonly TDH_API_PORT="19091"
 readonly TDH_AGENT_PORT="19101"
 readonly TDH_TG_DC_IPV4="149.154.175.50,149.154.167.51,149.154.175.100,149.154.167.91,149.154.171.5"
 readonly TDH_TG_DC_PORT="443"
+readonly TDH_DIRECT_UNIT="telemt-dual-hop-direct.service"
+readonly TDH_BBR_KERNEL="6.18.67-x64v1-xanmod1"
+readonly TDH_BBR_DEB="linux-image-${TDH_BBR_KERNEL}_${TDH_BBR_KERNEL}-0~20261206.g3eb5ab7_amd64.deb"
+readonly TDH_BBR_SHA256="972093d0c6f3149adbbed500dc052e59d624acb114c1fcd7296b4e9f235fcbc7"
+readonly TDH_BBR_GUARD=/etc/default/grub.d/99-telemt-kernel.cfg
+readonly TDH_BBR_UNIT=telemt-dual-hop-kernel.service
 
 if [[ -t 1 ]]; then
   readonly C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
@@ -176,11 +183,11 @@ usage() {
   a update                                  检查内置的稳定版锁（可简写为 a u）
   a update --release vX.Y.Z --sha256 SHA256   安装已独立核验摘要的稳定版
   a update-rollback                         恢复上次 a update 前的管理脚本
-  a core-upgrade --maintenance               后端固定版本核心升级（需先排空）
+  a core-upgrade --maintenance               切换到固定官方核心（中转后端需先排空）
   a core-security2 --maintenance             x86_64 切换到 security2.2（需先排空）
   a core-replay1 --maintenance                x86_64 切换到 replay1（需先排空）
   a core-baseline --maintenance              x86_64 切回 balanced2 基线（需先排空）
-  a core-rollback --maintenance              后端核心回滚（配置变更时拒绝）
+  a core-rollback --maintenance              回滚上一次核心事务（配置变更时拒绝）
   a backend-drain 1|2                       入口排空后端的新连接
   a backend-resume 1|2                      入口恢复后端接收新连接
   a entry-health-refresh                    入口迁移至共享健康检查并重载
@@ -192,7 +199,7 @@ usage() {
   a recover                                 启动后端缺失服务并等待就绪
   a recover --restart                       重启后端核心与健康代理（会断开该节点连接）
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
-  a tls-check                               入口两域名普通 TLS 1.3 握手与证书检查
+  a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
   a monitor                                 打开 Telegram VPS 监控菜单
   a monitor install|status|test|doctor|rename|report|weekly|monthly|uninstall
   a queue status                            查看后端实验队列（默认关闭）
@@ -200,12 +207,16 @@ usage() {
                                             开发实验，尚未生产放行；数字仅示例，勿直接照抄
   a queue disable --maintenance              撤销本管理器创建的队列与启动钩子
   sudo bash telemt-dual-hop.sh entry        初始化入口 VPS
+  sudo bash telemt-dual-hop.sh direct [--public-ip IPv4] [--stock-kernel]
+                                            单机新装默认准备 BBRv3，可指定保留原生内核
+  a bbr-status                              查看当前内核和新连接的 BBR 版本
+  a bbr-stock-once                          下次启动一次原生内核
   sudo bash telemt-dual-hop.sh backend1     安装后端 VPS1
   sudo bash telemt-dual-hop.sh backend2     安装后端 VPS2
   sudo bash telemt-dual-hop.sh register     在入口录入后端回执
   sudo bash telemt-dual-hop.sh complete     重试启用已配对入口
   sudo bash telemt-dual-hop.sh status       查看状态
-  sudo bash telemt-dual-hop.sh links        显示两条 MTP 链接
+  sudo bash telemt-dual-hop.sh links        显示 MTP 链接
   sudo bash telemt-dual-hop.sh diagnose     运行诊断
   sudo bash telemt-dual-hop.sh uninstall    卸载本脚本创建的服务
   bash telemt-dual-hop.sh --self-test       本地无特权自检
@@ -328,8 +339,10 @@ check_os() {
 }
 
 install_packages() {
-  local packages=(ca-certificates curl jq python3 openssl wireguard-tools iproute2 iputils-ping
-    netcat-openbsd socat util-linux procps kmod tar gzip)
+  local packages=(ca-certificates curl jq python3 openssl iproute2 util-linux procps kmod tar gzip)
+  if [[ ${1:-} != direct ]]; then
+    packages+=(wireguard-tools iputils-ping netcat-openbsd socat)
+  fi
   if [[ ${1:-} == entry ]]; then
     packages+=(haproxy)
   fi
@@ -424,6 +437,7 @@ activate_manager() {
   local candidate=$1 expected=${2:-} staged checksum backup="" prior_backup="" previous="${TDH_MANAGER}.previous"
   assert_manager_paths
   queue_manager_guard "$candidate"
+  direct_manager_guard "$candidate"
   staged=$(mktemp "${TDH_MANAGER}.update.XXXXXX")
   if ! install -m 0755 "$candidate" "$staged"; then
     rm -f "$staged"
@@ -511,7 +525,7 @@ assert_manager_paths() {
 update_manager() (
   set -Eeuo pipefail
   local tag=$TDH_STABLE_MANAGER_TAG expected=$TDH_STABLE_MANAGER_SHA256
-  local download_dir download_tmp version installed_version size checksum
+  local download_dir download_tmp version installed_version size checksum repository=bababoyi6/ba
   if (( $# != 0 )); then
     [[ $# == 4 && $1 == --release && $3 == --sha256 ]] || \
       die "用法：a update [--release vX.Y.Z --sha256 SHA256]"
@@ -546,7 +560,7 @@ update_manager() (
   if ! (ulimit -f 1024 || exit 1
     curl -q -fL --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 \
       --proto '=https' --proto-redir '=https' --tlsv1.2 \
-      "https://raw.githubusercontent.com/bababoyi6/ba/${tag}/telemt-dual-hop.sh" -o "$download_tmp"); then
+      "https://raw.githubusercontent.com/${repository}/${tag}/telemt-dual-hop.sh" -o "$download_tmp"); then
     die "下载失败；当前版本未作任何修改。"
   fi
   size=$(stat -c '%s' -- "$download_tmp")
@@ -572,6 +586,7 @@ rollback_manager() {
   assert_manager_paths
   [[ -f $previous ]] || die "没有上次 a update 的管理器备份。"
   queue_manager_guard "$previous"
+  direct_manager_guard "$previous"
   [[ $(extract_release_value "$previous" TDH_CONFIG_SCHEMA) == "$TDH_CONFIG_SCHEMA" && \
      $(extract_release_value "$previous" TDH_PROTOCOL_VERSION) == "$TDH_PROTOCOL_VERSION" ]] || die "备份协议不兼容，拒绝回退。"
   if ! BASH_ENV='' bash -n "$previous" || ! BASH_ENV='' timeout 60 bash "$previous" --self-test >/dev/null; then
@@ -589,6 +604,12 @@ rollback_manager() {
   ok "管理器已恢复；服务和集群配置未改动，退出面板后重新输入 a。"
 }
 
+direct_manager_guard() {
+  if [[ $TDH_ROLE == direct ]] || { [[ -f $TDH_STATE ]] && grep -Fxq 'TDH_ROLE=direct' "$TDH_STATE"; }; then
+    grep -Fxq '# TDH_DIRECT_PROTOCOL=1' "$1" || die "目标管理器不支持当前单机直连配置。"
+  fi
+}
+
 init_dirs() {
   local backend_base_mode=0750
   # Routine state saves must not silently migrate an existing legacy node.
@@ -600,7 +621,7 @@ init_dirs() {
   install -d -o root -g root -m 0700 "$TDH_BASE" "$TDH_KEY_DIR"
   # New Telemt opens every configuration ancestor with O_RDONLY|O_DIRECTORY.
   # The dedicated group needs read/search; state and WG keys remain root-only.
-  if [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]]; then
+  if [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 || $TDH_ROLE == direct ]]; then
     install -d -o root -g root -m 0750 "$TDH_CONFIG_DIR" "$TDH_WORK_ROOT"
     if getent group telemt >/dev/null 2>&1; then
       chown root:telemt "$TDH_BASE" "$TDH_CONFIG_DIR" "$TDH_WORK_ROOT"
@@ -614,7 +635,8 @@ assert_fresh_install_paths() {
   local path root=${TDH_BASE%/*} unit
   local -a reserved=("$TDH_BASE" "$TDH_WORK_ROOT" "$(dirname "$TDH_BIN")" "$TDH_MANAGER" "$TDH_SHORTCUT"
     "${root}/sysctl.d/90-telemt-dual-hop.conf" "${root}/modules-load.d/90-telemt-dual-hop.conf")
-  for unit in telemt-dual-hop-haproxy telemt-dual-hop-telemt telemt-dual-hop-health-agent telemt-a telemt-b; do
+  for unit in telemt-dual-hop-haproxy telemt-dual-hop-telemt telemt-dual-hop-health-agent \
+      "${TDH_DIRECT_UNIT%.service}" telemt-a telemt-b; do
     reserved+=("${root}/systemd/system/${unit}.service")
   done
   for unit in tdh1 tdh2 tdh-b1 tdh-b2; do reserved+=("${root}/wireguard/${unit}.conf"); done
@@ -653,11 +675,20 @@ rollback_transaction() {
     safe_remove_tree /usr/local/lib/telemt-dual-hop
     safe_remove_tree "$TDH_WORK_ROOT"
     remove_telemt_account
+  elif [[ $kind == direct ]]; then
+    if ! remove_direct_service; then
+      set -e
+      return 1
+    fi
   elif [[ $kind == entry ]]; then
     systemctl disable --now telemt-dual-hop-haproxy.service >/dev/null 2>&1
     rm -f /etc/systemd/system/telemt-dual-hop-haproxy.service
   fi
-  if declare -F remove_ufw_rules >/dev/null; then remove_ufw_rules; fi
+  if declare -F remove_ufw_rules >/dev/null && ! remove_ufw_rules && [[ $kind == direct ]]; then
+    warn "单机防火墙规则尚未确认清理，已保留状态以便重试。"
+    set -e
+    return 1
+  fi
   rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/modules-load.d/90-telemt-dual-hop.conf
   if declare -F restore_tuning >/dev/null; then restore_tuning; fi
   safe_remove_tree "$TDH_BASE"
@@ -701,13 +732,13 @@ load_state() {
   # The file is created only by save_state from an allow-list.
   # shellcheck disable=SC1090
   source "$TDH_STATE"
-  case $TDH_ROLE in entry|backend1|backend2) ;; *) die "状态文件中的角色无效。" ;; esac
+  case $TDH_ROLE in entry|backend1|backend2|direct) ;; *) die "状态文件中的角色无效。" ;; esac
 }
 
 state_is_current() {
   [[ ${CONFIG_SCHEMA:-} == "$TDH_CONFIG_SCHEMA" && \
      ${PORT_A:-} == "$TDH_PUBLIC_PORT" && \
-     ${PORT_B:-} == "$TDH_PUBLIC_PORT" ]]
+     ( $TDH_ROLE == direct || ${PORT_B:-} == "$TDH_PUBLIC_PORT" ) ]]
 }
 
 require_current_state() {
@@ -1285,11 +1316,11 @@ print("https://t.me/proxy?" + urllib.parse.urlencode({
 PY
 }
 
-# A core restart interrupts this backend's existing TCP sessions. Upgrade one
-# backend at a time after checking the peer and draining from the entry node.
+# A core restart interrupts this node's existing TCP sessions. Drain a dual-hop
+# backend and verify the peer before maintaining it.
 manage_core() {
   local action=$1 acknowledgement=${2:-} target=${3:-official} tmp="" asset expected binary_sha url directory version result=0
-  [[ $acknowledgement == --maintenance ]] || die "请先确认另一个后端正常并在入口排空本后端，按升级文档添加 --maintenance；现有会话可能断开。"
+  [[ $acknowledgement == --maintenance ]] || die "核心维护会断开本机连接，请确认维护窗口并添加 --maintenance。中转后端需先排空并确认备用正常。"
   case "$target" in
     official) ;;
     balanced2|security2.2|replay1) [[ $action == upgrade ]] || die "核心维护目标无效。" ;;
@@ -1300,25 +1331,34 @@ manage_core() {
   fi
   load_state || die "未安装节点。"
   require_current_state
-  [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "核心事务只能在后端运行。"
+  case $TDH_ROLE in
+    direct)
+      [[ $action == upgrade || $action == rollback ]] || die "单机不使用后端健康代理或连接策略迁移。"
+      [[ $target == official || $target == replay1 ]] || die "单机核心维护仅在官方版与 replay1 之间切换。"
+      ;;
+    backend1|backend2) ;;
+    *) die "核心维护适用于中转后端或单机直连。" ;;
+  esac
   if [[ $action == upgrade || $action == *-connect ]]; then
     telemt_binary_is_expected || die "现有核心身份未知；拒绝自动维护。"
   fi
   install -d -m 0700 "${TDH_BASE}/core-upgrade"
   local args=("$action" --binary "$TDH_BIN" --directory "${TDH_BASE}/core-upgrade"
     --config "${TDH_CONFIG_DIR}/telemt.toml" --work "${TDH_WORK_ROOT}/telemt"
-    --token-file "${TDH_CONFIG_DIR}/api.token" --bind "$LOCAL_WG_IP" --protect "$TDH_STATE"
-    --protect "$TDH_CONFIG_DIR" --protect "$TDH_KEY_DIR"
-    --protect "/etc/wireguard/${WG_INTERFACE}.conf"
-    --protect /etc/systemd/system/telemt-dual-hop-telemt.service
-    --protect /etc/systemd/system/telemt-dual-hop-health-agent.service)
-  for directory in /etc/systemd/system/telemt-dual-hop-{telemt,health-agent}.service.d \
-      /run/systemd/system/telemt-dual-hop-{telemt,health-agent}.service.d \
-      "$(dirname "$TDH_BIN")/core-source-notice"; do
-    [[ ! -e $directory && ! -L $directory ]] || args+=(--protect "$directory")
-  done
-  for directory in "${TDH_BASE}/queue/policy.json" \
-      "/etc/systemd/system/wg-quick@${WG_INTERFACE}.service.d/90-telemt-queue.conf"; do
+    --token-file "${TDH_CONFIG_DIR}/api.token" --protect "$TDH_STATE" --protect "$TDH_CONFIG_DIR")
+  local optional_paths=("$(dirname "$TDH_BIN")/core-source-notice")
+  if [[ $TDH_ROLE == direct ]]; then
+    args+=(--direct --protect "/etc/systemd/system/$TDH_DIRECT_UNIT")
+    optional_paths+=("/etc/systemd/system/$TDH_DIRECT_UNIT.d" "/run/systemd/system/$TDH_DIRECT_UNIT.d")
+  else
+    args+=(--bind "$LOCAL_WG_IP" --protect "$TDH_KEY_DIR" --protect "/etc/wireguard/${WG_INTERFACE}.conf"
+      --protect /etc/systemd/system/telemt-dual-hop-telemt.service
+      --protect /etc/systemd/system/telemt-dual-hop-health-agent.service)
+    optional_paths+=(/etc/systemd/system/telemt-dual-hop-{telemt,health-agent}.service.d
+      /run/systemd/system/telemt-dual-hop-{telemt,health-agent}.service.d "${TDH_BASE}/queue/policy.json"
+      "/etc/systemd/system/wg-quick@${WG_INTERFACE}.service.d/90-telemt-queue.conf")
+  fi
+  for directory in "${optional_paths[@]}"; do
     [[ ! -e $directory && ! -L $directory ]] || args+=(--protect "$directory")
   done
   if [[ $action == upgrade ]]; then
@@ -1750,7 +1790,7 @@ class CoreTransaction:
                 self.save(value["prior"])
             return "recovered"
 
-"""Pinned backend-only upgrade adapter for CoreTransaction.
+"""Pinned Telemt service upgrade adapter for CoreTransaction.
 
 Core replacement preserves the managed schema-5 configuration byte-for-byte.
 A separate explicit connect-policy transaction edits three managed defaults only.
@@ -1868,14 +1908,22 @@ class BackendService:
         result = subprocess.run([str(binary), 'healthcheck', '--mode', 'ready', str(self.config)],
                                 cwd=self.work, capture_output=True, timeout=12, **self.identity)
         if result.returncode:
-            raise CoreError('candidate rejects old config or current backend is not ready')
+            raise CoreError('candidate rejects old config or current service is not ready')
 
-    def running_binary_matches(self):
+    def running_binary_matches(self, *, verify_api=False):
         result = subprocess.run(['systemctl', 'show', self.unit,
                                  '--property=MainPID', '--value'], capture_output=True, text=True, timeout=5, check=True)
         pid = result.stdout.strip()
         if not pid.isdecimal() or int(pid) <= 0:
             return False
+        if verify_api:
+            listeners = subprocess.run(
+                ['ss', '-H', '-ltnp', f'sport = :{self.api_port}'],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout.splitlines()
+            if (len(listeners) != 1 or f'pid={pid},' not in listeners[0]
+                    or listeners[0].split()[3:4] != [f'127.0.0.1:{self.api_port}']):
+                return False
         try:
             return digest(Path('/proc')/pid/'exe') == digest(self.binary)
         except OSError:
@@ -1897,6 +1945,9 @@ class BackendService:
         while time.monotonic() < deadline:
             connection = http.client.HTTPConnection('127.0.0.1', self.api_port, timeout=2)
             try:
+                if not self.running_binary_matches(verify_api=True):
+                    time.sleep(1)
+                    continue
                 connection.request('GET', '/v1/health/ready', headers={'Authorization': 'Bearer '+token})
                 response = connection.getresponse()
                 raw = response.read(16385)
@@ -1905,7 +1956,7 @@ class BackendService:
                         and isinstance(data.get('data'), dict) and data['data'].get('ready') is True
                         and self.running_binary_matches()):
                     return True
-            except (OSError, ValueError):
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
                 pass
             finally:
                 connection.close()
@@ -2221,16 +2272,21 @@ def main():
     parser.add_argument('--version')
     parser.add_argument('--audited',action='store_true')
     parser.add_argument('--bind')
+    parser.add_argument('--direct', action='store_true')
     args = parser.parse_args()
     if args.audited and args.action!='upgrade':
         parser.error('audited package validation is only available for upgrade')
+    if args.direct and args.action not in ('upgrade', 'rollback'):
+        parser.error('standalone service supports core upgrade and rollback only')
     if os.geteuid() != 0:
         raise CoreError('root required')
     if args.action in ('refresh-health', 'rollback-health'):
         result = refresh_health(Path(args.directory).parent, args.bind, args.action == 'rollback-health')
         print('健康代理事务结果：'+result)
         return
-    service = BackendService(args.binary, args.config, args.work, args.token_file, migrate_access=True)
+    service = BackendService(args.binary, args.config, args.work, args.token_file,
+                             unit=('telemt-dual-hop-direct.service' if args.direct else 'telemt-dual-hop-telemt.service'),
+                             migrate_access=not args.direct)
     if args.action in ('refresh-connect','rollback-connect'):
         print('连接策略事务结果：'+refresh_connect_policy(Path(args.directory).parent,service,args.action=='rollback-connect'))
         return
@@ -2537,6 +2593,13 @@ recover_backend() {
   fi
   load_state || die "未安装节点。"
   require_current_state
+  if [[ $TDH_ROLE == direct ]]; then
+    telemt_binary_is_expected || die "单机核心身份校验失败，已取消服务操作。"
+    if [[ $action == restart ]]; then warn "正在重启单机 Telemt，已有连接会断开。"; fi
+    systemctl "$action" "$TDH_DIRECT_UNIT" || die "单机服务操作失败，请运行 a diagnose。"
+    diagnose --wait-direct
+    return
+  fi
   [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "此命令仅用于后端。"
   if [[ $action == restart ]]; then
     warn "正在重启本后端核心，已有连接会断开。"
@@ -3229,6 +3292,19 @@ remove_telemt_account() {
 write_telemt_config() {
   local bind_ip=$1 bind_port=$2 api_port=$3 public_port=$4
   local config="${TDH_CONFIG_DIR}/telemt.toml" work="${TDH_WORK_ROOT}/telemt" tmp
+  local proxy_settings='proxy_protocol = false' extra_domain="" extra_user=""
+  local mask_settings="mask_dynamic = false
+mask_host = \"${TDH_DOMAIN_A}\"
+unknown_sni_action = \"reject_handshake\""
+  if [[ $TDH_ROLE != direct ]]; then
+    proxy_settings="proxy_protocol = true
+proxy_protocol_header_timeout_ms = 500
+proxy_protocol_trusted_cidrs = [\"${ENTRY_WG_IP}/32\"]"
+    extra_domain=$'\n'"tls_domains = [\"${TDH_DOMAIN_B}\"]"
+    extra_user=$'\n'"line_b = \"${SECRET_B}\""
+    mask_settings='mask_dynamic = true
+unknown_sni_action = "mask"'
+  fi
   validate_connection_limit "${BACKEND_MAX_CONNECTIONS:-}" || die "后端容量上限无效。"
   validate_direct_buffer_budget "${BACKEND_BUFFER_BUDGET_BYTES:-}" || die "Direct-DC 缓冲预算无效。"
   install -d -o telemt -g telemt -m 0750 "$work" "${work}/tlsfront"
@@ -3259,9 +3335,7 @@ public_port = ${public_port}
 port = ${bind_port}
 max_connections = ${BACKEND_MAX_CONNECTIONS}
 listen_backlog = 4096
-proxy_protocol = true
-proxy_protocol_header_timeout_ms = 500
-proxy_protocol_trusted_cidrs = ["${ENTRY_WG_IP}/32"]
+${proxy_settings}
 
 [server.conntrack_control]
 inline_conntrack_control = false
@@ -3284,18 +3358,15 @@ ipv6 = false
 prefer = 4
 
 [censorship]
-tls_domain = "${TDH_DOMAIN_A}"
-tls_domains = ["${TDH_DOMAIN_B}"]
+tls_domain = "${TDH_DOMAIN_A}"${extra_domain}
 mask = true
 mask_port = 443
-mask_dynamic = true
-unknown_sni_action = "mask"
+${mask_settings}
 tls_emulation = true
 tls_front_dir = "tlsfront"
 
 [access.users]
-line_a = "${SECRET_A}"
-line_b = "${SECRET_B}"
+line_a = "${SECRET_A}"${extra_user}
 
 [[upstreams]]
 type = "direct"
@@ -3308,14 +3379,24 @@ EOF
 }
 
 write_telemt_unit() {
-  local interface=$1
+  local interface=${1:-} unit=telemt-dual-hop-telemt.service description='Telemt Dual-Hop backend'
+  local network_order=network-online.target capability="" requirement=""
+  local restart_policy='RestartSec=5s'
   local config="${TDH_CONFIG_DIR}/telemt.toml" work="${TDH_WORK_ROOT}/telemt"
-  cat >/etc/systemd/system/telemt-dual-hop-telemt.service <<EOF
+  if [[ $TDH_ROLE == direct ]]; then
+    unit=$TDH_DIRECT_UNIT description='Telemt standalone MTProxy' capability=CAP_NET_BIND_SERVICE
+    restart_policy='RestartSec=1s
+RestartSteps=4
+RestartMaxDelaySec=15s'
+  else
+    network_order+=" wg-quick@${interface}.service"
+    requirement=$'\n'"Requires=wg-quick@${interface}.service"
+  fi
+  cat >"/etc/systemd/system/${unit}" <<EOF
 [Unit]
-Description=Telemt Dual-Hop backend
+Description=${description}
 Wants=network-online.target
-After=network-online.target wg-quick@${interface}.service
-Requires=wg-quick@${interface}.service
+After=${network_order}${requirement}
 StartLimitIntervalSec=0
 
 [Service]
@@ -3325,14 +3406,14 @@ Group=telemt
 WorkingDirectory=${work}
 ExecStart=${TDH_BIN} ${config}
 Restart=always
-RestartSec=5s
+${restart_policy}
 UMask=0077
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200
 LimitNOFILE=262144
 NoNewPrivileges=true
-CapabilityBoundingSet=
-AmbientCapabilities=
+CapabilityBoundingSet=${capability}
+AmbientCapabilities=${capability}
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
@@ -3348,7 +3429,7 @@ ReadWritePaths=${work}
 [Install]
 WantedBy=multi-user.target
 EOF
-  chmod 0644 /etc/systemd/system/telemt-dual-hop-telemt.service
+  chmod 0644 "/etc/systemd/system/${unit}"
 }
 
 write_health_agent() {
@@ -3674,6 +3755,24 @@ open_firewall_entry() {
   save_state
 }
 
+open_firewall_direct() {
+  local status
+  status=$(read_ufw_status) || die "无法读取 UFW 状态，单机部署已停止。"
+  [[ -n $status ]] || return 0
+  case $(ufw_inbound_action "$status" "$PORT_A/tcp" "Anywhere") in
+    ALLOW) return 0 ;;
+    '') ;;
+    *) die "UFW 已为 TCP $PORT_A 设置其他入站动作，请先确认规则。" ;;
+  esac
+  if [[ $(ufw_inbound_action "$status" "$PORT_A/tcp") == ALLOW ]]; then return 0; fi
+  # Record cleanup intent before touching UFW. Rollback checks the current rule
+  # still carries the exact project comment before attempting removal.
+  UFW_ADDED_A=1
+  save_state
+  ufw allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop direct' >/dev/null || \
+    die "无法添加单机 TCP $PORT_A 放行规则。"
+}
+
 open_firewall_backend() {
   local status port destination
   status=$(read_ufw_status) || die "无法读取 UFW 状态，后端部署已停止。"
@@ -3709,12 +3808,16 @@ tuning_is_active() {
 }
 
 check_tuning_support() {
-  modprobe sch_fq >/dev/null 2>&1 || \
-    die "当前内核缺少 fq 支持（可能为裁剪内核或缺少匹配模块）；请确认内核功能后重试。"
-  modprobe tcp_bbr >/dev/null 2>&1 || \
-    die "当前内核缺少 BBR 支持（可能为裁剪内核或缺少匹配模块）；请确认内核功能后重试。"
-  sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || \
-    die "当前内核未提供 BBR；安装已停止，请先确认内核功能。"
+  local missing=""
+  if ! modprobe sch_fq >/dev/null 2>&1; then
+    missing=fq
+  elif ! modprobe tcp_bbr >/dev/null 2>&1 || \
+       ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    missing=BBR
+  fi
+  [[ -n $missing ]] || return 0
+  if [[ ${1:-} == optional ]]; then return 1; fi
+  die "当前内核缺少 $missing 支持；请确认当前内核及匹配的模块后重试。"
 }
 
 apply_tuning() {
@@ -3912,20 +4015,67 @@ EOF
   chmod 0644 /etc/systemd/system/telemt-dual-hop-haproxy.service
 }
 
-query_telemt_link() {
-  local api_port=$1 username=$2 domain=$3 domain_hex escaped_token
+direct_api_is_owned() {
+  local pid
+  pid=$(timeout 2 systemctl show "$TDH_DIRECT_UNIT" --property=MainPID --value) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $TDH_BIN ]] || return 1
+  ss -H -ltnp "sport = :$TDH_API_PORT" 2>/dev/null | \
+    awk -v addr="127.0.0.1:$TDH_API_PORT" -v owner="pid=$pid," '
+      $4 == addr && index($0, owner) {found++}
+      END {exit !(NR == 1 && found == 1)}
+    '
+}
+
+query_telemt_api() {
+  local api_port=$1 endpoint=$2 budget=${3:-5} escaped_token
   validate_port "$api_port" || return 1
+  if [[ $TDH_ROLE == direct ]]; then
+    [[ $api_port == "$TDH_API_PORT" && $API_TOKEN =~ ^[a-f0-9]{64}$ ]] || return 1
+    local started=$SECONDS
+    direct_api_is_owned || return 1
+    budget=$((budget - (SECONDS - started)))
+    (( budget > 0 )) || return 1
+  fi
   [[ $API_TOKEN != *[$'\r\n']* ]] || return 1
   escaped_token=${API_TOKEN//\\/\\\\}
   escaped_token=${escaped_token//\"/\\\"}
-  domain_hex=$(printf '%s' "$domain" | od -An -tx1 | tr -d ' \n')
   # Loopback credentials must never inherit proxies, .curlrc or appear in argv.
   {
     if [[ -n $API_TOKEN ]]; then printf 'header = "Authorization: Bearer %s"\n' "$escaped_token"; fi
-  } | curl -q --noproxy '*' --config - -fsS --connect-timeout 2 --max-time 5 \
-      "http://127.0.0.1:${api_port}/v1/users" | \
+  } | curl -q --noproxy '*' --config - -fsS --connect-timeout 2 --max-time "$budget" \
+      "http://127.0.0.1:${api_port}${endpoint}"
+}
+
+query_telemt_link() {
+  local api_port=$1 username=$2 domain=$3 domain_hex
+  domain_hex=$(printf '%s' "$domain" | od -An -tx1 | tr -d ' \n')
+  query_telemt_api "$api_port" /v1/users "${4:-5}" | \
     jq -er --arg username "$username" --arg suffix "$domain_hex" \
       'first(.data[] | select(.username == $username) | .links.tls[]? | select(ascii_downcase | endswith($suffix)))'
+}
+
+direct_api_is_ready() {
+  query_telemt_api "$TDH_API_PORT" /v1/health/ready "${1:-5}" | \
+    jq -e '.ok == true and .data.ready == true' >/dev/null
+}
+
+wait_for_direct_ready() {
+  local deadline=$((SECONDS + ${1:-60})) remaining link
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if (( remaining > 5 )); then remaining=5; fi
+    if direct_api_is_ready "$remaining" 2>/dev/null; then
+      remaining=$((deadline - SECONDS))
+      (( remaining > 0 )) || break
+      if (( remaining > 5 )); then remaining=5; fi
+      if link=$(query_telemt_link "$TDH_API_PORT" line_a "$TDH_DOMAIN_A" "$remaining" 2>/dev/null) &&
+         [[ -n $link ]]; then
+        printf '%s\n' "$link"
+        return 0
+      fi
+    fi
+    if (( SECONDS < deadline )); then sleep 1; fi
+  done
+  return 1
 }
 
 wait_for_link() {
@@ -3941,6 +4091,251 @@ wait_for_link() {
 
 join_core_version_is_compatible() {
   [[ $1 == "$TELEMT_VERSION" || $1 == "$TELEMT_PREVIOUS_VERSION" ]]
+}
+
+bbr_socket_version() {
+  # TCP_CC_INFO returns the running socket's congestion-control diagnostics.
+  timeout 3 python3 - <<'PY'
+import socket
+with socket.socket() as listener, socket.socket() as client:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    client.settimeout(1)
+    client.connect(listener.getsockname())
+    with listener.accept()[0] as peer:
+        algorithm = client.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16).split(b"\0")[0]
+        if algorithm not in (b"bbr", b"bbr2", b"bbr3"):
+            print("unknown")
+        else:
+            info = client.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_CC_INFO", 26), 128)
+            if len(info) == 20 and algorithm == b"bbr":
+                print(1)
+            elif len(info) >= 52 and info[39] in (2, 3):
+                print(info[39])
+            else:
+                print("unknown")
+PY
+}
+
+show_bbr_status() {
+  local version
+  version=$(bbr_socket_version 2>/dev/null) || version=unknown
+  printf '内核 %s，TCP 默认算法 %s，回环新连接 BBR 版本 %s\n' \
+    "$(uname -r)" "$(sysctl -n net.ipv4.tcp_congestion_control)" "$version"
+  if [[ -f $TDH_BBR_GUARD ]]; then
+    info "原生内核仍是回退项。下次启动项请查看 grub-editenv list。"
+  fi
+}
+
+grub_kernel_entry() {
+  python3 - "$1" <<'PY'
+from pathlib import Path
+import re, sys
+release = sys.argv[1]
+if not re.fullmatch(r'[a-zA-Z0-9.+_-]+', release):
+    raise SystemExit(1)
+cfg = Path('/boot/grub/grub.cfg').read_text()
+menus = re.findall(r"'(gnulinux-advanced-[A-Za-z0-9_-]+)'", cfg)
+items = re.findall(r"'(gnulinux-" + re.escape(release) + r"-advanced-[A-Za-z0-9_-]+)'", cfg)
+if len(menus) != 1 or len(items) != 1:
+    raise SystemExit(1)
+print(menus[0] + '>' + items[0])
+PY
+}
+
+boot_stock_once() {
+  local release entry env
+  load_state && [[ $TDH_ROLE == direct && -f $TDH_BASE/stock-kernel ]] || die "没有单机原生内核记录。"
+  read -r release <"$TDH_BASE/stock-kernel"
+  [[ $release == 6.12.*-amd64 && -s /boot/vmlinuz-$release && -s /boot/initrd.img-$release ]] || die "原生内核已变更，请核对 GRUB。"
+  entry=$(grub_kernel_entry "$release") || die "未找到唯一的原生内核启动项。"
+  env=$(grub-editenv list) || die "无法读取 GRUB。"
+  if grep -q '^next_entry=.' <<<"$env"; then
+    [[ -f $TDH_BBR_GUARD && $env == *"next_entry=$(grub_kernel_entry "$TDH_BBR_KERNEL")"* ]] || die "已有其他待启动项。"
+  fi
+  grub-reboot "$entry"
+  ok "下次开机将启动原生内核 $release 一次。"
+}
+
+confirm_direct_kernel() {
+  load_state && [[ $TDH_ROLE == direct && $(uname -r) == "$TDH_BBR_KERNEL" ]] || return 1
+  local release entry
+  read -r release <"$TDH_BASE/stock-kernel"
+  entry=$(grub_kernel_entry "$release") || return 1
+  [[ $(cat "$TDH_BBR_GUARD") == "GRUB_DEFAULT='$entry'" ]] || return 1
+  [[ $(bbr_socket_version) == 3 ]] && tuning_is_active || return 1
+  diagnose --wait-direct >/dev/null || return 1
+  # Only a verified boot can release the temporary stock default.
+  mv -T "$TDH_BBR_GUARD" "$TDH_BBR_GUARD.confirming"
+  if ! update-grub || ! awk -v kernel="/vmlinuz-$TDH_BBR_KERNEL" '
+      $1 == "linux" {found = index($2, kernel) > 0; exit}
+      END {exit !found}' /boot/grub/grub.cfg; then
+    mv -T "$TDH_BBR_GUARD.confirming" "$TDH_BBR_GUARD"
+    update-grub || true
+    return 1
+  fi
+  rm -f -- "$TDH_BBR_GUARD.confirming"
+  systemctl disable "$TDH_BBR_UNIT"
+  rm -f -- "/etc/systemd/system/$TDH_BBR_UNIT"
+  systemctl daemon-reload
+}
+
+prepare_direct_kernel() (
+  local release boot_entry test_entry env tmp source secure_boot downloaded=0
+  release=$(uname -r)
+  if [[ $(bbr_socket_version 2>/dev/null) == 3 ]]; then ok "新连接已使用 BBRv3。"; return 0; fi
+  if [[ $release != 6.12.*-amd64 || ! -s /boot/vmlinuz-$release || ! -s /boot/initrd.img-$release ||
+        ! -f /boot/grub/grub.cfg || ! -x $TDH_MANAGER ||
+        -e /boot/vmlinuz-$TDH_BBR_KERNEL || -d /var/lib/dkms && -n $(ls -A /var/lib/dkms 2>/dev/null) ]]; then
+    warn "当前内核、引导或驱动环境不符合单机换核条件，继续使用当前内核。"
+    return 0
+  fi
+  case $(systemd-detect-virt --vm) in kvm|qemu) ;; *) warn "仅在 KVM/QEMU 上准备 BBRv3，继续使用当前内核。"; return 0 ;; esac
+  if systemd-detect-virt --container --quiet; then return 0; fi
+  if [[ -d /sys/firmware/efi ]]; then
+    secure_boot=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+    od -An -tu1 -v "$secure_boot" 2>/dev/null | awk 'NR==1 && NF==5 && $5==0 {ok=1} END {exit !(NR==1 && ok)}' || {
+      warn "无法确认 Secure Boot 已关闭，继续使用当前内核。"; return 0;
+    }
+  fi
+  [[ $(findmnt -n -o FSTYPE -T /boot/grub) == ext4 ]] || { warn "GRUB 分区类型不支持试启动。"; return 1; }
+  [[ $(df -Pk /boot | awk 'END {print $4}') -ge 307200 && $(df -Pk / | awk 'END {print $4}') -ge 1200000 ]] || return 1
+  [[ ! -e $TDH_BBR_GUARD && ! -L $TDH_BBR_GUARD && ! -e $TDH_BBR_GUARD.confirming &&
+     ! -e /etc/systemd/system/$TDH_BBR_UNIT && ! -L /etc/systemd/system/$TDH_BBR_UNIT ]] || return 1
+  tuning_is_active && grep -Eq '^[[:space:]]*set default="0"[[:space:]]*$' /boot/grub/grub.cfg || {
+    warn "BBR/fq 或 GRUB 默认项不符合试启动要求。"; return 1;
+  }
+  env=$(grub-editenv list) || return 1
+  if grep -Eq '^(next_entry|saved_entry)=.' <<<"$env"; then warn "已有 GRUB 启动选择，保留当前设置。"; return 0; fi
+  boot_entry=$(grub_kernel_entry "$release") || return 1
+  info "准备已锁定的 XanMod LTS BBRv3 内核，保留 $release。请在安装完成后自行安排重启。"
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -f -- "$tmp/$TDH_BBR_DEB"; rmdir -- "$tmp"' EXIT
+  for source in "https://downloads.sourceforge.net/project/xanmod/releases/lts/6.18.67-xanmod1/$TDH_BBR_KERNEL" \
+                "https://deb.xanmod.org/pool/main/l/linux-upstream"; do
+    if curl -q -fsSL --max-redirs 6 --connect-timeout 10 --max-time 150 --max-filesize 150000000 \
+        --proto '=https' --proto-redir '=https' "$source/$TDH_BBR_DEB" -o "$tmp/$TDH_BBR_DEB"; then
+      downloaded=1
+      break
+    fi
+  done
+  (( downloaded )) || return 1
+  printf '%s  %s\n' "$TDH_BBR_SHA256" "$tmp/$TDH_BBR_DEB" | sha256sum -c - >/dev/null || return 1
+  mkdir -p /etc/default/grub.d || return 1
+  trusted_local_directory /etc/default/grub.d || return 1
+  printf '%s\n' "$release" >"$TDH_BASE/stock-kernel" || return 1
+  printf "GRUB_DEFAULT='%s'\n" "$boot_entry" >"$TDH_BBR_GUARD" || return 1
+  if ! apt_get_with_lock_wait install -y --no-install-recommends --no-remove "$tmp/$TDH_BBR_DEB"; then
+    if [[ ! -e /boot/vmlinuz-$TDH_BBR_KERNEL ]]; then
+      rm -f -- "$TDH_BBR_GUARD" "$TDH_BASE/stock-kernel"
+    fi
+    return 1
+  fi
+  [[ -s /boot/initrd.img-$TDH_BBR_KERNEL && -s /boot/vmlinuz-$TDH_BBR_KERNEL ]] || return 1
+  grep -Fq "set default=\"$boot_entry\"" /boot/grub/grub.cfg || return 1
+  test_entry=$(grub_kernel_entry "$TDH_BBR_KERNEL") || return 1
+  cat >"/etc/systemd/system/$TDH_BBR_UNIT" <<EOF || return 1
+[Unit]
+Description=Confirm Telemt standalone BBRv3 trial boot
+ConditionKernelVersion=$TDH_BBR_KERNEL
+ConditionPathExists=$TDH_BBR_GUARD
+After=$TDH_DIRECT_UNIT
+Wants=$TDH_DIRECT_UNIT
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+ExecStart=$TDH_MANAGER --confirm-bbr
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "/etc/systemd/system/$TDH_BBR_UNIT" || return 1
+  systemctl daemon-reload && systemctl enable "$TDH_BBR_UNIT" || return 1
+  grub-reboot "$test_entry" || return 1
+  grub-editenv list | grep -Fxq "next_entry=$test_entry" || return 1
+  ok "已安排下次开机试用 BBRv3。通过诊断后设为默认。重启后运行 a bbr-status 核实。"
+)
+
+install_direct() {
+  local ID VERSION_ID public_ip="" stock_kernel=0
+  while (( $# )); do
+    case $1 in
+      --public-ip)
+        [[ $# -ge 2 && -z $public_ip ]] && validate_public_ipv4 "$2" || die "请指定一个有效的公网 IPv4。"
+        public_ip=$2
+        shift 2 ;;
+      --stock-kernel) stock_kernel=1; shift ;;
+      *) die "用法：a direct [--public-ip IPv4] [--stock-kernel]" ;;
+    esac
+  done
+  if [[ -f $TDH_STATE ]]; then
+    load_state || die "本机状态文件异常。"
+    [[ $TDH_ROLE == direct ]] || die "本机已初始化为 $TDH_ROLE，请使用现有管理菜单。"
+    require_current_state
+    [[ -n $LINK_A ]] || die "发现未完成的单机安装，请通过管理菜单卸载该节点后重试。"
+    [[ -z $public_ip || $public_ip == "$ENTRY_PUBLIC_IP" ]] || die "单机已使用另一个公网 IPv4。"
+    install_self
+    show_status
+    show_links
+    return
+  fi
+  assert_fresh_install_paths
+  # shellcheck disable=SC1091
+  source /etc/os-release
+  [[ $ID == debian && $VERSION_ID == 13 && $(uname -m) == x86_64 ]] || \
+    die "单机直连目前支持 Debian 13 x86_64。"
+  local port
+  if command -v ss >/dev/null; then
+    for port in "$TDH_PUBLIC_PORT" "$TDH_API_PORT"; do
+      port_is_free_tcp "$port" || die "TCP $port 已被占用。"
+    done
+  fi
+  install_packages direct
+  for port in "$TDH_PUBLIC_PORT" "$TDH_API_PORT"; do
+    port_is_free_tcp "$port" || die "TCP $port 已被占用。"
+  done
+  ENTRY_PUBLIC_IP=$public_ip
+  if [[ -z $ENTRY_PUBLIC_IP ]]; then select_public_ipv4 ENTRY_PUBLIC_IP "单机 VPS 公网 IPv4"; fi
+  validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "单机 VPS 必须有可路由的公网 IPv4。"
+  check_front_domain "$TDH_DOMAIN_A"
+  BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
+  BACKEND_BUFFER_BUDGET_BYTES=$(calculate_direct_buffer_budget) || die "无法计算 Direct-DC 缓冲预算。"
+  TDH_ROLE=direct CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION PORT_A=$TDH_PUBLIC_PORT
+  SECRET_A=$(rand_hex 16)
+  API_TOKEN=$(rand_hex 32)
+  TX_ACTIVE=1 TX_KIND=direct TX_OWNER_PID=$BASHPID
+  save_state
+  ensure_telemt_user
+  download_telemt
+  write_telemt_config 0.0.0.0 "$PORT_A" "$TDH_API_PORT" "$PORT_A"
+  printf '%s\n' "$API_TOKEN" | write_private_file "${TDH_CONFIG_DIR}/api.token" 0600
+  write_telemt_unit
+  if check_tuning_support optional; then
+    apply_tuning
+  else
+    warn "当前内核未提供 BBR/fq，单机服务使用现有 TCP 设置。"
+  fi
+  systemctl daemon-reload
+  systemctl enable --now "$TDH_DIRECT_UNIT"
+  local link
+  link=$(wait_for_direct_ready) || die "单机 Telemt 在 60 秒内未就绪。"
+  LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || \
+    die "单机链接校验失败。"
+  tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" && tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT" || \
+    die "单机服务监听范围异常。"
+  verify_front_tls 127.0.0.1 "$PORT_A" "$TDH_DOMAIN_A" || die "单机普通 TLS 回落验证失败。"
+  open_firewall_direct
+  save_state
+  install_self
+  TX_ACTIVE=0 TX_KIND=""
+  ok "单机直连安装完成。"
+  printf '%s\n' "$LINK_A"
+  if (( ! stock_kernel )); then
+    if ! prepare_direct_kernel; then
+      warn "BBRv3 内核准备未完成，当前单机服务可用。请检查上面的提示及 a bbr-status。"
+    fi
+  fi
 }
 
 install_backend() {
@@ -4247,6 +4642,13 @@ complete_entry() {
 
 show_links() {
   load_state || die "尚未安装。"
+  if [[ $TDH_ROLE == direct ]]; then
+    require_current_state
+    [[ -n $LINK_A ]] || die "单机链接尚未生成。"
+    title "单机直连（TCP $PORT_A）"
+    printf '%s\n' "$LINK_A"
+    return
+  fi
   [[ $TDH_ROLE == entry ]] || die "连接链接只在入口显示。"
   [[ -n $LINK_A && -n $LINK_B ]] || die "两个后端尚未完成配对。"
   if state_is_current; then
@@ -4289,7 +4691,11 @@ status_backend() {
   if validate_direct_buffer_budget "${BACKEND_BUFFER_BUDGET_BYTES:-}"; then
     printf 'Direct-DC 缓冲预算：%s MiB\n' "$(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 ))"
   fi
-  for unit in "wg-quick@${WG_INTERFACE}.service" telemt-dual-hop-telemt.service telemt-dual-hop-health-agent.service; do
+  local -a units=("$TDH_DIRECT_UNIT")
+  if [[ $TDH_ROLE != direct ]]; then
+    units=("wg-quick@${WG_INTERFACE}.service" telemt-dual-hop-telemt.service telemt-dual-hop-health-agent.service)
+  fi
+  for unit in "${units[@]}"; do
     if systemctl is-active --quiet "$unit"; then ok "$unit 正常"; else warn "$unit 异常"; fi
   done
 }
@@ -4326,6 +4732,23 @@ diagnose() {
     if health_agent_is_up 10.77.2.2 "$TDH_AGENT_PORT"; then ok "VPS2 双线路 Telemt 就绪"; else warn "VPS2 Telemt 未就绪"; ((failures+=1)); fi
     if haproxy_all_telemt_up; then ok "HAProxy 四条逻辑主备路径"; else warn "HAProxy 主备路径状态"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "双 SNI 公网端口 $PORT_A 只监听 IPv4"; else warn "入口端口 $PORT_A 的监听范围异常"; ((failures+=1)); fi
+  elif [[ $TDH_ROLE == direct ]]; then
+    local link="" readiness_budget=5
+    if [[ ${1:-} == --wait-direct ]]; then readiness_budget=60; fi
+    # Use a single successful readiness/link sample, including during recovery.
+    # A second immediate read can race the new process's startup transition.
+    if ! link=$(wait_for_direct_ready "$readiness_budget"); then link=""; fi
+    if systemctl is-active --quiet "$TDH_DIRECT_UNIT"; then ok "$TDH_DIRECT_UNIT"; else warn "$TDH_DIRECT_UNIT"; ((failures+=1)); fi
+    if [[ -n $PREV_SOMAX ]] && ! tuning_is_active; then warn "BBR/fq 默认值异常"; ((failures+=1)); fi
+    if telemt_binary_is_expected; then ok "Telemt 二进制身份通过"; else warn "Telemt 二进制身份异常"; ((failures+=1)); fi
+    if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "公网 TCP $PORT_A 只监听 IPv4"; else warn "公网监听范围异常"; ((failures+=1)); fi
+    if tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT"; then ok "Telemt API 只监听回环地址"; else warn "Telemt API 监听范围异常"; ((failures+=1)); fi
+    if [[ -n $link ]] && \
+       normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null; then
+      ok "单机 Telemt API 和 MTP 链接通过"
+    else
+      warn "单机 Telemt API 或链接异常"; ((failures+=1))
+    fi
   else
     for unit in "wg-quick@${WG_INTERFACE}.service" telemt-dual-hop-telemt.service telemt-dual-hop-health-agent.service; do
       if systemctl is-active --quiet "$unit"; then ok "$unit"; else warn "$unit"; ((failures+=1)); fi
@@ -4359,10 +4782,15 @@ diagnose() {
 
 check_entry_tls() {
   local domain failed=0
+  local -a domains=("$TDH_DOMAIN_A")
   load_state || die "尚未安装。"
   require_current_state
-  [[ $TDH_ROLE == entry ]] || die "此检查只能在入口运行。"
-  for domain in "$TDH_DOMAIN_A" "$TDH_DOMAIN_B"; do
+  case $TDH_ROLE in
+    entry) domains+=("$TDH_DOMAIN_B") ;;
+    direct) ;;
+    *) die "此检查适用于入口或单机直连。" ;;
+  esac
+  for domain in "${domains[@]}"; do
     if verify_front_tls 127.0.0.1 "$PORT_A" "$domain"; then
       ok "${domain} 普通 TLS 1.3 握手及证书通过。"
     else
@@ -4380,6 +4808,8 @@ performance_report() {
   [[ $seconds =~ ^([2-9]|[12][0-9]|30)$ ]] || die "采样时长必须为 2-30 秒。"
   command -v python3 >/dev/null || die "缺少 python3；只读诊断不会自动安装软件。"
   command -v timeout >/dev/null || die "缺少 timeout。"
+  local -x TDH_VERIFIED_CORE_VERSION
+  TDH_VERIFIED_CORE_VERSION=$(telemt_binary_is_expected --print-version 2>/dev/null) || TDH_VERIFIED_CORE_VERSION=""
   timeout 55 python3 - "$seconds" "$TDH_STATE" <<'PY'
 import csv
 import datetime
@@ -4437,8 +4867,8 @@ def command(*args):
 def integer(value):
     return int(value) if re.fullmatch(r"\d+", str(value)) else None
 
-def telemt_version():
-    value = command("/usr/local/lib/telemt-dual-hop/telemt", "--version").strip()
+def telemt_version(value):
+    value = value.strip()
     match = re.fullmatch(r"telemt ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]{1,48})?)", value)
     return match[1] if match else None
 
@@ -4496,7 +4926,8 @@ def pressure_totals():
 def processes():
     result = {}
     for name in ("haproxy", "telemt", "health-agent"):
-        unit = "telemt-dual-hop-" + ("health-agent" if name == "health-agent" else name) + ".service"
+        unit_name = "direct" if name == "telemt" and role == "direct" else name
+        unit = f"telemt-dual-hop-{unit_name}.service"
         props = dict(line.split("=", 1) for line in command("systemctl", "show", unit,
                      "--property=MainPID,ControlGroup,LimitNOFILE,MemoryCurrent,TasksCurrent").splitlines() if "=" in line)
         pid = integer(props.get("MainPID", ""))
@@ -4597,7 +5028,12 @@ def sockets():
             if len(fields) < 4:
                 continue
             local, remote = fields[2:4]
-            if remote.startswith(("10.77.1.2:24431", "10.77.2.2:24431")):
+            if role == "direct":
+                if '"telemt"' in line and local.endswith(":443"):
+                    current = "user-direct"
+                elif '"telemt"' in line and remote.endswith(":443"):
+                    current = "direct-upstream"
+            elif remote.startswith(("10.77.1.2:24431", "10.77.2.2:24431")):
                 current = "entry-backend"
             elif local.startswith(("10.77.1.2:24431", "10.77.2.2:24431")):
                 current = "backend-entry"
@@ -4607,13 +5043,17 @@ def sockets():
                 current = "backend-upstream"
             if current:
                 row = groups.setdefault(current, {"count": 0, "recv_q_bytes": 0, "send_q_bytes": 0,
-                                                   "bbr": 0, **{field: [] for field in numeric}})
+                                                   "bbr": 0, "bbr_v3_observed": 0,
+                                                   **{field: [] for field in numeric}})
                 row["count"] += 1
                 row["recv_q_bytes"] += integer(fields[0]) or 0
                 row["send_q_bytes"] += integer(fields[1]) or 0
         elif current:
             row = groups[current]
             row["bbr"] += int(bool(re.search(r"\bbbr\b", line)))
+            # Stock ss shows basic BBR fields for both v1 and v3.
+            # Only the version field from the BBR diagnostic struct proves v3.
+            row["bbr_v3_observed"] += int(bool(re.search(r"\bbbr:\([^)]*\bversion:3(?=,|\))", line)))
             for field, pattern in numeric.items():
                 match = re.search(pattern, line)
                 if match:
@@ -4685,7 +5125,7 @@ def telemt():
         connection.close()
 
 seconds = int(sys.argv[1])
-role_match = re.search(r"^TDH_ROLE=(entry|backend1|backend2)$", read(sys.argv[2]), re.M)
+role_match = re.search(r"^TDH_ROLE=(entry|backend1|backend2|direct)$", read(sys.argv[2]), re.M)
 role = role_match[1] if role_match else "unknown"
 start = time.monotonic()
 c0, p0, i0, n0, pressure0 = cpu(), processes(), interfaces(), counters(), pressure_totals()
@@ -4723,17 +5163,24 @@ for name in ("tdh1", "tdh2", "tdh-b1", "tdh-b2"):
     if pathlib.Path("/sys/class/net", name).exists():
         timestamps = [int(v) for v in re.findall(r"\t(\d+)\n", command("wg", "show", name, "latest-handshakes"))]
         wg[name] = {"handshake_age_seconds": int(time.time()) - max(timestamps) if timestamps and max(timestamps) else None}
-versions = {"telemt": telemt_version()}
+versions = {"telemt": telemt_version(os.environ.get("TDH_VERIFIED_CORE_VERSION", ""))}
+stats = None
+if versions["telemt"] and role in ("backend1", "backend2", "direct"):
+    unit = "direct" if role == "direct" else "telemt"
+    pid = integer(command("systemctl", "show", f"telemt-dual-hop-{unit}.service", "--property=MainPID", "--value").strip())
+    listeners = command("ss", "-H", "-ltnp", "sport = :19091").splitlines()
+    if pid and len(listeners) == 1 and listeners[0].split()[3:4] == ["127.0.0.1:19091"] and f"pid={pid}," in listeners[0]:
+        stats = telemt()
 haproxy_version = re.search(r"HAProxy version ([0-9][a-zA-Z0-9.+_-]*)", command("haproxy", "-v"))
 versions["haproxy"] = haproxy_version[1] if haproxy_version else None
-report = {"说明": "只读本机采样；无主动测速、无上传；null 表示不可用。TCP RTT 为当前连接分布，不是时间序列 P95。",
+report = {"说明": "只读本机采样；null 表示不可用。TCP RTT 为当前连接分布。bbr_v3_observed 为明确报告 v3 的连接数，0 不能判定版本。",
           "schema": 1, "role": role, "kernel": os.uname().release, "sample_seconds": round(elapsed, 3),
           "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions,
           "memory_kib": numeric_fields(read("/proc/meminfo"), {"MemTotal", "MemAvailable", "SwapFree", "SwapTotal"}),
           "cpu": cpu_load, "services": p1, "interfaces": i1, "tcp": sockets(), "wireguard": wg,
           "system_counters_delta": counter_deltas(n0, n1), "pressure_stall_usec_delta": counter_deltas(pressure0, pressure1),
           "vm_counters_total": {k: v for k, v in n1.items() if k.startswith("Vm.")},
-          "sysctl": sysctls, "haproxy": haproxy(), "telemt": telemt(), "direct_buffer_pressure": None}
+          "sysctl": sysctls, "haproxy": haproxy(), "telemt": stats, "direct_buffer_pressure": None}
 print(json.dumps(report, ensure_ascii=False, indent=2))
 PY
 }
@@ -4741,7 +5188,16 @@ PY
 remove_ufw_rules() {
   # UFW retains its rule files while disabled. Match comments on current rules.
   command -v ufw >/dev/null 2>&1 || return 0
-  if [[ $TDH_ROLE == entry ]]; then
+  if [[ $TDH_ROLE == direct ]]; then
+    [[ $UFW_ADDED_A == 1 ]] || return 0
+    local rules comment
+    rules=$(LC_ALL=C LANGUAGE=C ufw show added) || return 1
+    for comment in 'telemt-dual-hop direct' 'telemt-dual-hop A'; do
+      if grep -Fxq "ufw allow $PORT_A/tcp comment '$comment'" <<<"$rules"; then
+        ufw --force delete allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment "$comment" >/dev/null || return 1
+      fi
+    done
+  elif [[ $TDH_ROLE == entry ]]; then
     if [[ $UFW_ADDED_A == 1 ]]; then ufw --force delete allow "$PORT_A/tcp" comment 'telemt-dual-hop A' >/dev/null 2>&1 || true; fi
     if [[ $UFW_ADDED_B == 1 ]]; then ufw --force delete allow "$PORT_B/tcp" >/dev/null 2>&1 || true; fi
   else
@@ -4755,17 +5211,50 @@ remove_ufw_rules() {
   fi
 }
 
+remove_direct_service() {
+  local unit="/etc/systemd/system/${TDH_DIRECT_UNIT}" active_state
+  if [[ -e $unit ]]; then
+    if ! systemctl disable --now "$TDH_DIRECT_UNIT" >/dev/null 2>&1; then
+      # An installation may roll back before its unit has ever started.
+      active_state=$(systemctl show --property=ActiveState --value "$TDH_DIRECT_UNIT" 2>/dev/null || true)
+      if [[ $active_state != inactive && $active_state != failed ]] || \
+         ! systemctl disable "$TDH_DIRECT_UNIT" >/dev/null 2>&1; then
+        warn "无法停用单机 Telemt，已保留该节点的文件；请检查 systemd 后重新卸载。"
+        return 1
+      fi
+    fi
+    rm -f -- "$unit" || return 1
+  fi
+  safe_remove_tree "$(dirname "$TDH_BIN")" || return 1
+  safe_remove_tree "$TDH_WORK_ROOT" || return 1
+  remove_telemt_account
+}
+
 uninstall_all() {
   local confirm
   load_state || die "尚未安装。"
   read -r -p "输入 UNINSTALL 确认卸载本脚本创建的服务：" confirm </dev/tty || true
   [[ $confirm == UNINSTALL ]] || { warn "已取消。"; return 0; }
   if queue_is_configured; then manage_queue disable --maintenance; fi
-  remove_ufw_rules
-  if [[ $TDH_ROLE == entry ]]; then
+  if [[ $TDH_ROLE == direct ]]; then
+    if [[ -f $TDH_BASE/stock-kernel && -e /etc/systemd/system/$TDH_BBR_UNIT ]]; then
+      if [[ -f $TDH_BBR_GUARD ]]; then
+        local entry
+        entry=$(grub_kernel_entry "$TDH_BBR_KERNEL") || die "请先核对待启动的内核。"
+        if grub-editenv list | grep -Fxq "next_entry=$entry"; then grub-editenv - unset next_entry; fi
+        warn "已保留原生内核启动项和已安装的内核包。"
+      fi
+      systemctl disable "$TDH_BBR_UNIT"
+      rm -f -- "/etc/systemd/system/$TDH_BBR_UNIT"
+    fi
+    remove_direct_service || die "单机卸载未完成。"
+    remove_ufw_rules || die "单机防火墙规则尚未确认清理，已保留状态以便重试。"
+  elif [[ $TDH_ROLE == entry ]]; then
+    remove_ufw_rules
     systemctl disable --now telemt-dual-hop-haproxy.service wg-quick@tdh1.service wg-quick@tdh2.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/telemt-dual-hop-haproxy.service /etc/wireguard/tdh1.conf /etc/wireguard/tdh2.conf
   else
+    remove_ufw_rules
     systemctl disable --now telemt-dual-hop-telemt.service telemt-a.service telemt-b.service \
       telemt-dual-hop-health-agent.service "wg-quick@${WG_INTERFACE}.service" >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/telemt-dual-hop-telemt.service \
@@ -4925,12 +5414,16 @@ menu_fresh() {
     printf '  1) 安装入口 VPS（第一台，默认）\n'
     printf '  2) 安装后端 VPS1（需要 Join Code）\n'
     printf '  3) 安装后端 VPS2（需要 Join Code）\n'
+    printf '  4) 安装单机直连（兼容的 Debian 13 x86_64 默认准备 XanMod BBRv3）\n'
+    printf '  5) 安装单机直连（保留当前内核）\n'
     printf '  0) 退出\n\n'
     read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
     case $PANEL_CHOICE in
       1) run_panel_action init_entry ;;
       2) run_panel_action install_backend backend1 ;;
       3) run_panel_action install_backend backend2 ;;
+      4) run_panel_action install_direct ;;
+      5) run_panel_action install_direct --stock-kernel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1; return 0 ;;
       *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
     esac
@@ -4978,23 +5471,40 @@ maintenance_panel() {
 core_panel() {
   load_state || die "未安装节点。"
   require_current_state
-  [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "核心维护只能在后端运行。"
+  [[ $TDH_ROLE == direct || $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "核心维护适用于中转后端或单机直连。"
   local confirmation current
   current=$(telemt_binary_is_expected --print-version) || current="未知或未通过身份校验"
   printf '\n当前核心：%s\n' "$current"
   printf '  1) 切换到 replay1（x86_64 新安装默认）\n'
-  printf '  2) 切换到 balanced2（x86_64 上一稳定基线）\n'
-  printf '  3) 切换到兼容的官方核心（高 RTT 已知速度代价）\n'
-  printf '  4) 回退上一核心事务\n'
-  printf '  5) 切换到 security2.2（x86_64 上一默认核心）\n'
+  if [[ $TDH_ROLE == direct ]]; then
+    printf '  2) 切换到固定的官方核心\n'
+    printf '  3) 回退上一核心事务\n'
+  else
+    printf '  2) 切换到 balanced2（x86_64 上一稳定基线）\n'
+    printf '  3) 切换到兼容的官方核心（高 RTT 已知速度代价）\n'
+    printf '  4) 回退上一核心事务\n'
+    printf '  5) 切换到 security2.2（x86_64 上一默认核心）\n'
+  fi
   printf '  0) 返回（默认）\n'
   read_panel_choice '请选择' 0 || return 0
+  if [[ $TDH_ROLE == direct ]]; then
+    case $PANEL_CHOICE in
+      1|0) ;;
+      2) PANEL_CHOICE=3 ;;
+      3) PANEL_CHOICE=4 ;;
+      *) warn "无效选择。"; return 0 ;;
+    esac
+  fi
   case $PANEL_CHOICE in
     1|2|3|4|5) ;;
     0) return 0 ;;
     *) warn "无效选择。"; return 0 ;;
   esac
-  warn "请先在入口排空本后端并确认备用健康；核心重启会中断本后端现有会话。"
+  if [[ $TDH_ROLE == direct ]]; then
+    warn "核心重启会中断单机当前连接。"
+  else
+    warn "请先在入口排空本后端并确认备用健康；核心重启会中断本后端现有会话。"
+  fi
   printf '已完成维护准备才输入 MAINTENANCE，其他输入取消：' >&2
   read -r confirmation </dev/tty || return 0
   [[ $confirmation == MAINTENANCE ]] || { info "已取消核心维护。"; return 0; }
@@ -5004,6 +5514,38 @@ core_panel() {
     3) manage_core upgrade --maintenance ;;
     4) manage_core rollback --maintenance ;;
     5) manage_core upgrade --maintenance security2.2 ;;
+  esac
+}
+
+menu_direct() {
+  local PANEL_CHOICE
+  printf '\n  1) 查看运行状态（默认）\n'
+  printf '  2) 显示 MTP 链接\n'
+  printf '  3) 一键诊断\n'
+  printf '  4) 检查普通 TLS 与证书\n'
+  printf '  5) 只读脱敏性能采样（5 秒）\n'
+  printf '  6) 恢复单机服务\n'
+  printf '  7) 安全更新管理脚本\n'
+  printf '  8) 管理脚本回退\n'
+  printf '  9) 卸载\n'
+  printf ' 10) 核心维护与回退\n'
+  printf ' 11) 查看当前内核与 BBR 版本\n'
+  printf '  0) 退出\n\n'
+  read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
+  case $PANEL_CHOICE in
+    1) run_panel_action show_status ;;
+    2) run_panel_action show_links ;;
+    3) run_panel_action diagnose ;;
+    4) run_panel_action check_entry_tls ;;
+    5) run_panel_action performance_report ;;
+    6) run_panel_action recover_backend ;;
+    7) run_panel_action update_manager ;;
+    8) run_panel_action rollback_manager ;;
+    9) run_panel_action uninstall_all ;;
+    10) run_panel_action core_panel ;;
+    11) run_panel_action show_bbr_status ;;
+    0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+    *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
   esac
 }
 
@@ -5036,7 +5578,10 @@ menu_existing() {
       continue
     fi
 
-    if [[ $TDH_ROLE == entry ]]; then
+    if [[ $TDH_ROLE == direct ]]; then
+      menu_direct
+      (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+    elif [[ $TDH_ROLE == entry ]]; then
       progress="VPS1 $([[ $B1_REGISTERED == 1 ]] && printf '已配对' || printf '待配对') / VPS2 $([[ $B2_REGISTERED == 1 ]] && printf '已配对' || printf '待配对')"
       printf '安装进度：%s\n\n' "$progress"
       printf '  1) 查看运行状态（默认）\n'
@@ -5126,6 +5671,7 @@ self_test() {
   PORT_A=$TDH_PUBLIC_PORT PORT_B=$TDH_PUBLIC_PORT
   [[ $INSTALLED_VERSION != "$TDH_VERSION" ]] || die "版本兼容性测试样本无效。"
   state_is_current || die "旧管理器版本的配置兼容性测试失败。"
+  ( TDH_ROLE=direct PORT_B=; state_is_current ) || die "单机配置兼容性测试失败。"
   CONFIG_SCHEMA=4
   if state_is_current; then die "不兼容配置架构被错误接受。"; fi
   port_is_free_udp() { [[ $1 == 51823 ]]; }
@@ -5192,6 +5738,10 @@ main() {
   fi
   case ${1:-} in
     entry) init_entry ;;
+    direct) install_direct "${@:2}" ;;
+    bbr-status) show_bbr_status ;;
+    bbr-stock-once) boot_stock_once ;;
+    --confirm-bbr) confirm_direct_kernel ;;
     backend1) install_backend backend1 ;;
     backend2) install_backend backend2 ;;
     register) register_response ;;
