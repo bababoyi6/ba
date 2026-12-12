@@ -3,12 +3,13 @@
 # Telemt Dual-Hop - three VPS / two native MTProxy links
 # TDH_QUEUE_PROTOCOL=1
 # TDH_DIRECT_PROTOCOL=1
+# TDH_DIRECT_WATCH=1
 # Supported OS: Debian 13 (direct: x86_64, relay: x86_64 or aarch64)
 
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="1.9.0"
+readonly TDH_VERSION="1.9.1"
 readonly TDH_CONFIG_SCHEMA="5"
 readonly TDH_PROTOCOL_VERSION="1.2.1"
 readonly TELEMT_VERSION="3.5.17"
@@ -68,6 +69,7 @@ readonly TDH_AGENT_PORT="19101"
 readonly TDH_TG_DC_IPV4="149.154.175.50,149.154.167.51,149.154.175.100,149.154.167.91,149.154.171.5"
 readonly TDH_TG_DC_PORT="443"
 readonly TDH_DIRECT_UNIT="telemt-dual-hop-direct.service"
+readonly TDH_WATCH="telemt-dual-hop-direct-watch"
 readonly TDH_BBR_KERNEL="6.18.67-x64v1-xanmod1"
 readonly TDH_BBR_DEB="linux-image-${TDH_BBR_KERNEL}_${TDH_BBR_KERNEL}-0~20261206.g3eb5ab7_amd64.deb"
 readonly TDH_BBR_SHA256="972093d0c6f3149adbbed500dc052e59d624acb114c1fcd7296b4e9f235fcbc7"
@@ -196,8 +198,9 @@ usage() {
   a health-rollback --maintenance           回退上一次健康代理更新
   a connect-refresh --maintenance           备份并应用有界 DC 连接重试
   a connect-rollback --maintenance          恢复上一次 DC 连接配置
-  a recover                                 启动后端缺失服务并等待就绪
-  a recover --restart                       重启后端核心与健康代理（会断开该节点连接）
+  a recover                                 启动单机或后端缺失服务并等待就绪
+  a recover --restart                       重启单机或后端服务（会断开该节点连接）
+  a watchdog on|off                         启用或关闭单机无响应自动恢复
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
   a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
   a monitor                                 打开 Telegram VPS 监控菜单
@@ -319,7 +322,10 @@ acquire_lock() {
   if [[ $identity != "$descriptor" ]] || ! lock_file_is_safe; then
     die "管理锁发生变化，请稍后重试。"
   fi
-  flock -n 9 || die "另一个 Telemt Dual-Hop 操作正在运行。"
+  if ! flock -n 9; then
+    if [[ ${1:-} == --skip-busy ]]; then exit 0; fi
+    die "另一个 Telemt Dual-Hop 操作正在运行。"
+  fi
 }
 
 check_os() {
@@ -608,6 +614,9 @@ rollback_manager() {
 direct_manager_guard() {
   if [[ $TDH_ROLE == direct ]] || { [[ -f $TDH_STATE ]] && grep -Fxq 'TDH_ROLE=direct' "$TDH_STATE"; }; then
     grep -Fxq '# TDH_DIRECT_PROTOCOL=1' "$1" || die "目标管理器不支持当前单机直连配置。"
+    if [[ -e /etc/systemd/system/$TDH_WATCH.timer || -e /etc/systemd/system/$TDH_WATCH.service ]]; then
+      grep -Fxq '# TDH_DIRECT_WATCH=1' "$1" || die "目标版本不支持单机自动恢复，请先运行 a watchdog off 再回退。"
+    fi
   fi
 }
 
@@ -4078,6 +4087,155 @@ query_telemt_link() {
       'first(.data[] | select(.username == $username) | .links.tls[]? | select(ascii_downcase | endswith($suffix)))'
 }
 
+check_watch_paths() {
+  local file
+  for file in /etc/systemd/system/"$TDH_WATCH".{service,timer}; do
+    [[ -e $file || -L $file ]] || continue
+    if [[ $1 == fresh || -L $file || ! -f $file ]] || ! trusted_local_file "$file" ||
+       ! grep -Fxq '# TDH_DIRECT_WATCH=1' "$file"; then
+      warn "已保留非本脚本管理的自动恢复文件：$file"
+      return 1
+    fi
+  done
+}
+
+enable_direct_watch() {
+  local path=/etc/systemd/system/$TDH_WATCH
+  check_watch_paths managed || die "自动恢复路径冲突。"
+  grep -Fxq '# TDH_DIRECT_WATCH=1' "$TDH_MANAGER" || die "请先更新已安装的管理脚本。"
+  if [[ ! -e $path.service ]]; then
+    cat >"$path.service" <<EOF
+# TDH_DIRECT_WATCH=1
+[Unit]
+Description=Check standalone Telemt local accept queues
+ConditionPathExists=$TDH_STATE
+
+[Service]
+Type=oneshot
+ExecStart=$TDH_MANAGER --direct-watch
+TimeoutStartSec=50s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/lock
+RuntimeDirectory=$TDH_WATCH
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+EOF
+    chmod 0644 "$path.service"
+  fi
+  if [[ ! -e $path.timer ]]; then
+    cat >"$path.timer" <<EOF
+# TDH_DIRECT_WATCH=1
+[Unit]
+Description=Periodic standalone Telemt liveness check
+
+[Timer]
+OnActiveSec=45s
+OnUnitInactiveSec=45s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target
+EOF
+    chmod 0644 "$path.timer"
+  fi
+  systemctl daemon-reload
+  systemctl enable --now "$TDH_WATCH.timer"
+}
+
+disable_direct_watch() {
+  local path=/etc/systemd/system/$TDH_WATCH
+  check_watch_paths managed || return 1
+  [[ -e $path.timer || -e $path.service ]] || return 0
+  if [[ -e $path.timer ]]; then systemctl disable --now "$TDH_WATCH.timer" || return 1; fi
+  if [[ -e $path.service ]]; then systemctl stop "$TDH_WATCH.service" || return 1; fi
+  rm -f -- "$path.timer" "$path.service" || return 1
+  if [[ -d /run/$TDH_WATCH && ! -L /run/$TDH_WATCH && $(stat -c %u:%a "/run/$TDH_WATCH") == 0:700 ]]; then
+    rm -f -- "/run/$TDH_WATCH/attempts" "/run/$TDH_WATCH/attempts.tmp" || return 1
+    rmdir -- "/run/$TDH_WATCH" || return 1
+  fi
+  systemctl daemon-reload
+}
+
+direct_watch() {
+  local invocation response rc
+  TDH_ROLE=direct
+  systemctl is-active --quiet "$TDH_DIRECT_UNIT" || return 0
+  invocation=$(systemctl show -p InvocationID --value "$TDH_DIRECT_UNIT") || return 0
+  [[ $invocation =~ ^[0-9a-f]{32}$ ]] && telemt_api_is_owned || return 0
+  # No token. Any HTTP response (including 401 or 503) proves local progress.
+  rc=0
+  response=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 3 \
+    "http://127.0.0.1:$TDH_API_PORT/v1/health/ready") || rc=$?
+  [[ $rc == 28 && $response == 000 ]] || return 0
+  acquire_lock --skip-busy
+  load_state && state_is_current && [[ $TDH_ROLE == direct && -n $LINK_A ]] || return 0
+  telemt_binary_is_expected && telemt_api_is_owned || return 0
+  [[ -d /run/$TDH_WATCH && ! -L /run/$TDH_WATCH && $(stat -c %u:%a "/run/$TDH_WATCH") == 0:700 ]] || return 0
+  python3 -I - "$TDH_DIRECT_UNIT" "$invocation" "$TDH_BIN" "$TDH_API_PORT" "$PORT_A" "/run/$TDH_WATCH" <<'PY'
+from contextlib import ExitStack
+from pathlib import Path
+import os, socket, subprocess, sys, time
+
+unit, invocation, binary, api, public, directory = sys.argv[1:]
+history = Path(directory) / "attempts"
+
+def current():
+    fields = subprocess.check_output(["systemctl", "show", unit, "-p", "InvocationID",
+                                      "-p", "MainPID", "-p", "SubState"], text=True, timeout=3)
+    state = dict(line.split("=", 1) for line in fields.splitlines())
+    pid = int(state["MainPID"])
+    if (state["InvocationID"] != invocation or state["SubState"] != "running" or pid <= 1
+            or not os.path.samefile(f"/proc/{pid}/exe", binary)):
+        sys.exit(0)
+    for port, address in ((api, "127.0.0.1"), (public, "0.0.0.0")):
+        rows = subprocess.check_output(["ss", "-H", "-ltnp", f"sport = :{port}"],
+                                       text=True, timeout=3).splitlines()
+        if len(rows) != 1 or rows[0].split()[3] != f"{address}:{port}" or f"pid={pid}," not in rows[0]:
+            sys.exit(0)
+
+def uptime():
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME))
+
+now = uptime()
+attempts = [int(t) for t in history.read_text().split()] if history.exists() else []
+attempts = [t for t in attempts if now - t < 3600]
+if len(attempts) >= 2 or any(now - t < 600 for t in attempts):
+    sys.exit(0)
+current()
+with ExitStack() as stack:
+    waiting = set()
+    for port in (api, public):
+        try:
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", int(port)), 2))
+        except OSError:
+            sys.exit(0)
+        waiting.add((f"0100007F:{int(port):04X}", f"0100007F:{sock.getsockname()[1]:04X}"))
+    # On x86_64 Linux the server side of a queued connection has inode 0.
+    # Stop immediately if either exact socket was accepted or disappeared.
+    for _ in range(3):
+        time.sleep(4)
+        pending = set()
+        with open("/proc/net/tcp") as table:
+            for line in table:
+                cols = line.split()
+                if len(cols) >= 10 and cols[3] == "01" and cols[9] == "0":
+                    pending.add((cols[1], cols[2]))
+        if not waiting.issubset(pending):
+            sys.exit(0)
+    current()
+    temp = history.with_suffix(".tmp")
+    temp.write_text(" ".join(map(str, [*attempts, uptime()])))
+    temp.replace(history)
+    print("单机管理与代理端口均持续未接收本地连接，尝试重启服务。", flush=True)
+    subprocess.run(["systemctl", "--job-mode=fail", "try-restart", unit], check=True, timeout=20)
+PY
+}
+
 direct_api_is_ready() {
   query_telemt_api "$TDH_API_PORT" /v1/health/ready "${1:-5}" | \
     jq -e '.ok == true and .data.ready == true' >/dev/null
@@ -4305,6 +4463,7 @@ install_direct() {
     return
   fi
   assert_fresh_install_paths
+  check_watch_paths fresh
   check_os
   [[ $(uname -m) == x86_64 ]] || \
     die "单机直连目前支持 Debian 13 x86_64。"
@@ -4351,6 +4510,7 @@ install_direct() {
   open_firewall_direct
   save_state
   install_self
+  enable_direct_watch
   TX_ACTIVE=0 TX_KIND=""
   ok "单机直连已就绪。请确认 VPS 安全组放行 TCP $PORT_A。"
   if (( ! stock_kernel )); then
@@ -4716,6 +4876,7 @@ status_backend() {
     printf 'Direct-DC 缓冲预算：%s MiB\n' "$(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 ))"
   fi
   local -a units=("$TDH_DIRECT_UNIT")
+  if [[ $TDH_ROLE == direct && -f /etc/systemd/system/$TDH_WATCH.timer ]]; then units+=("$TDH_WATCH.timer"); fi
   if [[ $TDH_ROLE != direct ]]; then
     units=("wg-quick@${WG_INTERFACE}.service" telemt-dual-hop-telemt.service telemt-dual-hop-health-agent.service)
   fi
@@ -5237,6 +5398,7 @@ remove_ufw_rules() {
 
 remove_direct_service() {
   local unit="/etc/systemd/system/${TDH_DIRECT_UNIT}" active_state
+  disable_direct_watch || return 1
   if [[ -e $unit ]]; then
     if ! systemctl disable --now "$TDH_DIRECT_UNIT" >/dev/null 2>&1; then
       # An installation may roll back before its unit has ever started.
@@ -5743,6 +5905,10 @@ main() {
   validate_runtime_paths
   require_root
   check_os
+  if [[ ${1:-} == --direct-watch ]]; then
+    direct_watch
+    return
+  fi
   if [[ ${1:-} == perf ]]; then
     (( $# <= 2 )) || die "用法：a perf [2-30]"
     performance_report "${2:-5}"
@@ -5808,6 +5974,15 @@ main() {
       (( $# == 2 )) || die "用法：a $1 --maintenance"
       if [[ $1 == connect-refresh ]]; then manage_core refresh-connect "$2"; else manage_core rollback-connect "$2"; fi ;;
     recover) recover_backend "${@:2}" ;;
+    watchdog)
+      (( $# == 2 )) || die "用法：a watchdog on|off"
+      load_state && [[ $TDH_ROLE == direct ]] || die "仅适用于单机直连。"
+      require_current_state
+      case $2 in
+        on) enable_direct_watch; ok "已启用单机无响应自动恢复。" ;;
+        off) disable_direct_watch || die "无法停用单机自动恢复。"; ok "已关闭单机无响应自动恢复。" ;;
+        *) die "用法：a watchdog on|off" ;;
+      esac ;;
     monitor)
       if (( $# == 1 )); then monitor_panel; else run_vps_monitor "${@:2}"; fi ;;
     queue)
