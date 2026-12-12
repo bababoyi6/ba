@@ -3,12 +3,12 @@
 # Telemt Dual-Hop - three VPS / two native MTProxy links
 # TDH_QUEUE_PROTOCOL=1
 # TDH_DIRECT_PROTOCOL=1
-# Supported OS: Debian 13, Ubuntu 22.04 (x86_64, aarch64)
+# Supported OS: Debian 13 (direct: x86_64, relay: x86_64 or aarch64)
 
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="1.8.0"
+readonly TDH_VERSION="1.9.0"
 readonly TDH_CONFIG_SCHEMA="5"
 readonly TDH_PROTOCOL_VERSION="1.2.1"
 readonly TELEMT_VERSION="3.5.17"
@@ -323,23 +323,24 @@ acquire_lock() {
 }
 
 check_os() {
-  local ID VERSION_ID PRETTY_NAME
+  local ID="" VERSION_ID="" PRETTY_NAME=""
   [[ -r /etc/os-release ]] || die "无法读取 /etc/os-release。"
   # shellcheck disable=SC1091
   source /etc/os-release
   case "${ID:-}:${VERSION_ID:-}" in
-    debian:13|ubuntu:22.04) ;;
-    *) die "仅支持 Debian 13 或 Ubuntu 22.04；检测到 ${PRETTY_NAME:-未知系统}。" ;;
+    debian:13) ;;
+    *) die "仅支持 Debian 13。检测到 ${PRETTY_NAME:-未知系统}，未更改原有安装。" ;;
   esac
   case $(uname -m) in
     x86_64|amd64|aarch64|arm64) ;;
     *) die "不支持的 CPU 架构：$(uname -m)" ;;
   esac
-  command -v systemctl >/dev/null || die "未检测到 systemd。"
+  command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || \
+    die "请在已启动 systemd 的 Debian 13 VPS 上运行。"
 }
 
 install_packages() {
-  local packages=(ca-certificates curl jq python3 openssl iproute2 util-linux procps kmod tar gzip)
+  local packages=(ca-certificates curl jq python3 openssl iproute2 util-linux procps kmod tar gzip passwd)
   if [[ ${1:-} != direct ]]; then
     packages+=(wireguard-tools iputils-ping netcat-openbsd socat)
   fi
@@ -1390,7 +1391,7 @@ manage_core() {
   fi
   python3 - "${args[@]}" <<'TDH_CORE_UPGRADE_PY' || result=$?
 # BEGIN GENERATED CORE UPGRADE
-HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    try:\n        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):\n            return True\n    except OSError:\n        return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=2):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
+HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    try:\n        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):\n            return True\n    except OSError:\n        return False\n\n\ndef listener_matches_account(port):\n    # Both production units run as telemt. Check the listening UID without\n    # granting the health agent root or executing a helper on every tick.\n    expected = f"0100007F:{port:04X}"\n    try:\n        with open("/proc/net/tcp", encoding="ascii") as table:\n            next(table, None)\n            for line in table:\n                fields = line.split()\n                if len(fields) < 10:\n                    return False\n                if fields[3] != "0A":\n                    # The kernel lists listening sockets before established ones.\n                    break\n                if fields[1] == expected:\n                    return int(fields[7]) == os.geteuid()\n    except (OSError, ValueError):\n        pass\n    return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=2):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
 
 """Validate a pinned core archive and stage a fresh install; never update a node.
 
@@ -3529,13 +3530,34 @@ def listener_alive():
         return False
 
 
+def listener_matches_account(port):
+    # Both production units run as telemt. Check the listening UID without
+    # granting the health agent root or executing a helper on every tick.
+    expected = f"0100007F:{port:04X}"
+    try:
+        with open("/proc/net/tcp", encoding="ascii") as table:
+            next(table, None)
+            for line in table:
+                fields = line.split()
+                if len(fields) < 10:
+                    return False
+                if fields[3] != "0A":
+                    # The kernel lists listening sockets before established ones.
+                    break
+                if fields[1] == expected:
+                    return int(fields[7]) == os.geteuid()
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def monitor_api():
     global API_READY, API_CHECKED
     # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     gate = HealthGate(fall=3, rise=2, cooldown=10)
     while True:
-        current = healthy(http, API_PORT) and listener_alive()
+        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()
         with READY_LOCK:
             API_CHECKED = time.monotonic()
             API_READY = gate.sample(current, API_CHECKED)
@@ -4015,11 +4037,16 @@ EOF
   chmod 0644 /etc/systemd/system/telemt-dual-hop-haproxy.service
 }
 
-direct_api_is_owned() {
-  local pid
-  pid=$(timeout 2 systemctl show "$TDH_DIRECT_UNIT" --property=MainPID --value) || return 1
+telemt_api_is_owned() {
+  local pid unit
+  case $TDH_ROLE in
+    direct) unit=$TDH_DIRECT_UNIT ;;
+    backend1|backend2) unit=telemt-dual-hop-telemt.service ;;
+    *) return 1 ;;
+  esac
+  pid=$(timeout 2 systemctl show "$unit" --property=MainPID --value) || return 1
   [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $TDH_BIN ]] || return 1
-  ss -H -ltnp "sport = :$TDH_API_PORT" 2>/dev/null | \
+  timeout 2 ss -H -ltnp "sport = :$TDH_API_PORT" 2>/dev/null | \
     awk -v addr="127.0.0.1:$TDH_API_PORT" -v owner="pid=$pid," '
       $4 == addr && index($0, owner) {found++}
       END {exit !(NR == 1 && found == 1)}
@@ -4029,14 +4056,11 @@ direct_api_is_owned() {
 query_telemt_api() {
   local api_port=$1 endpoint=$2 budget=${3:-5} escaped_token
   validate_port "$api_port" || return 1
-  if [[ $TDH_ROLE == direct ]]; then
-    [[ $api_port == "$TDH_API_PORT" && $API_TOKEN =~ ^[a-f0-9]{64}$ ]] || return 1
-    local started=$SECONDS
-    direct_api_is_owned || return 1
-    budget=$((budget - (SECONDS - started)))
-    (( budget > 0 )) || return 1
-  fi
-  [[ $API_TOKEN != *[$'\r\n']* ]] || return 1
+  [[ $api_port == "$TDH_API_PORT" && $API_TOKEN =~ ^[a-f0-9]{64}$ ]] || return 1
+  local started=$SECONDS
+  telemt_api_is_owned || return 1
+  budget=$((budget - (SECONDS - started)))
+  (( budget > 0 )) || return 1
   escaped_token=${API_TOKEN//\\/\\\\}
   escaped_token=${escaped_token//\"/\\\"}
   # Loopback credentials must never inherit proxies, .curlrc or appear in argv.
@@ -4258,7 +4282,7 @@ EOF
 )
 
 install_direct() {
-  local ID VERSION_ID public_ip="" stock_kernel=0
+  local public_ip="" stock_kernel=0
   while (( $# )); do
     case $1 in
       --public-ip)
@@ -4281,9 +4305,8 @@ install_direct() {
     return
   fi
   assert_fresh_install_paths
-  # shellcheck disable=SC1091
-  source /etc/os-release
-  [[ $ID == debian && $VERSION_ID == 13 && $(uname -m) == x86_64 ]] || \
+  check_os
+  [[ $(uname -m) == x86_64 ]] || \
     die "单机直连目前支持 Debian 13 x86_64。"
   local port
   if command -v ss >/dev/null; then
@@ -4329,13 +4352,14 @@ install_direct() {
   save_state
   install_self
   TX_ACTIVE=0 TX_KIND=""
-  ok "单机直连安装完成。"
-  printf '%s\n' "$LINK_A"
+  ok "单机直连已就绪。请确认 VPS 安全组放行 TCP $PORT_A。"
   if (( ! stock_kernel )); then
     if ! prepare_direct_kernel; then
       warn "BBRv3 内核准备未完成，当前单机服务可用。请检查上面的提示及 a bbr-status。"
     fi
   fi
+  info "安装完成。输入 a 管理，a links 可再次查看链接。请妥善保管以下链接。"
+  printf '%s\n' "$LINK_A"
 }
 
 install_backend() {
@@ -5410,12 +5434,17 @@ menu_fresh() {
   local PANEL_CHOICE
   while [[ ! -f $TDH_STATE ]]; do
     panel_header
-    printf '当前状态：尚未安装\n\n'
+    printf 'Debian 13 · %s · 尚未安装\n' "$(uname -m)"
+    printf '一台 VPS 选 4 或 5。三台 VPS 先选 1，再到另两台分别选 2 和 3。\n\n'
     printf '  1) 安装入口 VPS（第一台，默认）\n'
     printf '  2) 安装后端 VPS1（需要 Join Code）\n'
     printf '  3) 安装后端 VPS2（需要 Join Code）\n'
-    printf '  4) 安装单机直连（兼容的 Debian 13 x86_64 默认准备 XanMod BBRv3）\n'
-    printf '  5) 安装单机直连（保留当前内核）\n'
+    if [[ $(uname -m) == x86_64 ]]; then
+      printf '\n  4) 安装单机直连（推荐，兼容时准备 BBRv3，需稍后手动重启）\n'
+      printf '  5) 安装单机直连（保留当前内核，无需重启）\n'
+    else
+      printf '\n  单机直连需要 x86_64，本机可安装中转。\n'
+    fi
     printf '  0) 退出\n\n'
     read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
     case $PANEL_CHOICE in
