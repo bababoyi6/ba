@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.1.0"
+readonly TDH_VERSION="2.2.0"
 # TDH_MONITOR_FORMAT=1
 # TDH_IDENTITY_FORMAT=1
 readonly TDH_CONFIG_SCHEMA="5"
@@ -360,7 +360,7 @@ check_os() {
 }
 
 install_packages() {
-  local space path
+  local space path installed package
   for path in /etc /var /usr /tmp; do
     space=$(df -Pk "$path" | awk 'END {print $4}')
     [[ $space =~ ^[0-9]+$ && $space -ge 65536 ]] || die "$path 可用空间不足 64 MiB。请先释放磁盘空间。"
@@ -373,10 +373,22 @@ install_packages() {
   if [[ ${1:-} == entry ]]; then
     packages+=(haproxy)
   fi
+  local -a missing=()
+  # Query the local package database once. A fresh APT index is needed only
+  # when a required package is missing or in an incomplete state.
+  installed=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "${packages[@]}" 2>/dev/null) || :
+  installed=$'\n'$installed$'\n'
+  for package in "${packages[@]}"; do
+    if [[ $installed != *$'\n'"ii  $package"$'\n'* &&
+          $installed != *$'\n'"hi  $package"$'\n'* ]]; then
+      missing+=("$package")
+    fi
+  done
+  (( ${#missing[@]} )) || return 0
   busy_begin
   info "正在安装依赖，请稍候…"
   apt_get_with_lock_wait update -qq
-  apt_get_with_lock_wait install -y --no-install-recommends "${packages[@]}"
+  apt_get_with_lock_wait install -y --no-install-recommends "${missing[@]}"
   busy_end
 }
 
@@ -3250,20 +3262,6 @@ if __name__=='__main__':
         raise SystemExit(1)
 # END GENERATED QUEUE CONTROL
 TDH_QUEUE_PY
-}
-
-queue_panel() {
-  local action
-  manage_queue status
-  printf '\n实验功能默认关闭，仅控制本后端向入口的发送队列；不会重启代理。\n'
-  printf '尚未通过新连接尾延迟的绝对门槛；本面板只提供查看和撤销，不提供生产启用。\n'
-  printf '2) 撤销（请先排空本后端）  0) 返回\n'
-  read -r -p '请选择 [0]: ' action </dev/tty || return 0
-  case ${action:-0} in
-    2) manage_queue disable --maintenance ;;
-    0) ;;
-    *) warn "无效选择。" ;;
-  esac
 }
 
 select_amd64_core() {
@@ -6220,11 +6218,6 @@ def scheduled(cfg, db, now):
             v['closed'] = True
         for old in sorted(values)[:-40]:
             del values[old]
-    month = periods(now)['monthly']
-    value = db.get('periods',{}).get('monthly',{}).get(month)
-    if value and cfg['limit'] and not value.get('warned') and value['rx']+value['tx'] >= cfg['limit']*1e12:
-        enqueue(db,'limit'+month,cfg['name'] + '\n本月流量已达到预警值。')
-        value['warned'] = True
 
 
 def health(role):
@@ -6296,10 +6289,16 @@ def tick(cfg, db):
                 enqueue(db,path.name,f"{cfg['name']} SSH 登录\n用户: {user}\n来源: {host}\n时间: {when}")
         save(DB,db)
         path.unlink()
+    queue = db.get('pending',{})
+    for key in list(queue):
+        if re.fullmatch(r'limit\d{4}-\d{2}',key):
+            del queue[key]
     save(DB,db)
-    for key, job in list(db.get('pending',{}).items())[:3]:
-        if job['retry'] > now:
-            continue
+    ready = [key for key, job in queue.items() if job['retry'] <= now]
+    # A delayed report must not hold up an alert or a recovery message.
+    ready.sort(key=lambda key: not key.startswith('state'))
+    for key in ready[:3]:
+        job = queue[key]
         if job.get('sending'):
             db['uncertain'] = now
             del db['pending'][key]
@@ -6356,16 +6355,17 @@ def units(enable, purge=False):
             system('daemon-reload')
 
 
-def settings(cfg):
-    keys = list(FLAGS)
+def settings(cfg, advanced=False):
+    keys = list(FLAGS) if advanced else ['daily','monthly','health']
     while True:
         for i,key in enumerate(keys,1):
             print(f"  {i}. {FLAGS[key]}    " + ('开启' if cfg[key] else '关闭'))
-        print(f"  7. 报告时间    {cfg['at']} 北京时间\n  8. 每月流量预警    {cfg['limit'] or '关闭'}\n  0. 返回")
+        at_choice = str(len(keys)+1)
+        print(f"  {at_choice}. 报告时间    {cfg['at']} 北京时间\n\n  0. 返回")
         choice = ask('请选择','0')
         if choice == '0':
             return
-        if choice in ('1','2','3','4','5','6'):
+        if choice in [str(i) for i in range(1,len(keys)+1)]:
             key = keys[int(choice)-1]
             if key == 'login':
                 if not cfg[key]:
@@ -6374,14 +6374,10 @@ def settings(cfg):
                         continue
                 login_hook(not cfg[key])
             cfg[key] = not cfg[key]
-        elif choice == '7':
+        elif choice == at_choice:
             at = ask('报告时间 HH:MM',cfg['at'])
             require(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',at),'时间格式不正确。')
             cfg['at'] = at
-        elif choice == '8':
-            limit = ask('每月流量预警值（TB，0 关闭）')
-            require(re.fullmatch(r'\d{1,6}(?:\.\d{1,3})?',limit),'请输入有效的 TB 数值。')
-            cfg['limit'] = float(limit)
         else:
             print('请输入菜单中的数字。')
             continue
@@ -6418,19 +6414,23 @@ def main(action, role):
     BASE.mkdir(mode=0o700,exist_ok=True)
     s = BASE.lstat()
     require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode & 0o077,'监控目录权限异常。')
+    if action=='name':
+        print(valid_name(load(CFG).get('name','')))
+        return
     # Waiting at the menu must not suppress timer ticks. Files are atomically replaced.
     snapshot = None
-    if action=='menu':
+    interactive = action=='menu'
+    if interactive:
         snapshot = load(CFG)
         cfg = snapshot
         db = load(DB)
-        print('\n  Telemt / Telegram 监控\n')
+        print('\n  TG Bot 监控\n  ────────────────────────\n')
         if cfg:
             status(cfg,db)
-            print('\n  1. 发送测试通知\n  2. 通知设置\n  3. 修改服务器名称\n  4. 重新绑定机器人')
-            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n  6. 自检与修复\n  0. 返回')
+            print('\n  1. 发送测试消息\n  2. 日报、月报与故障提醒\n  3. 修改服务器名称\n  4. 更换机器人')
+            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n\n  0. 返回')
             action = {'1':'test','2':'settings','3':'rename','4':'bind',
-                      '5':'stop' if cfg['enabled'] else 'start','6':'doctor'}.get(ask('请选择','0'))
+                      '5':'stop' if cfg['enabled'] else 'start'}.get(ask('请选择','0'))
         else:
             print('  尚未绑定。开启后会向指定会话发送整机流量与服务提醒。\n  1. 开启监控\n  0. 返回')
             action = 'install' if ask('请选择','0')=='1' else None
@@ -6458,7 +6458,7 @@ def main(action, role):
         if action=='install' and not cfg:
             require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
             require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
-            initial = dict(role=role, at='12:00', limit=0, enabled=False, daily=True, weekly=False,
+            initial = dict(role=role, at='12:00', enabled=False, daily=True, weekly=False,
                            monthly=False, health=True, boot=False, login=False)
             cfg = bind(initial)
             save(CFG,cfg)
@@ -6494,7 +6494,7 @@ def main(action, role):
             require(send(cfg,cfg['name']+'\n监控测试成功。'),'发送失败。请检查绑定和网络。')
             print('测试通知已发送。')
         elif action=='settings':
-            settings(cfg)
+            settings(cfg,advanced=not interactive)
         elif action=='bind':
             candidate = bind(cfg)
             db['pending'] = {}
@@ -6547,7 +6547,7 @@ run_vps_monitor() {
 pause_panel() {
   [[ -t 1 ]] || return 0
   printf '\n'
-  IFS= read -rs -p '按 Enter 返回控制面板……' </dev/tty || true
+  IFS= read -rs -p '按 Enter 返回控制面板……' </dev/tty || PANEL_EXIT_REQUESTED=1
   printf '\n'
 }
 
@@ -6584,7 +6584,7 @@ run_panel_action() {
     trap 'on_signal 129' HUP
     # Confirmation dialogs take the lock only after the operator accepts.
     case $1 in
-      core_panel|maintenance_panel|uninstall_all|reinstall_panel) ;;
+      uninstall_all|reinstall_panel) ;;
       run_vps_monitor|speed_panel) panel_relock_if_interactive; exec 9>&- ;;
       *) panel_relock_if_interactive ;;
     esac
@@ -6597,15 +6597,21 @@ run_panel_action() {
   set -e
   trap 'on_error $? $LINENO' ERR
   if (( rc != 0 )); then
-    warn "操作未完成（退出码 ${rc}）。你可以返回面板重试或运行诊断。"
+    warn "操作未完成（退出码 ${rc}）。请查看上方提示。"
   fi
   pause_panel
 }
 
-# Only emit ordinary lines and, on color terminals, SGR. A terminal may
-# restore an unrelated saved cursor if we leave a screen we never entered.
+panel_clear() {
+  [[ -t 1 && ${TERM:-dumb} != dumb ]] || return 0
+  # Preserve scrollback and avoid altering terminal modes.
+  clear -x 2>/dev/null || :
+}
+
 panel_header() {
   local width bar
+  if [[ ${PANEL_DRAWN:-0} == 1 ]]; then panel_clear; fi
+  PANEL_DRAWN=1
   width=$(stty size </dev/tty 2>/dev/null) || width=""
   width=${width##* }
   [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=40
@@ -6663,6 +6669,7 @@ panel_invalid() {
 }
 
 monitor_panel() {
+  panel_clear
   run_panel_action run_vps_monitor menu
 }
 
@@ -6686,6 +6693,10 @@ prepare_reinstallation() (
     if grep -Eq '^next_entry=.' <<<"$boot"; then die "已有下次启动安排，已取消。"; fi
   fi
   trusted_local_directory /root || die "请先检查 /root 的权限。"
+  if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    apt_get_with_lock_wait update -qq
+    apt_get_with_lock_wait install -y --no-install-recommends ca-certificates curl
+  fi
   dir=$(mktemp -d /root/telemt-reinstall.XXXXXXXX) || die "无法建立私有工作目录。"
   cd "$dir" || exit 1
   info "正在下载并校验重装工具…"
@@ -6727,7 +6738,7 @@ menu_fresh() {
   else
     printf '  单机直连仅支持 x86_64\n'
   fi
-  printf '  2. 三台    一台入口，两台后端\n\n  8. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
+  printf '  2. 三台    一台入口，两台后端\n\n  5. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
   read_panel_choice '请选择' "$default" || return 0
@@ -6762,98 +6773,9 @@ menu_fresh() {
         esac
         return 0
       done ;;
-    8) run_panel_action reinstall_panel ;;
+    5) run_panel_action reinstall_panel ;;
     0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
     *) panel_invalid ;;
-  esac
-}
-
-maintenance_panel() {
-  load_state || die "未安装节点。"
-  require_current_state
-  local confirmation action index
-  printf '\n维护操作不会自动登录其他节点。\n'
-  if [[ $TDH_ROLE == entry ]]; then
-    printf '  1. 暂停向后端 A 分配新连接\n'
-    printf '  2. 恢复向后端 A 分配新连接\n'
-    printf '  3. 暂停向后端 B 分配新连接\n'
-    printf '  4. 恢复向后端 B 分配新连接\n'
-  fi
-  printf '  5. 仅回退管理脚本\n'
-  printf '  0. 返回\n'
-  read_panel_choice '请选择' 0 || return 0
-  case $PANEL_CHOICE in
-    0) return 0 ;;
-    1|2|3|4)
-      [[ $TDH_ROLE == entry ]] || { warn "该操作只能在入口运行。"; return 0; }
-      case $PANEL_CHOICE in
-        1) action=drain index=1 ;; 2) action=resume index=1 ;;
-        3) action=drain index=2 ;; 4) action=resume index=2 ;;
-      esac
-      warn "排空只影响新连接；后端重启会断开仍未结束的旧会话。"
-      warn "排空期间不要重载或重启入口；维护完成须回来恢复该后端。"
-      ;;
-    5) action=manager; info "仅恢复上次管理脚本备份，保持服务、配置和代理链接。" ;;
-    *) warn "无效选择。"; return 0 ;;
-  esac
-  printf '确认操作请输入 MAINTENANCE，其他输入取消：' >&2
-  read -r confirmation </dev/tty || return 0
-  [[ $confirmation == MAINTENANCE ]] || { info "已取消维护。"; return 0; }
-  panel_relock_if_interactive
-  if [[ $action == manager ]]; then
-    rollback_manager
-  else
-    backend_maintenance "$action" "$index"
-  fi
-}
-
-core_panel() {
-  load_state || die "未安装节点。"
-  require_current_state
-  [[ $TDH_ROLE == direct || $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "核心维护适用于中转后端或单机直连。"
-  local confirmation current
-  current=$(telemt_binary_is_expected --print-version) || current="未知或未通过身份校验"
-  printf '\n当前核心：%s\n' "$current"
-  printf '  1) 切换到 replay1（x86_64 新安装默认）\n'
-  if [[ $TDH_ROLE == direct ]]; then
-    printf '  2) 切换到固定的官方核心\n'
-    printf '  3) 回退上一核心事务\n'
-  else
-    printf '  2) 切换到 balanced2（x86_64 上一稳定基线）\n'
-    printf '  3) 切换到兼容的官方核心（高 RTT 已知速度代价）\n'
-    printf '  4) 回退上一核心事务\n'
-    printf '  5) 切换到 security2.2（x86_64 上一默认核心）\n'
-  fi
-  printf '  0) 返回（默认）\n'
-  read_panel_choice '请选择' 0 || return 0
-  if [[ $TDH_ROLE == direct ]]; then
-    case $PANEL_CHOICE in
-      1|0) ;;
-      2) PANEL_CHOICE=3 ;;
-      3) PANEL_CHOICE=4 ;;
-      *) warn "无效选择。"; return 0 ;;
-    esac
-  fi
-  case $PANEL_CHOICE in
-    1|2|3|4|5) ;;
-    0) return 0 ;;
-    *) warn "无效选择。"; return 0 ;;
-  esac
-  if [[ $TDH_ROLE == direct ]]; then
-    warn "核心重启会中断单机当前连接。"
-  else
-    warn "请先在入口排空本后端并确认备用健康；核心重启会中断本后端现有会话。"
-  fi
-  printf '已完成维护准备才输入 MAINTENANCE，其他输入取消：' >&2
-  read -r confirmation </dev/tty || return 0
-  [[ $confirmation == MAINTENANCE ]] || { info "已取消核心维护。"; return 0; }
-  panel_relock_if_interactive
-  case $PANEL_CHOICE in
-    1) manage_core upgrade --maintenance replay1 ;;
-    2) manage_core upgrade --maintenance balanced2 ;;
-    3) manage_core upgrade --maintenance ;;
-    4) manage_core rollback --maintenance ;;
-    5) manage_core upgrade --maintenance security2.2 ;;
   esac
 }
 
@@ -6878,133 +6800,37 @@ panel_entry_health() {
 }
 
 panel_summary() {
-  local unit port role active version count started uptime elapsed monitor=未安装
+  local unit role active monitor=未绑定 server=''
   case $TDH_ROLE in
-    entry) unit=telemt-dual-hop-haproxy.service port=$TDH_PUBLIC_PORT role=中转入口 ;;
-    direct) unit=$TDH_DIRECT_UNIT port=$TDH_PUBLIC_PORT role=单机直连 ;;
+    entry) unit=telemt-dual-hop-haproxy.service role=中转入口 ;;
+    direct) unit=$TDH_DIRECT_UNIT role=单机直连 ;;
     backend1|backend2)
-      unit=telemt-dual-hop-telemt.service port=$TDH_TELEMT_PORT role='后端 A'
+      unit=telemt-dual-hop-telemt.service role='后端 A'
       if [[ $TDH_ROLE == backend2 ]]; then role='后端 B'; fi ;;
   esac
   active=$(timeout 2 systemctl show -p ActiveState --value "$unit" 2>/dev/null) || active=unknown
   case $active in
     active) printf '  %s● 服务运行中%s    %s\n' "$C_GREEN" "$C_RESET" "$role" ;;
+    activating|deactivating) printf '  %s● 服务正在切换%s    %s\n' "$C_YELLOW" "$C_RESET" "$role" ;;
     failed|inactive) printf '  %s● 服务未运行%s    %s\n' "$C_RED" "$C_RESET" "$role" ;;
     *) printf '  %s● 状态未核实%s    %s\n' "$C_YELLOW" "$C_RESET" "$role" ;;
   esac
   if [[ $TDH_ROLE == entry ]]; then
     panel_entry_health
-  elif [[ $TDH_ROLE == direct ]]; then
-    if [[ $active == active ]] &&
-        started=$(timeout 2 systemctl show -p ActiveEnterTimestampMonotonic --value "$unit" 2>/dev/null) &&
-        [[ $started =~ ^[1-9][0-9]*$ ]] && read -r uptime _ </proc/uptime; then
-      elapsed=$(( ${uptime%%.*} - started / 1000000 ))
-      if (( elapsed >= 0 )); then
-        printf '  运行时间    %d 天 %d 小时 %d 分\n' "$((elapsed/86400))" "$((elapsed/3600%24))" "$((elapsed/60%60))"
-      fi
-    fi
-    version=$(bbr_socket_version 2>/dev/null) || version=unknown
-    case $version in
-      1|2|3) printf '  网络优化    BBRv%s\n' "$version" ;;
-      *) printf '  BBR 版本    未核实\n' ;;
-    esac
-  else
+  elif [[ $TDH_ROLE == backend* ]]; then
     if wireguard_handshake_is_fresh "$WG_INTERFACE"; then
       printf '  中转隧道    最近已握手\n'
     else
       printf '  中转隧道    请检查\n'
     fi
   fi
-  if [[ $active == active ]] &&
-      count=$(timeout 2 ss -Hnt4 state established "sport = :$port" 2>/dev/null | awk 'END {print NR}'); then
-    printf '  当前连接    %s\n' "$count"
-  else
-    printf '  当前连接    暂无数据\n'
-  fi
   if [[ -f /var/lib/telemt-monitor/settings.json ]]; then
     monitor=已停止
     if timeout 2 systemctl is-active --quiet telemt-monitor.timer 2>/dev/null; then monitor=采集中; fi
+    server=$(monitor_command name 2>/dev/null) || server=''
   fi
+  [[ -z $server ]] || printf '  服务器      %s\n' "$server"
   printf '  监控        %s\n\n' "$monitor"
-}
-
-panel_diagnostics() {
-  local PANEL_CHOICE
-  panel_header '状态与诊断'
-  printf '%s\n' '  1. 一键诊断' '  2. 查看服务状态' '  3. 查看速度与延迟'
-  if [[ $TDH_ROLE != backend* ]]; then printf '  4. 检查 TLS 证书\n'; fi
-  if [[ $TDH_ROLE != entry ]]; then printf '  5. 尝试恢复服务\n'; fi
-  printf '  0. 返回\n'
-  while read_panel_choice '请选择' 0; do
-    case $PANEL_CHOICE in
-      1) run_panel_action diagnose ;;
-      2) run_panel_action show_status ;;
-      3) run_panel_action speed_panel ;;
-      4) if [[ $TDH_ROLE != backend* ]]; then run_panel_action check_entry_tls; else panel_invalid; continue; fi ;;
-      5) if [[ $TDH_ROLE != entry ]]; then run_panel_action recover_backend; else panel_invalid; continue; fi ;;
-      0|q|Q) return 0 ;;
-      *) panel_invalid; continue ;;
-    esac
-    return 0
-  done
-}
-
-panel_settings() {
-  local PANEL_CHOICE
-  panel_header '更多设置'
-  if [[ $TDH_ROLE == entry ]]; then
-    printf '%s\n' '  1. 配对与启用入口' '  2. 后端维护与管理器回退'
-  else
-    printf '%s\n' '  1. 重启代理服务' '  2. 网络优化与内核状态' \
-      '  3. 核心维护与回退' '  4. 管理器回退'
-    if [[ $TDH_ROLE == direct ]]; then printf '  5. 自动恢复设置\n'; fi
-  fi
-  printf '\n  8. 重装 Debian 13（清空系统盘）\n  9. 卸载代理\n  0. 返回\n'
-  while read_panel_choice '请选择' 0; do
-    case $TDH_ROLE:$PANEL_CHOICE in
-      *:0|*:q|*:Q) return 0 ;;
-      *:8) run_panel_action reinstall_panel ;;
-      *:9)
-        printf '%s\n' '  1. 卸下服务，保留配置和程序备份' '  2. 完全卸载，删除密钥和监控记录' '  0. 取消'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1)
-            warn "代理和监控将停用。保留管理入口、系统调优、网络规则及本机恢复文件。"
-            read_panel_choice '输入 y 确认停用' n || return 0
-            [[ $PANEL_CHOICE == [yY] ]] || return 0
-            run_panel_action retain_services keep ;;
-          2) warn "将删除本机配置、密钥和监控记录，原链接会失效。"; run_panel_action uninstall_all ;;
-          0|q|Q) return 0 ;;
-          *) panel_invalid; continue ;;
-        esac ;;
-      entry:1) panel_pairing ;;
-      entry:2) run_panel_action maintenance_panel ;;
-      entry:*) panel_invalid; continue ;;
-      direct:1|backend?:1)
-        warn "重启将断开这台服务器上的现有连接。"
-        if [[ $TDH_ROLE != direct ]]; then warn "请先在入口排空该后端，确认备用可用。"; fi
-        read_panel_choice '输入 y 确认重启' n || return 0
-        [[ $PANEL_CHOICE == [yY] ]] || return 0
-        run_panel_action recover_backend --restart ;;
-      direct:2|backend?:2) run_panel_action show_bbr_status ;;
-      direct:3|backend?:3) run_panel_action core_panel ;;
-      direct:4|backend?:4)
-        read_panel_choice '仅回退管理器？输入 y 确认' n || return 0
-        [[ $PANEL_CHOICE == [yY] ]] || return 0
-        run_panel_action rollback_manager ;;
-      direct:5)
-        printf '%s\n' '  1. 开启无响应自动恢复' '  2. 关闭并清除恢复记录' '  0. 返回'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action enable_direct_watch ;;
-          2) run_panel_action disable_direct_watch ;;
-          0|q|Q) return 0 ;;
-          *) panel_invalid; continue ;;
-        esac ;;
-      *) panel_invalid; continue ;;
-    esac
-    return 0
-  done
 }
 
 panel_pairing() {
@@ -7035,7 +6861,7 @@ panel_pairing() {
 }
 
 menu_existing() {
-  local PANEL_CHOICE first='代理链接'
+  local PANEL_CHOICE first='查看代理链接'
   panel_header
   if ! state_is_current; then
     warn '检测到不兼容的旧配置。请使用兼容版本，现有服务和配置已保留。'
@@ -7050,10 +6876,11 @@ menu_existing() {
       kept|restoring) next=(retain_services restore); printf '  1. 使用保留的配置恢复服务\n' ;;
       *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
     esac
-    printf '  9. 完全卸载（删除配置与密钥）\n  0. 退出\n'
+    printf '  5. 重装 Debian 13\n  9. 完全卸载（删除配置与密钥）\n  0. 退出\n'
     read_panel_choice '请选择' 0 || return 0
     case $PANEL_CHOICE in
       1) run_panel_action "${next[@]}" ;;
+      5) run_panel_action reinstall_panel ;;
       9) run_panel_action uninstall_all ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid ;;
@@ -7068,7 +6895,7 @@ menu_existing() {
     if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
   fi
   printf '  1. %s\n' "$first"
-  printf '%s\n' '  2. 状态与诊断' '  3. Telegram 监控' '  4. 检查更新' '  5. 更多设置' '' '  0. 退出'
+  printf '%s\n' '  2. 网络状态' '  3. TG Bot 监控' '  4. 检查更新' '  5. 重装 Debian 13' '' '  0. 退出'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
       1)
@@ -7082,10 +6909,10 @@ menu_existing() {
             fi ;;
           direct) run_panel_action show_links ;;
         esac ;;
-      2) panel_diagnostics ;;
+      2) panel_header '网络状态'; run_panel_action speed_panel ;;
       3) monitor_panel ;;
       4) run_panel_action update_manager ;;
-      5) panel_settings ;;
+      5) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
     esac
@@ -7094,7 +6921,7 @@ menu_existing() {
 }
 
 control_panel() {
-  local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE=''
+  local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE='' PANEL_DRAWN=0
   while (( PANEL_EXIT_REQUESTED == 0 )); do
     panel_snapshot
     (( PANEL_EXIT_REQUESTED == 0 )) || return 0
