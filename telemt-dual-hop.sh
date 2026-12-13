@@ -9,8 +9,9 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.0"
+readonly TDH_VERSION="2.2.1"
 # TDH_MONITOR_FORMAT=1
+# TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
 readonly TDH_CONFIG_SCHEMA="5"
 readonly TDH_PROTOCOL_VERSION="1.2.1"
@@ -757,6 +758,9 @@ def main(action, manager, root, running, expected=''):
     atomic(staged,candidate)
     validate(staged,candidate,current)
     require(checked(root/'state.env')==before and checked(manager)==current)
+    if action=='rollback' and b'# TDH_SSH_LOGIN_HOOK=2' not in candidate.splitlines():
+        subprocess.run(['bash',manager,'--monitor-legacy-hook'],
+                       stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=15)
     atomic(base/'before',current)
     if backup:
         atomic(base/'backup',backup)
@@ -4515,7 +4519,7 @@ wait_backend_links() {
 
 bbr_socket_version() {
   # TCP_CC_INFO returns the running socket's congestion-control diagnostics.
-  timeout 3 python3 - <<'PY'
+  timeout 3 python3 -I - <<'PY'
 import socket
 with socket.socket() as listener, socket.socket() as client:
     listener.bind(("127.0.0.1", 0))
@@ -4525,7 +4529,7 @@ with socket.socket() as listener, socket.socket() as client:
     with listener.accept()[0] as peer:
         algorithm = client.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16).split(b"\0")[0]
         if algorithm not in (b"bbr", b"bbr2", b"bbr3"):
-            print("unknown")
+            print("off")
         else:
             info = client.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_CC_INFO", 26), 128)
             if len(info) == 20 and algorithm == b"bbr":
@@ -4540,11 +4544,39 @@ PY
 show_bbr_status() {
   local version
   version=$(bbr_socket_version 2>/dev/null) || version=unknown
+  if [[ $version == off ]]; then version=未启用; fi
   printf '内核 %s，TCP 默认算法 %s，回环新连接 BBR 版本 %s\n' \
     "$(uname -r)" "$(sysctl -n net.ipv4.tcp_congestion_control)" "$version"
   if [[ -f $TDH_BBR_GUARD ]]; then
     info "原生内核仍是回退项。下次启动项请查看 grub-editenv list。"
   fi
+}
+
+bbr_trial_pending() {
+  [[ -f $TDH_BBR_GUARD && -f /etc/systemd/system/$TDH_BBR_UNIT ]] || return 1
+  local boot entry
+  boot=$(timeout 2 grub-editenv list 2>/dev/null) || return 1
+  entry=$(grub_kernel_entry "$TDH_BBR_KERNEL" 2>/dev/null) || return 1
+  grep -Fxq "next_entry=$entry" <<<"$boot"
+}
+
+panel_bbr_status() {
+  local actual caption color=$C_YELLOW
+  actual=$(bbr_socket_version 2>/dev/null) || actual=unknown
+  case $actual in
+    3) caption='已启用'; color=$C_GREEN ;;
+    *)
+      if bbr_trial_pending; then
+        caption='等待重启 · 已安排试用'
+      else
+        case $actual in
+          1|2) caption="未启用 · 当前 BBRv$actual" ;;
+          off) caption='未启用' ;;
+          *) caption='版本未核实' ;;
+        esac
+      fi ;;
+  esac
+  printf '  BBRv3       %s%s%s\n' "$color" "$caption" "$C_RESET"
 }
 
 grub_kernel_entry() {
@@ -5279,12 +5311,13 @@ import sys
 
 def summary(report):
     rates = report['egress_MBps']
-    print('默认出口 · 全机当前流量')
+    print('  当前流量 · 默认出口')
     if 'rx_bytes' in rates and 'tx_bytes' in rates:
-        print(f"接收 {rates['rx_bytes']:.2f} MB/s    发送 {rates['tx_bytes']:.2f} MB/s")
+        print(f"  接收        {rates['rx_bytes']:>7.2f} MB/s")
+        print(f"  发送        {rates['tx_bytes']:>7.2f} MB/s")
     else:
-        print('暂时无法读取出口速度')
-    print('这是实时流量，不代表带宽上限。')
+        print('  暂时无法读取出口速度。')
+    print('\n  连接延迟 · 往返中位数')
     tcp = report['tcp']
     labels = {'user-direct':'用户到单机', 'direct-upstream':'单机到上游',
               'user-entry':'用户到入口', 'entry-backend':'入口到后端',
@@ -5297,24 +5330,24 @@ def summary(report):
         group = tcp[key]
         median = group['rtt_ms_median']
         if median is not None:
-            print(f"{label}    {median:.1f} ms（{group['count']} 条连接，往返中位数）")
+            print(f"  {label}  {median:>7.1f} ms    {group['count']} 条连接")
             shown = True
         backlog += group['send_q_bytes']
     if not shown:
-        print('暂无连接延迟数据，传输文件时再查看。')
+        print('  暂无连接延迟数据，传输文件时再查看。')
     if backlog >= 1048576:
-        print(f'当前待发送 {backlog/1048576:.1f} MiB')
+        print(f'  当前待发送 {backlog/1048576:.1f} MiB')
     cpu = report.get('cpu', {})
     if (cpu.get('steal_percent') or 0) >= 5:
-        print(f"虚拟机 CPU 等待占比 {cpu['steal_percent']:.1f}%，主机负载可能影响速度。")
+        print(f"  虚拟机 CPU 等待占比 {cpu['steal_percent']:.1f}%，主机负载可能影响速度。")
     elif (cpu.get('busy_percent') or 0) >= 90:
-        print(f"整机 CPU 使用率 {cpu['busy_percent']:.1f}%，请查看高负载进程。")
+        print(f"  整机 CPU 使用率 {cpu['busy_percent']:.1f}%，请查看高负载进程。")
     stats = report['system_counters_delta']
     out, retries = stats.get('Tcp.OutSegs'), stats.get('Tcp.RetransSegs')
     if out and retries is not None:
-        print(f'全机 TCP 发出 {out} 段，重传 {retries} 段')
+        print(f'  全机 TCP 发出 {out} 段，重传 {retries} 段')
     if stats.get('TcpExt.TCPMemoryPressures') or stats.get('Vm.oom_kill'):
-        print('检测到内存压力，请先检查可用内存。')
+        print('  检测到内存压力，请先检查可用内存。')
 
 
 if __name__ == '__main__':
@@ -5331,6 +5364,8 @@ speed_report() {
 }
 
 speed_panel() {
+  if [[ $TDH_ROLE == direct ]]; then panel_bbr_status; fi
+  printf '\n'
   printf '正在采样，请稍候…\n'
   speed_report
 }
@@ -5951,8 +5986,7 @@ backend_response_again() {
   load_state || die "尚未安装。"
   [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "仅后端可生成回执。"
   require_current_state
-  RESPONSE_LINK_A=$(query_telemt_link "$TDH_API_PORT" line_a "$TDH_DOMAIN_A")
-  RESPONSE_LINK_B=$(query_telemt_link "$TDH_API_PORT" line_b "$TDH_DOMAIN_B")
+  wait_backend_links 5 once || die "暂时无法读取两条线路的回执，请查看网络状态后重试。"
   backend_pub=$(wg pubkey <"${TDH_KEY_DIR}/backend.key")
   generate_response_code "$backend_pub"
 }
@@ -5963,10 +5997,12 @@ monitor_command() {
 import datetime as dt
 import fcntl
 import getpass
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -5974,7 +6010,9 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
+import warnings
 
 BASE = Path('/var/lib/telemt-monitor')
 CFG = BASE / 'settings.json'
@@ -6015,6 +6053,32 @@ AccuracySec=5s
 WantedBy=timers.target
 """
 LOGIN = """#!/usr/bin/python3 -I
+# Telemt monitor v2
+import ipaddress, json, os, re, subprocess, tempfile, time
+from pathlib import Path
+root = Path('/var/lib/telemt-monitor')
+if os.environ.get('PAM_SERVICE') == 'sshd' and os.environ.get('PAM_TYPE') == 'open_session':
+    try:
+        user, host = (os.environ.get(k,'') for k in ('PAM_USER','PAM_RHOST'))
+        if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',user) or not 1 <= len(host) <= 64 or '%' in host:
+            raise ValueError()
+        host = str(ipaddress.ip_address(host))
+        if not (root/'active').is_file() or len(list(root.glob('login.*'))) >= 32:
+            raise ValueError()
+        os.umask(0o077)
+        fd, name = tempfile.mkstemp(prefix='.ssh-',dir=root)
+        try:
+            with os.fdopen(fd,'w') as event:
+                json.dump([user,host],event)
+            os.replace(name,root/f'login.{time.time_ns()}.{os.getpid()}')
+            subprocess.Popen(['/usr/bin/systemctl','--quiet','--no-block','start','telemt-monitor.service'],
+                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={})
+        finally:
+            Path(name).unlink(missing_ok=True)
+    except (OSError,ValueError):
+        pass
+"""
+PREVIOUS_LOGIN = """#!/usr/bin/python3 -I
 # Telemt monitor v2
 import json, os, time
 from pathlib import Path
@@ -6104,29 +6168,101 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send(cfg, text):
-    # No token in argv, journal, query strings, redirect targets or error messages.
-    data = urllib.parse.urlencode(dict(chat_id=cfg['chat'], text=text,
-                                      disable_web_page_preview='true')).encode()
-    url = 'https://api.telegram.org/bot' + cfg['token'] + '/sendMessage'
+class BotAPIError(Exception):
+    pass
+
+
+def bot_api(token, method, data, timeout=7):
+    # The token is never passed to another process, printed or forwarded.
+    url = f'https://api.telegram.org/bot{token}/{method}'
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     try:
-        with opener.open(url, data, timeout=7) as response:
-            return json.loads(response.read(65536)).get('ok') is True
-    except Exception:
+        with opener.open(url, urllib.parse.urlencode(data).encode(), timeout=timeout) as response:
+            raw = response.read(524289)
+            if len(raw) > 524288:
+                raise BotAPIError(0)
+            packet = json.loads(raw)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise BotAPIError(error.code) from None
+    except (ValueError, OSError):
+        raise BotAPIError(0) from None
+    if not isinstance(packet,dict) or packet.get('ok') is not True or 'result' not in packet:
+        raise BotAPIError(0)
+    return packet['result']
+
+
+def send(cfg, text):
+    try:
+        bot_api(cfg['token'],'sendMessage',dict(chat_id=cfg['chat'],text=text,
+                                                 disable_web_page_preview='true'))
+        return True
+    except BotAPIError:
         return False
 
 
+def paired_chat(token, wait=180):
+    try:
+        bot = bot_api(token,'getMe',{})
+        webhook = bot_api(token,'getWebhookInfo',{})
+    except BotAPIError:
+        raise ValueError('无法验证机器人，请检查 Token 和服务器网络。') from None
+    username = bot.get('username','') if isinstance(bot,dict) else ''
+    require(isinstance(username,str) and re.fullmatch(r'[A-Za-z0-9_]{5,32}',username),
+            '无法读取机器人用户名。')
+    require(isinstance(webhook,dict) and webhook.get('url')=='',
+            '该机器人已配置 Webhook 或状态未知，请使用专用机器人。')
+    nonce = 'tdh_' + secrets.token_urlsafe(24)
+    expected = '/start ' + nonce
+    print('\n  打开链接，在 Telegram 点「开始」\n'
+          f'  https://t.me/{username}?start={nonce}\n'
+          f'\n  等待确认 · {wait//60} 分钟 · Ctrl+C 取消\n',flush=True)
+    deadline = time.monotonic() + wait
+    cursor = 0
+    while (remaining := deadline-time.monotonic()) >= 1:
+        try:
+            updates = bot_api(token,'getUpdates',
+                              dict(offset=cursor,limit=20,timeout=min(8,max(0,int(remaining)-2))),
+                              timeout=min(10,remaining))
+        except BotAPIError as error:
+            code = error.args[0]
+            if code == 409:
+                raise ValueError('机器人正被其他程序读取。请稍后绑定或使用专用机器人。') from None
+            if code in (401,403,404):
+                raise ValueError('机器人验证失效，请检查 Bot Token。') from None
+            time.sleep(min(1,max(0,deadline-time.monotonic())))
+            continue
+        if time.monotonic() >= deadline:
+            break
+        require(isinstance(updates,list),'Telegram 返回的消息格式异常。')
+        # Do not use a negative offset, which immediately deletes older updates.
+        for update in updates:
+            if not isinstance(update,dict) or type(update.get('update_id')) is not int:
+                continue
+            cursor = max(cursor,update['update_id']+1)
+            message = update.get('message')
+            if not isinstance(message,dict) or message.get('text') != expected:
+                continue
+            sender, chat = message.get('from'),message.get('chat')
+            if not isinstance(sender,dict) or not isinstance(chat,dict):
+                continue
+            uid = sender.get('id')
+            if (type(uid) is int and 0 < uid < 2**52 and sender.get('is_bot') is False
+                    and chat.get('type') == 'private' and chat.get('id') == uid):
+                return str(uid)
+    raise ValueError('绑定链接已过期，请重新开启监控。')
+
+
 def bind(cfg):
-    name = valid_name(ask('服务器名称', cfg.get('name', socket.gethostname())))
-    token = getpass.getpass('Bot Token（输入隐藏）：').strip()
+    name = cfg.get('name') or ''.join(c for c in socket.gethostname() if c.isprintable())[:80].strip() or 'Telemt'
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error',getpass.GetPassWarning)
+            token = getpass.getpass('Bot Token（隐藏输入）  ').strip()
+    except getpass.GetPassWarning:
+        raise ValueError('请在交互式 SSH 终端输入 Bot Token。') from None
     require(re.fullmatch(r'\d{5,16}:[A-Za-z0-9_-]{30,100}', token), 'Bot Token 格式不正确。')
-    chat = ask('请先向机器人发消息，再输入接收人的 Chat ID')
-    require(re.fullmatch(r'-?[1-9]\d{0,18}', chat), 'Chat ID 格式不正确。')
-    require(ask(f'向 {chat} 发送绑定测试？输入 y 确认', 'n').lower() == 'y', '已取消。')
-    candidate = dict(cfg, name=name, token=token, chat=chat)
-    require(send(candidate, name + '\n监控测试成功。'), '发送失败，未保存新绑定。请检查网络和接收人。')
-    return candidate
+    return dict(cfg,name=valid_name(name),token=token,chat=paired_chat(token))
 
 
 def periods(now):
@@ -6283,20 +6419,28 @@ def tick(cfg, db):
     observe(cfg,db,result,now)
     for path in sorted(BASE.glob('login.*'))[:8]:
         if cfg.get('login'):
-            user,host = json.loads(path.read_text())
-            if user.isprintable() and host.isprintable():
+            try:
+                checked(path)
+                require(path.stat().st_size <= 1024,'登录记录过长。')
+                user,host = json.loads(path.read_text())
+                require(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',user) and len(host)<=64 and '%' not in host,
+                        '登录记录格式异常。')
+                host = str(ipaddress.ip_address(host))
                 when = dt.datetime.fromtimestamp(path.stat().st_mtime,ZONE).strftime('%F %T')
-                enqueue(db,path.name,f"{cfg['name']} SSH 登录\n用户: {user}\n来源: {host}\n时间: {when}")
+            except (OSError,TypeError,ValueError):
+                pass
+            else:
+                enqueue(db,path.name,f"{cfg['name']} · SSH 登录\n用户  {user}\n来源 IP  {host}\n时间  {when}")
         save(DB,db)
-        path.unlink()
+        path.unlink(missing_ok=True)
     queue = db.get('pending',{})
     for key in list(queue):
-        if re.fullmatch(r'limit\d{4}-\d{2}',key):
+        if re.fullmatch(r'limit\d{4}-\d{2}',key) or (key.startswith('login.') and not cfg.get('login')):
             del queue[key]
     save(DB,db)
     ready = [key for key, job in queue.items() if job['retry'] <= now]
     # A delayed report must not hold up an alert or a recovery message.
-    ready.sort(key=lambda key: not key.startswith('state'))
+    ready.sort(key=lambda key: not key.startswith(('state','login.')))
     for key in ready[:3]:
         job = queue[key]
         if job.get('sending'):
@@ -6322,12 +6466,14 @@ def login_hook(enabled):
     original = PAM.read_text()
     if os.path.lexists(HOOK):
         checked(HOOK,False)
-        require(HOOK.read_text()==LOGIN, '已有其他登录钩子，未覆盖。')
+        contents = HOOK.read_bytes()
+        require(contents in (LOGIN.encode(),PREVIOUS_LOGIN.encode()),'已有其他登录钩子，未覆盖。')
     if enabled:
         require('vps-monitor' not in original, '检测到原监控登录提醒，请先在原程序中关闭。')
         atomic(HOOK,LOGIN,0o755)
         if PAM_LINE not in original.splitlines():
-            atomic(PAM, original.rstrip('\n')+'\n'+PAM_LINE+'\n',stat.S_IMODE(PAM.stat().st_mode))
+            separator = '\n' if original and not original.endswith('\n') else ''
+            atomic(PAM, original+separator+PAM_LINE+'\n',stat.S_IMODE(PAM.stat().st_mode))
     else:
         if PAM_LINE in original.splitlines():
             atomic(PAM,''.join(x for x in original.splitlines(True) if x.rstrip('\n') != PAM_LINE),
@@ -6356,7 +6502,7 @@ def units(enable, purge=False):
 
 
 def settings(cfg, advanced=False):
-    keys = list(FLAGS) if advanced else ['daily','monthly','health']
+    keys = list(FLAGS) if advanced else [key for key in FLAGS if key!='login']
     while True:
         for i,key in enumerate(keys,1):
             print(f"  {i}. {FLAGS[key]}    " + ('开启' if cfg[key] else '关闭'))
@@ -6372,7 +6518,8 @@ def settings(cfg, advanced=False):
                     print('将向 SSH 登录配置添加可撤销的通知钩子，发送用户、来源与时间。')
                     if ask('确认开启请输入 LOGIN') != 'LOGIN':
                         continue
-                login_hook(not cfg[key])
+                if cfg.get('enabled') or HOOK.exists():
+                    login_hook(not cfg[key])
             cfg[key] = not cfg[key]
         elif choice == at_choice:
             at = ask('报告时间 HH:MM',cfg['at'])
@@ -6388,6 +6535,17 @@ def status(cfg, db):
     print('  服务器名称    '+cfg['name'])
     print('  定时采集      '+('已开启' if cfg['enabled'] and active('telemt-monitor.timer') else '未运行'))
     print('  日报时间      '+(cfg['at']+' 北京时间' if cfg['daily'] else '关闭'))
+    login = '关闭'
+    if cfg.get('login'):
+        login = '暂停'
+        if cfg['enabled']:
+            try:
+                checked(HOOK,False)
+                checked(PAM,False)
+                login = '开启' if PAM_LINE in PAM.read_text().splitlines() else '未生效'
+            except (OSError,ValueError):
+                login = '未生效'
+    print('  SSH 登录提醒  '+login)
     key = periods(dt.datetime.now(ZONE))['monthly']
     month = db.get('periods',{}).get('monthly',{}).get(key)
     if month and month['seconds']:
@@ -6409,7 +6567,7 @@ def main(action, role):
     if action=='tick':
         os.nice(8)
     if not BASE.exists() and action not in ('install','menu'):
-        require(action in ('tick','purge'),'尚未开启监控。')
+        require(action in ('tick','purge','legacy-hook'),'尚未开启监控。')
         return
     BASE.mkdir(mode=0o700,exist_ok=True)
     s = BASE.lstat()
@@ -6424,18 +6582,39 @@ def main(action, role):
         snapshot = load(CFG)
         cfg = snapshot
         db = load(DB)
-        print('\n  TG Bot 监控\n  ────────────────────────\n')
+        print()
         if cfg:
             status(cfg,db)
-            print('\n  1. 发送测试消息\n  2. 日报、月报与故障提醒\n  3. 修改服务器名称\n  4. 更换机器人')
-            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n\n  0. 返回')
-            action = {'1':'test','2':'settings','3':'rename','4':'bind',
-                      '5':'stop' if cfg['enabled'] else 'start'}.get(ask('请选择','0'))
+            print('\n  1. 发送测试消息\n  2. 报表和运行提醒\n  3. 修改服务器名称\n  4. 更换机器人')
+            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控'))
+            print('  6. '+('关闭' if cfg.get('login') else '开启')+' SSH 登录提醒\n\n  0. 返回')
+            choices = {'1':'test','2':'settings','3':'rename','4':'bind',
+                       '5':'stop' if cfg['enabled'] else 'start','6':'login'}
         else:
-            print('  尚未绑定。开启后会向指定会话发送整机流量与服务提醒。\n  1. 开启监控\n  0. 返回')
-            action = 'install' if ask('请选择','0')=='1' else None
-        if not action:
-            return
+            print('  状态          未绑定\n\n  1. 绑定机器人，启用日报和 SSH 登录提醒\n\n  0. 返回')
+            choices = {'1':'install'}
+        while True:
+            choice = ask('请选择','0')
+            if choice in ('0','q','Q'):
+                return 3
+            if choice in choices:
+                action = choices[choice]
+                break
+            print('  请输入菜单中的数字。')
+    candidate = None
+    if action in ('install','bind'):
+        # Pairing waits on Telegram, so leave the sampler's lock free.
+        if snapshot is None:
+            snapshot = load(CFG)
+        if action == 'install' and not snapshot:
+            require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
+            require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
+            initial = dict(role=role, at='12:00', enabled=False, daily=True, weekly=False,
+                           monthly=False, health=True, boot=False, login=interactive)
+            candidate = bind(initial)
+        elif action == 'bind':
+            require(snapshot,'尚未开启监控。')
+            candidate = bind(snapshot)
     with (BASE/'lock').open('a') as lock:
         until = time.monotonic()+3
         while True:
@@ -6455,12 +6634,17 @@ def main(action, role):
         if action == 'tick':
             tick(cfg,db)
             return
-        if action=='install' and not cfg:
-            require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
-            require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
-            initial = dict(role=role, at='12:00', enabled=False, daily=True, weekly=False,
-                           monthly=False, health=True, boot=False, login=False)
-            cfg = bind(initial)
+        if action=='legacy-hook':
+            if os.path.lexists(HOOK):
+                checked(HOOK,False)
+                if HOOK.read_bytes()==LOGIN.encode():
+                    atomic(HOOK,PREVIOUS_LOGIN,0o755)
+            return
+        if candidate is not None:
+            require(send(candidate,candidate['name']+'\n监控绑定成功。'),
+                    '未能发送确认消息，原有绑定已保留。')
+        if action=='install' and candidate is not None:
+            cfg = candidate
             save(CFG,cfg)
             action='start'
         require(cfg,'尚未开启监控。')
@@ -6469,6 +6653,11 @@ def main(action, role):
                 print('监控已关闭，配置已保留。')
                 return
             units(True)
+            if cfg.get('login'):
+                try:
+                    login_hook(True)
+                except (OSError,ValueError):
+                    print('SSH 登录提醒未能启用，请检查 SSH 配置。',file=sys.stderr)
             cfg['enabled'] = True
             save(CFG,cfg)
             atomic(BASE/'active','1')
@@ -6476,12 +6665,14 @@ def main(action, role):
         elif action in ('stop','purge','uninstall'):
             if action=='uninstall':
                 require(ask('删除监控配置与统计请输入 UNINSTALL')=='UNINSTALL','已取消。')
-            if action=='stop' and sys.argv[1]=='menu':
+            if action=='stop' and interactive:
                 require(ask('停止采集与通知并保留历史？输入 y 确认','n').lower()=='y','已取消。')
             (BASE/'active').unlink(missing_ok=True)
-            if cfg['login'] or HOOK.exists():
+            if cfg.get('login') or os.path.lexists(HOOK):
                 login_hook(False)
-            cfg.update(enabled=False,login=False)
+            cfg['enabled'] = False
+            db['pending'] = {key:job for key,job in db.get('pending',{}).items() if not key.startswith('login.')}
+            save(DB,db)
             save(CFG,cfg)
             units(False,action!='stop')
             for path in BASE.glob('login.*'):
@@ -6495,8 +6686,22 @@ def main(action, role):
             print('测试通知已发送。')
         elif action=='settings':
             settings(cfg,advanced=not interactive)
+        elif action=='login':
+            enabled = not cfg.get('login')
+            if enabled and ask('发送登录用户、来源 IP 和时间。确认开启？','n').lower()!='y':
+                return
+            if cfg.get('enabled') or HOOK.exists():
+                login_hook(enabled)
+            cfg['login'] = enabled
+            if not enabled:
+                for path in BASE.glob('login.*'):
+                    path.unlink(missing_ok=True)
+                db['pending'] = {key:job for key,job in db.get('pending',{}).items() if not key.startswith('login.')}
+                save(DB,db)
+            save(CFG,cfg)
+            print('SSH 登录提醒'+('已开启。' if enabled and cfg.get('enabled') else
+                                  '会在监控启动后开启。' if enabled else '已关闭。'))
         elif action=='bind':
-            candidate = bind(cfg)
             db['pending'] = {}
             for path in BASE.glob('login.*'):
                 path.unlink()
@@ -6524,7 +6729,7 @@ def main(action, role):
 
 if __name__ == '__main__':
     try:
-        main(sys.argv[1],sys.argv[2])
+        sys.exit(main(sys.argv[1],sys.argv[2]))
     except ValueError as exc:
         print(str(exc) if type(exc) is ValueError and str(exc).endswith('。') else '监控配置异常，未覆盖原文件。',file=sys.stderr)
         sys.exit(1)
@@ -6588,6 +6793,11 @@ run_panel_action() {
       run_vps_monitor|speed_panel) panel_relock_if_interactive; exec 9>&- ;;
       *) panel_relock_if_interactive ;;
     esac
+    if [[ $1 == run_vps_monitor && ${2:-} == menu ]]; then
+      code=0
+      "$@" || code=$?
+      exit "$code"
+    fi
     "$@"
   ) <&0 &
   PANEL_ACTION_PID=$!
@@ -6596,6 +6806,7 @@ run_panel_action() {
   PANEL_ACTION_PID=""
   set -e
   trap 'on_error $? $LINENO' ERR
+  if [[ $1 == run_vps_monitor && ${2:-} == menu && $rc == 3 ]]; then return 0; fi
   if (( rc != 0 )); then
     warn "操作未完成（退出码 ${rc}）。请查看上方提示。"
   fi
@@ -6669,7 +6880,7 @@ panel_invalid() {
 }
 
 monitor_panel() {
-  panel_clear
+  panel_header 'TG Bot 监控'
   run_panel_action run_vps_monitor menu
 }
 
@@ -6718,7 +6929,7 @@ reinstall_panel() {
   local PANEL_CHOICE machine
   panel_header '危险操作 / 重装 Debian 13'
   machine=$(uname -n | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)
-  printf '  本机  %s\n' "${machine:-未知}"
+  printf '  本机        %s\n\n' "${machine:-未知}"
   warn "重装会清空系统盘所有分区和密钥，请先备份。"
   printf '  使用 bin456789/reinstall，手动重启后生效。请勿分享登录信息。\n'
   read_panel_choice '确认重装？输入 y 继续，回车取消' N || return 0
@@ -6730,15 +6941,15 @@ reinstall_panel() {
 menu_fresh() {
   local PANEL_CHOICE arch
   arch=$(uname -m)
-  panel_header
-  printf '  Debian 13 · %s · 尚未安装\n\n' "$arch"
+  panel_header '开始安装'
+  printf '  系统        Debian 13 · %s\n\n' "$arch"
   printf '  你有几台服务器？\n\n'
   if [[ $arch == x86_64 ]]; then
-    printf '  1. 一台    单机直连\n'
+    printf '  1. 一台服务器     单机直连\n'
   else
     printf '  单机直连仅支持 x86_64\n'
   fi
-  printf '  2. 三台    一台入口，两台后端\n\n  5. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
+  printf '  2. 三台服务器     一台入口，两台后端\n\n  5. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
   read_panel_choice '请选择' "$default" || return 0
@@ -6747,8 +6958,8 @@ menu_fresh() {
       [[ $arch == x86_64 ]] || { panel_invalid; return 0; }
       panel_header '单机直连'
       printf '%s\n' '  公网端口    TCP 443' '  自动恢复    开启' '' \
-        '  推荐配置会在兼容时准备 BBRv3。' '  可先用代理，稍后手动重启生效。' '' \
-        '  1. 按推荐配置安装' '  2. 保留当前内核安装' '  0. 返回'
+        '  1. 按推荐配置安装' '     兼容时安排 BBRv3，重启前也能使用代理。' \
+        '  2. 保留当前内核安装' '' '  0. 返回'
       while read_panel_choice '请选择' 0; do
         case $PANEL_CHOICE in
           1) run_panel_action install_direct ;;
@@ -6760,9 +6971,9 @@ menu_fresh() {
       done ;;
     2)
       panel_header '三机中转'
-      printf '%s\n' '  先安装入口，再分别安装后端。' '' \
-        '  1. 安装入口' '  2. 安装后端 A（需要 A 加入码）' \
-        '  3. 安装后端 B（需要 B 加入码）' '  0. 返回'
+      printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
+        '  1. 安装入口       生成两份加入码' '  2. 安装后端 A     使用 A 加入码' \
+        '  3. 安装后端 B     使用 B 加入码' '' '  0. 返回'
       while read_panel_choice '请选择' 0; do
         case $PANEL_CHOICE in
           1) run_panel_action init_entry ;;
@@ -6808,15 +7019,23 @@ panel_summary() {
       unit=telemt-dual-hop-telemt.service role='后端 A'
       if [[ $TDH_ROLE == backend2 ]]; then role='后端 B'; fi ;;
   esac
+  if [[ -f /var/lib/telemt-monitor/settings.json ]]; then
+    monitor=已停止
+    if timeout 2 systemctl is-active --quiet telemt-monitor.timer 2>/dev/null; then monitor=采集中; fi
+    server=$(monitor_command name 2>/dev/null) || server=''
+  fi
+  printf '  节点        %s%s\n' "$role" "${server:+ · $server}"
   active=$(timeout 2 systemctl show -p ActiveState --value "$unit" 2>/dev/null) || active=unknown
   case $active in
-    active) printf '  %s● 服务运行中%s    %s\n' "$C_GREEN" "$C_RESET" "$role" ;;
-    activating|deactivating) printf '  %s● 服务正在切换%s    %s\n' "$C_YELLOW" "$C_RESET" "$role" ;;
-    failed|inactive) printf '  %s● 服务未运行%s    %s\n' "$C_RED" "$C_RESET" "$role" ;;
-    *) printf '  %s● 状态未核实%s    %s\n' "$C_YELLOW" "$C_RESET" "$role" ;;
+    active) printf '  代理        %s● 运行中%s\n' "$C_GREEN" "$C_RESET" ;;
+    activating|deactivating) printf '  代理        %s● 状态切换中%s\n' "$C_YELLOW" "$C_RESET" ;;
+    failed|inactive) printf '  代理        %s● 未运行%s\n' "$C_RED" "$C_RESET" ;;
+    *) printf '  代理        %s● 状态未核实%s\n' "$C_YELLOW" "$C_RESET" ;;
   esac
   if [[ $TDH_ROLE == entry ]]; then
     panel_entry_health
+  elif [[ $TDH_ROLE == direct ]]; then
+    panel_bbr_status
   elif [[ $TDH_ROLE == backend* ]]; then
     if wireguard_handshake_is_fresh "$WG_INTERFACE"; then
       printf '  中转隧道    最近已握手\n'
@@ -6824,12 +7043,6 @@ panel_summary() {
       printf '  中转隧道    请检查\n'
     fi
   fi
-  if [[ -f /var/lib/telemt-monitor/settings.json ]]; then
-    monitor=已停止
-    if timeout 2 systemctl is-active --quiet telemt-monitor.timer 2>/dev/null; then monitor=采集中; fi
-    server=$(monitor_command name 2>/dev/null) || server=''
-  fi
-  [[ -z $server ]] || printf '  服务器      %s\n' "$server"
   printf '  监控        %s\n\n' "$monitor"
 }
 
@@ -6862,7 +7075,7 @@ panel_pairing() {
 
 menu_existing() {
   local PANEL_CHOICE first='查看代理链接'
-  panel_header
+  panel_header '控制面板'
   if ! state_is_current; then
     warn '检测到不兼容的旧配置。请使用兼容版本，现有服务和配置已保留。'
     PANEL_EXIT_REQUESTED=1
@@ -6889,7 +7102,7 @@ menu_existing() {
   fi
   if [[ $TDH_ROLE == entry && ( $B1_REGISTERED != 1 || $B2_REGISTERED != 1 ) ]]; then
     first='继续配对'
-    printf '  ● 中转入口 · 等待后端配对\n\n'
+    printf '  节点        中转入口\n  代理        等待后端配对\n\n'
   else
     panel_summary
     if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
@@ -6900,18 +7113,29 @@ menu_existing() {
     case $PANEL_CHOICE in
       1)
         case $TDH_ROLE in
-          backend*) run_panel_action backend_response_again ;;
+          backend*)
+            panel_header '后端回执'
+            printf '  复制下方回执，回入口录入。\n\n'
+            run_panel_action backend_response_again ;;
           entry)
             if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
+              panel_header '代理链接'
+              printf '  复制任一线路链接到 Telegram。请妥善保管。\n\n'
               run_panel_action show_links
             else
               panel_pairing
             fi ;;
-          direct) run_panel_action show_links ;;
+          direct)
+            panel_header '代理链接'
+            printf '  复制下方链接到 Telegram。请妥善保管。\n\n'
+            run_panel_action show_links ;;
         esac ;;
       2) panel_header '网络状态'; run_panel_action speed_panel ;;
       3) monitor_panel ;;
-      4) run_panel_action update_manager ;;
+      4)
+        panel_header '检查更新'
+        printf '  正在核对签名版本…\n\n'
+        run_panel_action update_manager ;;
       5) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
@@ -6996,6 +7220,7 @@ main() {
     return
   fi
   if [[ ${1:-} == --monitor-tick ]]; then monitor_command tick; return; fi
+  if [[ ${1:-} == --monitor-legacy-hook ]]; then monitor_command legacy-hook; return; fi
   if [[ ${1:-} == --direct-watch ]]; then
     direct_watch
     return
