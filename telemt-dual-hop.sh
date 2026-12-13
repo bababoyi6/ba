@@ -9,7 +9,9 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="1.9.1"
+readonly TDH_VERSION="2.0.0"
+# TDH_MONITOR_FORMAT=1
+# TDH_IDENTITY_FORMAT=1
 readonly TDH_CONFIG_SCHEMA="5"
 readonly TDH_PROTOCOL_VERSION="1.2.1"
 readonly TELEMT_VERSION="3.5.17"
@@ -48,14 +50,7 @@ readonly TDH_WORK_ROOT="${TDH_WORK_ROOT:-/var/lib/telemt-dual-hop}"
 readonly TDH_BIN="${TDH_BIN:-/usr/local/lib/telemt-dual-hop/telemt}"
 readonly TDH_MANAGER="${TDH_MANAGER:-/usr/local/sbin/telemt-dual-hop}"
 readonly TDH_SHORTCUT="${TDH_SHORTCUT:-/usr/local/bin/a}"
-# Keep this pin independent of the downloaded bytes. Advance it only after
-# verifying a published manager release. See docs/MANAGER-UPDATE.md.
-readonly TDH_STABLE_MANAGER_TAG="v1.7.3"
-readonly TDH_STABLE_MANAGER_SHA256="f868d70f30f2f2efd5645b5077f6c3d57e81b61f66f23c4c5be3e7d7b406b54e"
-readonly TDH_MONITOR_VERSION="1.15.0"
-readonly TDH_MONITOR_COMMIT="07829752cfd29c51d351479f9e4542b6eeeae565"
-readonly TDH_MONITOR_SHA256="6b9941c44b54a47b49e53aa2d539125a1077b885b08138ea2e1222d5df44e936"
-readonly TDH_MONITOR_SCRIPT="/usr/local/lib/vps-monitor/TG-check-notify.sh"
+# Signed updates start with the v2 identity format.
 readonly TDH_HAPROXY_CFG="${TDH_HAPROXY_CFG:-${TDH_BASE}/haproxy.cfg}"
 readonly TDH_LOCK="${TDH_LOCK:-/run/lock/telemt-dual-hop.lock}"
 readonly TDH_DOMAIN_A="apple.com"
@@ -76,7 +71,7 @@ readonly TDH_BBR_SHA256="972093d0c6f3149adbbed500dc052e59d624acb114c1fcd7296b4e9
 readonly TDH_BBR_GUARD=/etc/default/grub.d/99-telemt-kernel.cfg
 readonly TDH_BBR_UNIT=telemt-dual-hop-kernel.service
 
-if [[ -t 1 ]]; then
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
   readonly C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
   readonly C_BLUE=$'\033[34m' C_BOLD=$'\033[1m' C_RESET=$'\033[0m'
 else
@@ -117,10 +112,6 @@ on_exit() {
     rollback_transaction
     (( rc != 0 )) || rc=1
   fi
-  if [[ -n ${TDH_MONITOR_TEMP:-} && ${TDH_MONITOR_TEMP_PID:-} == "$BASHPID" ]]; then
-    rm -f -- "$TDH_MONITOR_TEMP/TG-check-notify.sh" || true
-    rmdir -- "$TDH_MONITOR_TEMP" || true
-  fi
   exit "$rc"
 }
 trap 'on_exit $?' EXIT
@@ -156,9 +147,11 @@ PREV_QDISC="" PREV_CC="" PREV_SOMAX="" PREV_SYN_BACKLOG=""
 PREV_KEEPALIVE_TIME="" PREV_KEEPALIVE_INTVL="" PREV_KEEPALIVE_PROBES=""
 TX_ACTIVE=0 TX_KIND="" TX_OWNER_PID=""
 PANEL_ACTION_PID=""
-TDH_MONITOR_TEMP="" TDH_MONITOR_TEMP_PID=""
+PANEL_STATE=""
+INSTALL_PHASE="" KEEP_WATCH=0 KEEP_MONITOR=0 PENDING_PSK=""
 
 readonly STATE_VARS=(
+  INSTALL_PHASE KEEP_WATCH KEEP_MONITOR PENDING_PSK
   TDH_ROLE CONFIG_SCHEMA INSTALLED_VERSION CLUSTER_ID ENTRY_PUBLIC_IP PORT_A PORT_B SECRET_A SECRET_B
   JOIN_CREATED JOIN_EXPIRES ENROLL_TOKEN_B1 ENROLL_TOKEN_B2
   B1_REGISTERED B2_REGISTERED
@@ -182,8 +175,8 @@ usage() {
   sudo bash telemt-dual-hop.sh              打开中文菜单
   a                                         安装后打开控制面板（自动使用 sudo）
   a status                                  快速查看状态
-  a update                                  检查内置的稳定版锁（可简写为 a u）
-  a update --release vX.Y.Z --sha256 SHA256   安装已独立核验摘要的稳定版
+  a update                                  检查签名稳定版，确认后更新
+  a update --apply                          安装已签名的较新管理器，保留服务
   a update-rollback                         恢复上次 a update 前的管理脚本
   a core-upgrade --maintenance               切换到固定官方核心（中转后端需先排空）
   a core-security2 --maintenance             x86_64 切换到 security2.2（需先排空）
@@ -277,6 +270,7 @@ validate_runtime_paths() {
   [[ $TDH_BIN == /usr/local/lib/telemt-dual-hop/telemt ]] || die "生产模式二进制路径异常。"
   [[ $TDH_MANAGER == /usr/local/sbin/telemt-dual-hop ]] || die "生产模式管理器路径异常。"
   [[ $TDH_SHORTCUT == /usr/local/bin/a ]] || die "生产模式快捷命令路径异常。"
+  [[ $TDH_LOCK == /run/lock/telemt-dual-hop.lock ]] || die "管理锁路径异常。"
 }
 
 ensure_bootstrap_tools() {
@@ -299,7 +293,8 @@ lock_file_is_safe() {
 }
 
 acquire_lock() {
-  local directory owner permissions temporary identity descriptor
+  # In a panel action $$ still refers to the parent, which has released fd 9.
+  local directory owner permissions temporary identity descriptor holder=$BASHPID
   directory=$(dirname "$TDH_LOCK")
   mkdir -p "$directory"
   read -r owner permissions < <(stat -Lc '%u %a' -- "$directory")
@@ -318,7 +313,7 @@ acquire_lock() {
   # Keep the legacy inode for mutual exclusion, without truncating its contents.
   exec 9<>"$TDH_LOCK"
   identity=$(stat -c '%d:%i:%u:%a:%h' -- "$TDH_LOCK")
-  descriptor=$(stat -Lc '%d:%i:%u:%a:%h' -- "/proc/$$/fd/9")
+  descriptor=$(stat -Lc '%d:%i:%u:%a:%h' -- "/proc/$holder/fd/9")
   if [[ $identity != "$descriptor" ]] || ! lock_file_is_safe; then
     die "管理锁发生变化，请稍后重试。"
   fi
@@ -346,6 +341,12 @@ check_os() {
 }
 
 install_packages() {
+  local space path
+  for path in /etc /var /usr /tmp; do
+    space=$(df -Pk "$path" | awk 'END {print $4}')
+    [[ $space =~ ^[0-9]+$ && $space -ge 65536 ]] || die "$path 可用空间不足 64 MiB。请先释放磁盘空间。"
+  done
+  calculate_connection_limit >/dev/null || die "至少需要 1 vCPU 和 768 MiB 内存。"
   local packages=(ca-certificates curl jq python3 openssl iproute2 util-linux procps kmod tar gzip passwd)
   if [[ ${1:-} != direct ]]; then
     packages+=(wireguard-tools iputils-ping netcat-openbsd socat)
@@ -529,86 +530,252 @@ assert_manager_paths() {
   done
 }
 
-update_manager() (
-  set -Eeuo pipefail
-  local tag=$TDH_STABLE_MANAGER_TAG expected=$TDH_STABLE_MANAGER_SHA256
-  local download_dir download_tmp version installed_version size checksum repository=bababoyi6/ba
-  if (( $# != 0 )); then
-    [[ $# == 4 && $1 == --release && $3 == --sha256 ]] || \
-      die "用法：a update [--release vX.Y.Z --sha256 SHA256]"
-    tag=$2 expected=$4
-  fi
-  [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && $expected =~ ^[a-f0-9]{64}$ ]] || \
-    die "需要正式版本标签和已独立核验的 SHA256。"
-  version=${tag#v}
-  load_state || die "尚未安装，不能使用快捷更新。"
+manager_transaction() {
   assert_manager_paths
-  installed_version=$(extract_release_value "$TDH_MANAGER" TDH_VERSION)
-  [[ $installed_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "已安装的管理器版本信息无效。"
-  if ! dpkg --compare-versions "$version" gt "$installed_version"; then
-    if (( $# == 0 )); then
-      info "内置稳定版锁为 ${tag}，没有更高的已锁定版本。请从正式发布说明获取新版和独立核验的 SHA256。"
-      return 0
-    fi
-    die "更新目标必须高于当前管理器 ${installed_version}。"
-  fi
-  trusted_local_directory "$(dirname "$TDH_SHORTCUT")" || die "快捷入口目录权限异常。"
-  if [[ ( -e $TDH_SHORTCUT || -L $TDH_SHORTCUT ) ]] && ! shortcut_is_managed; then
-    die "系统中已存在非本脚本创建的 a 命令（${TDH_SHORTCUT}）；更新已取消。"
-  fi
+  trusted_local_directory "$TDH_BASE" || die "配置目录异常。"
+  python3 -I - "$1" "$TDH_MANAGER" "$TDH_BASE" "$TDH_VERSION" "${2:-}" <<'TDH_UPDATE_PY'
+"""Signed manager-only updates. Run under the manager lock."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
 
-  download_dir=$(mktemp -d "${TDH_MANAGER}.download.XXXXXX")
-  trap 'rm -f -- "$download_dir/manager"; rmdir -- "$download_dir"' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  download_tmp=$download_dir/manager
-  info "正在获取固定版本 ${tag} 的管理脚本……"
-  if ! (ulimit -f 1024 || exit 1
-    curl -q -fL --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 \
-      --proto '=https' --proto-redir '=https' --tlsv1.2 \
-      "https://raw.githubusercontent.com/${repository}/${tag}/telemt-dual-hop.sh" -o "$download_tmp"); then
-    die "下载失败；当前版本未作任何修改。"
-  fi
-  size=$(stat -c '%s' -- "$download_tmp")
-  [[ $size -gt 0 && $size -le 1048576 ]] || die "下载大小超限或文件为空。"
-  checksum=$(sha256sum < "$download_tmp")
-  [[ ${checksum%% *} == "$expected" ]] || die "管理脚本 SHA256 与可信版本锁不符；更新已取消。"
-  [[ $(extract_release_value "$download_tmp" TDH_VERSION) == "$version" ]] || \
-    die "管理脚本版本与发行标签不符。"
-  if [[ $(extract_release_value "$download_tmp" TDH_CONFIG_SCHEMA) != "$TDH_CONFIG_SCHEMA" || \
-        $(extract_release_value "$download_tmp" TDH_PROTOCOL_VERSION) != "$TDH_PROTOCOL_VERSION" ]]; then
-    die "新版本涉及配置协议升级，不能快捷更新；请查看发布说明后手动升级。"
-  fi
-  queue_manager_guard "$download_tmp"
-  if ! BASH_ENV='' bash -n "$download_tmp" || ! BASH_ENV='' timeout 60 bash "$download_tmp" --self-test >/dev/null; then
-    die "新脚本未通过内置自检；当前版本未作任何修改。"
-  fi
-  activate_manager "$download_tmp" "$expected"
-  ok "管理脚本已更新到 ${version}（SHA256: ${expected}）。退出面板后重新输入 a。"
-)
+ROOT_KEY = b"""-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvczVo9KjEugp6ldcR7jw
+k2yRh4jcQUenw8RFIrEuNsAhl9bA7h7hpNhZm73q+CQhw7SKr21nMOyOSNl+8OTx
+GHqbb5WTuPe+ZvComT4XfU67NoYuUnPEAPEtZ+MIGgXY2dY36FlwmppelPnQnLgI
+TlekXLpspSTm5By1oy7LDucqCCgbVyO+CgTuj5XaIwgHTopWZ/4Sh43BHYEHRwu+
+HZjceaGqlYF2ENhISx7G7O9FWDR1paI/hwxO8C+7Scw+6ttd3ESRfCokmp+KCCm+
+mTx3NX0YfguwT4wLY2wFuIXDOhM0y0Msi5lGDQUr8TRPzpyrPS5Xmd9mRycALDFx
+wXxjab/kurq2vuv44dmLsgzFrgU1TCrlNPgEvP6/EH9qoAcmhN1KDmMOGMEKsMd/
+CULL6gbrkE4lUb2tW5CrXjS9Z1z+ikmMBAJw52GDWRT+ruO+f6UW3NIQjg2x0ZvV
+fILiPZNcSDig4x1LUrUpKGxXbe5Zwm4PlCVqYDAZgmc1AgMBAAE=
+-----END PUBLIC KEY-----
+"""
+ORIGIN = 'https://raw.githubusercontent.com/bababoyi6/ba/'
+VERSION = r'2\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})'
+
+
+def require(condition):
+    if not condition:
+        raise ValueError()
+
+
+def checked(path):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == 0
+            and not s.st_mode & 0o022 and 0 < s.st_size <= 1048576)
+    return path.read_bytes()
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(temp, path)
+            sync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fetch(resource, limit):
+    data = subprocess.check_output(['curl', '-q', '-fsS', '--proto', '=https', '--tlsv1.2',
+                                    '--connect-timeout', '8', '--max-time', '45',
+                                    '--max-filesize', str(limit), ORIGIN + resource],
+                                   stderr=subprocess.DEVNULL, timeout=50)
+    require(0 < len(data) <= limit)
+    return data
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def version(data):
+    v, = re.findall(r'^readonly TDH_VERSION="('+VERSION+r')"$', data.decode(), re.M)
+    return v
+
+
+def order(v):
+    require(re.fullmatch(VERSION, v))
+    return tuple(map(int,v.split('.')))
+
+
+def discover(base, current):
+    raw = fetch('main/stable.txt', 2048)
+    line, sig, end = raw.split(b'\n')
+    require(not end)
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        key, signature = Path(directory)/'pub', Path(directory)/'signature'
+        key.write_bytes(ROOT_KEY)
+        signature.write_bytes(base64.b64decode(sig, validate=True))
+        subprocess.run(['openssl','dgst','-sha256','-verify',key,'-signature',signature],
+                       input=line+b'\n',check=True,capture_output=True,timeout=5)
+    purpose, target, arch, size, sha, issued, expires = line.decode('ascii').split(' ')
+    require(purpose == 'ba-manager-v2' and arch == 'x86_64,aarch64' and platform.machine() in arch.split(','))
+    require(re.fullmatch('[0-9a-f]{64}',sha) and 0 < int(size) <= 1048576)
+    require(int(issued) - 300 <= time.time() < int(expires) <= int(issued)+366*86400)
+    floor = base/'highest'
+    if floor.exists():
+        seen, previous_sha = checked(floor).decode().split()
+        require(order(target)>order(seen) or (target==seen and sha==previous_sha))
+    require(order(target) >= order(version(current)))
+    if version(current) == target:
+        require(sha == digest(current) and int(size)==len(current))
+    atomic(floor, f'{target} {sha}\n'.encode())
+    return target, int(size), sha
+
+
+def validate(path, data, current):
+    for field in ('TDH_CONFIG_SCHEMA','TDH_PROTOCOL_VERSION'):
+        pattern = rb'^readonly '+field.encode()+rb'="([^"]+)"$'
+        original, = re.findall(pattern,current,re.M)
+        require(re.findall(pattern,data,re.M)==[original])
+    for name in ('IDENTITY_FORMAT','MONITOR_FORMAT','QUEUE_PROTOCOL','DIRECT_PROTOCOL','DIRECT_WATCH'):
+        require('# TDH_'+name+'=1' in data.decode().splitlines())
+    for args in (['bash','-n',path],['bash',path,'--self-test'],['bash',path,'--check-local-state']):
+        subprocess.run(args, env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                                  'LC_ALL':'C.UTF-8'}, stdin=subprocess.DEVNULL, capture_output=True,
+                       check=True, timeout=45)
+
+
+def recover(manager, base):
+    journal = base/'journal'
+    tx = json.loads(checked(journal))
+    before = checked(base/'before')
+    require(digest(before)==tx['old'] and digest(checked(manager)) in (tx['old'],tx['new']))
+    atomic(manager,before,0o755)
+    previous = Path(str(manager)+'.previous')
+    if tx['backup']:
+        backup = checked(base/'backup')
+        require(digest(backup)==tx['backup'])
+        atomic(previous,backup,0o755)
+    else:
+        previous.unlink(missing_ok=True)
+        sync_dir(previous.parent)
+    if tx['receipt']:
+        atomic(base/'previous.sha',tx['receipt'].encode())
+    else:
+        (base/'previous.sha').unlink(missing_ok=True)
+    journal.unlink()
+    sync_dir(base)
+
+
+def main(action, manager, root, running, expected=''):
+    os.umask(0o077)
+    base = root/'manager-update'
+    base.mkdir(exist_ok=True, mode=0o700)
+    s = base.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode & 0o077)
+    sync_dir(root)
+    journal = base/'journal'
+    if journal.exists():
+        recover(manager,base)
+        print('已恢复中断前的管理器。请重新输入 a。')
+        return 2
+    require(action in ('check','apply','rollback'))
+    current = checked(manager)
+    require(version(current)==running)
+    previous = Path(str(manager)+'.previous')
+    backup = checked(previous) if previous.exists() else None
+    if action == 'rollback':
+        require(backup and order(version(backup)) < order(running))
+        stamp, sha = checked(base/'previous.sha').decode().split()
+        require(stamp==digest(current) and sha==digest(backup))
+        candidate = backup
+        target = version(candidate)
+    else:
+        target, size, sha = discover(base,current)
+        if target == running:
+            print('已是最新稳定版 v'+running+'。')
+            return 0
+        print(f'管理器与内置监控  v{running} → v{target}\n代理、内核和配置保持原样，现有连接继续使用。')
+        if action=='check':
+            print('v'+target+' '+sha)
+            return 0
+        require(not expected or expected==f'v{target} {sha}')
+        candidate = fetch(f'v{target}/telemt-dual-hop.sh',size)
+        require(len(candidate)==size and digest(candidate)==sha and version(candidate)==target)
+    for directory in (base, manager.parent):
+        require(shutil.disk_usage(directory).free > 8*1048576)
+    before = checked(root/'state.env')
+    staged = base/'candidate'
+    atomic(staged,candidate)
+    validate(staged,candidate,current)
+    require(checked(root/'state.env')==before and checked(manager)==current)
+    atomic(base/'before',current)
+    if backup:
+        atomic(base/'backup',backup)
+    tx = dict(old=digest(current),new=digest(candidate),backup=digest(backup) if backup else '')
+    receipt = base/'previous.sha'
+    tx['receipt'] = checked(receipt).decode() if receipt.exists() else ''
+    atomic(journal,json.dumps(tx).encode())
+    try:
+        if action=='apply':
+            atomic(previous,current,0o755)
+            atomic(receipt,(digest(candidate)+' '+digest(current)).encode())
+        atomic(manager,candidate,0o755)
+        require(checked(manager)==candidate and checked(root/'state.env')==before)
+        validate(manager,candidate,current)
+        journal.unlink()
+        sync_dir(base)
+    except BaseException:
+        if journal.exists():
+            recover(manager,base)
+        raise
+    print('管理器已切换到 v'+target+'。请重新输入 a。')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3]),*sys.argv[4:]))
+    except Exception:
+        print('未能检查或切换版本。请核对网络、时钟、磁盘和签名。代理未重启。',file=sys.stderr)
+        sys.exit(1)
+TDH_UPDATE_PY
+}
+
+update_manager() {
+  local result answer expected
+  [[ ${INSTALL_PHASE:-} == ready ]] || die "请先完成安装。"
+  if [[ $# == 1 && $1 == --apply ]]; then manager_transaction apply; return; fi
+  (( $# == 0 )) || die "用法：a update [--apply]"
+  result=$(manager_transaction check)
+  expected=${result##*$'\n'}
+  if [[ $expected != v*' '* ]]; then printf '%s\n' "$result"; return 0; fi
+  printf '%s\n' "${result%$'\n'*}"
+  exec 9>&-
+  if ! read -r -p '现在更新？[y/N] ' answer </dev/tty || [[ $answer != [Yy] ]]; then return 0; fi
+  if [[ -n ${PANEL_STATE:-} ]]; then panel_relock_if_interactive; else acquire_lock; load_state; require_current_state; fi
+  [[ $INSTALL_PHASE == ready ]] || die "状态已变更，请重新检查。"
+  manager_transaction apply "$expected"
+}
 
 rollback_manager() {
-  local previous="${TDH_MANAGER}.previous" tmp
-  assert_manager_paths
-  [[ -f $previous ]] || die "没有上次 a update 的管理器备份。"
-  queue_manager_guard "$previous"
-  direct_manager_guard "$previous"
-  [[ $(extract_release_value "$previous" TDH_CONFIG_SCHEMA) == "$TDH_CONFIG_SCHEMA" && \
-     $(extract_release_value "$previous" TDH_PROTOCOL_VERSION) == "$TDH_PROTOCOL_VERSION" ]] || die "备份协议不兼容，拒绝回退。"
-  if ! BASH_ENV='' bash -n "$previous" || ! BASH_ENV='' timeout 60 bash "$previous" --self-test >/dev/null; then
-    die "备份自检失败。"
-  fi
-  tmp=$(mktemp "${TDH_MANAGER}.rollback.XXXXXX")
-  if ! install -m 0755 "$previous" "$tmp"; then
-    rm -f -- "$tmp"
-    die "无法准备回退管理器；当前文件和回退备份保持原样。"
-  fi
-  if ! mv -fT -- "$tmp" "$TDH_MANAGER"; then
-    rm -f -- "$tmp"
-    die "无法替换管理器；当前文件和回退备份保持原样。"
-  fi
-  ok "管理器已恢复；服务和集群配置未改动，退出面板后重新输入 a。"
+  [[ ${INSTALL_PHASE:-} == ready ]] || die "请先完成安装。"
+  manager_transaction rollback
 }
 
 direct_manager_guard() {
@@ -643,7 +810,7 @@ init_dirs() {
 
 assert_fresh_install_paths() {
   local path root=${TDH_BASE%/*} unit
-  local -a reserved=("$TDH_BASE" "$TDH_WORK_ROOT" "$(dirname "$TDH_BIN")" "$TDH_MANAGER" "$TDH_SHORTCUT"
+  local -a reserved=("$TDH_BASE" "$TDH_WORK_ROOT" "$(dirname "$TDH_BIN")" "$TDH_MANAGER" "$TDH_SHORTCUT" "$TDH_MANAGER.previous"
     "${root}/sysctl.d/90-telemt-dual-hop.conf" "${root}/modules-load.d/90-telemt-dual-hop.conf")
   for unit in telemt-dual-hop-haproxy telemt-dual-hop-telemt telemt-dual-hop-health-agent \
       "${TDH_DIRECT_UNIT%.service}" telemt-a telemt-b; do
@@ -719,7 +886,9 @@ save_state() {
       printf '%s=%q\n' "$var" "${!var-}"
     done
   } >"$tmp"
-  mv -f "$tmp" "$TDH_STATE"
+  sync "$tmp"
+  mv -fT "$tmp" "$TDH_STATE"
+  sync "$TDH_BASE"
   chmod 0600 "$TDH_STATE"
 }
 
@@ -739,9 +908,31 @@ load_state() {
   local mode
   mode=$(stat -c '%a' "$TDH_STATE")
   [[ $mode == 600 ]] || die "状态文件权限必须为 600，当前为 $mode。"
-  # The file is created only by save_state from an allow-list.
-  # shellcheck disable=SC1090
-  source "$TDH_STATE"
+  # Decode only the scalar subset of printf %q that this installer writes.
+  local key value line canonical
+  local -A allowed=() values=()
+  for key in "${STATE_VARS[@]}"; do allowed[$key]=1; done
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == '# Generated by Telemt Dual-Hop '* ]] && continue
+    [[ $line =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "状态格式异常，已保留原文件。"
+    key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+    [[ -n ${allowed[$key]:-} && ! -v values[$key] ]] || die "状态字段未知或重复。"
+    if [[ $value == "''" ]]; then
+      value=''
+    else
+      value=${value//\\/}
+      [[ $value =~ ^[a-zA-Z0-9_./:+%=?@,\&~-]+$ ]] || die "状态值异常。"
+      printf -v canonical '%q' "$value"
+      [[ $line == "$key=$canonical" ]] || die "状态编码异常。"
+    fi
+    values[$key]=$value
+  done <"$TDH_STATE"
+  for key in "${STATE_VARS[@]}"; do
+    [[ -v values[$key] ]] || die "状态文件不完整或属于旧版本，已保留服务和数据。请使用原版本管理。"
+    printf -v "$key" '%s' "${values[$key]}"
+  done
+  case $INSTALL_PHASE in installing|pairing|activating|ready|keeping|kept|restoring) ;; *) die "无法确认安装阶段。" ;; esac
+  case $TDH_ROLE:$WG_INTERFACE in direct:|entry:|backend1:tdh-b1|backend2:tdh-b2) ;; *) die "节点与隧道不匹配。" ;; esac
   case $TDH_ROLE in entry|backend1|backend2|direct) ;; *) die "状态文件中的角色无效。" ;; esac
 }
 
@@ -2425,6 +2616,21 @@ def maintain(action, index, request=exchange):
     expected = FORCED_DRAIN if action == 'drain' else 0
     if observed != dict.fromkeys(TELEMT_ROUTES, expected):
         raise MaintenanceError('未确认两条线路均进入目标维护状态；请运行 a status 检查后重试原命令')
+    if action == 'drain':
+        rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
+        remaining = 0
+        for backend in TELEMT_ROUTES:
+            peers = [r for r in rows if r.get('pxname')==backend and r.get('svname')==peer]
+            targets = [r for r in rows if r.get('pxname')==backend and r.get('svname')=='vps'+index]
+            if len(peers)!=1 or peers[0].get('status')!='UP':
+                maintain('resume', index, request)
+                raise MaintenanceError('备用后端状态变更，已撤销排空。请先检查两条线路。')
+            if len(targets)!=1 or not (targets[0].get('scur') or '').isdigit():
+                raise MaintenanceError('无法确认剩余连接，暂勿维护。请重试排空或恢复接流。')
+            remaining += int(targets[0]['scur'])
+        if remaining:
+            raise MaintenanceError(f'已停止接收新连接，仍有 {remaining} 条连接。请稍后重新排空，暂勿重启。')
+        print('两条线路当前连接均为 0，备用后端正常。')
     return state
 
 
@@ -4173,7 +4379,7 @@ direct_watch() {
     "http://127.0.0.1:$TDH_API_PORT/v1/health/ready") || rc=$?
   [[ $rc == 28 && $response == 000 ]] || return 0
   acquire_lock --skip-busy
-  load_state && state_is_current && [[ $TDH_ROLE == direct && -n $LINK_A ]] || return 0
+  load_state && state_is_current && [[ $TDH_ROLE == direct && $INSTALL_PHASE == ready && -n $LINK_A ]] || return 0
   telemt_binary_is_expected && telemt_api_is_owned || return 0
   [[ -d /run/$TDH_WATCH && ! -L /run/$TDH_WATCH && $(stat -c %u:%a "/run/$TDH_WATCH") == 0:700 ]] || return 0
   python3 -I - "$TDH_DIRECT_UNIT" "$invocation" "$TDH_BIN" "$TDH_API_PORT" "$PORT_A" "/run/$TDH_WATCH" <<'PY'
@@ -4455,7 +4661,7 @@ install_direct() {
     load_state || die "本机状态文件异常。"
     [[ $TDH_ROLE == direct ]] || die "本机已初始化为 $TDH_ROLE，请使用现有管理菜单。"
     require_current_state
-    [[ -n $LINK_A ]] || die "发现未完成的单机安装，请通过管理菜单卸载该节点后重试。"
+    [[ $INSTALL_PHASE == ready && -n $LINK_A ]] || die "检测到未完成的操作，请重新打开管理面板继续。"
     [[ -z $public_ip || $public_ip == "$ENTRY_PUBLIC_IP" ]] || die "单机已使用另一个公网 IPv4。"
     install_self
     show_status
@@ -4486,10 +4692,19 @@ install_direct() {
   TDH_ROLE=direct CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION PORT_A=$TDH_PUBLIC_PORT
   SECRET_A=$(rand_hex 16)
   API_TOKEN=$(rand_hex 32)
-  TX_ACTIVE=1 TX_KIND=direct TX_OWNER_PID=$BASHPID
+  TX_ACTIVE=1 TX_KIND=direct TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing
   save_state
+  finish_direct_install "$stock_kernel"
+}
+
+finish_direct_install() {
+  local stock_kernel=$1
   ensure_telemt_user
-  download_telemt
+  if [[ -e $TDH_BIN ]]; then
+    telemt_binary_is_expected || die "已有核心无法核实，未覆盖。"
+  else
+    download_telemt
+  fi
   write_telemt_config 0.0.0.0 "$PORT_A" "$TDH_API_PORT" "$PORT_A"
   printf '%s\n' "$API_TOKEN" | write_private_file "${TDH_CONFIG_DIR}/api.token" 0600
   write_telemt_unit
@@ -4511,6 +4726,8 @@ install_direct() {
   save_state
   install_self
   enable_direct_watch
+  INSTALL_PHASE=ready
+  save_state
   TX_ACTIVE=0 TX_KIND=""
   ok "单机直连已就绪。请确认 VPS 安全组放行 TCP $PORT_A。"
   if (( ! stock_kernel )); then
@@ -4523,12 +4740,17 @@ install_direct() {
 }
 
 install_backend() {
-  local requested_role=$1 code decoded backend_priv backend_pub
+  local requested_role=$1 code decoded backend_priv backend_pub label
+  case $requested_role in
+    backend1) label='后端 A' ;;
+    backend2) label='后端 B' ;;
+    *) die "请选择后端 A 或 B。" ;;
+  esac
   local -a fields
   [[ ! -f $TDH_STATE ]] || die "本机已经初始化；请运行管理菜单。"
   assert_fresh_install_paths
   check_os
-  code=$(prompt_secret "请粘贴入口生成的 ${requested_role} Join Code")
+  code=$(prompt_secret "请粘贴$label 加入码（输入隐藏）")
   decoded=$(decode_join_code "$code") || die "无法解析 Join Code。"
   mapfile -t fields <<<"$decoded"
   (( ${#fields[@]} == 17 )) || die "Join Code 字段数量异常。"
@@ -4543,7 +4765,7 @@ install_backend() {
   join_core_version_is_compatible "${fields[14]}" || die "Join Code 要求的 Telemt 版本与脚本不兼容。"
   [[ ${fields[15]} == "$TDH_PROTOCOL_VERSION" && ${fields[16]} == "$TDH_CONFIG_SCHEMA" ]] || \
     die "Join Code 与当前配置协议不一致，请先更新三台机器的管理脚本。"
-  [[ $TDH_ROLE == "$requested_role" ]] || die "Join Code 角色为 $TDH_ROLE，不是 $requested_role。"
+  [[ $TDH_ROLE == "$requested_role" ]] || die "加入码与 $label 不匹配。请回入口复制对应的加入码。"
   [[ $CLUSTER_ID =~ ^[0-9a-f]{24}$ ]] || die "集群 ID 格式无效。"
   [[ $ENROLL_TOKEN =~ ^[0-9a-f]{64}$ ]] || die "加入令牌格式无效。"
   validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "入口必须是可路由的公网 IPv4。"
@@ -4581,17 +4803,25 @@ install_backend() {
 
   check_front_domain "$TDH_DOMAIN_A"
   check_front_domain "$TDH_DOMAIN_B"
-  TX_ACTIVE=1 TX_KIND=$requested_role TX_OWNER_PID=$BASHPID
-  init_dirs
+  TX_ACTIVE=1 TX_KIND=$requested_role TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing PENDING_PSK=$wg_psk
   API_TOKEN=$(rand_hex 32)
   BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
   BACKEND_BUFFER_BUDGET_BYTES=$(calculate_direct_buffer_budget) || die "无法计算 Direct-DC 缓冲预算。"
   info "已按本机 CPU/RAM 设置连接上限 ${BACKEND_MAX_CONNECTIONS}，Direct-DC 缓冲预算 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB。"
   save_state
   write_backend_wg "$WG_INTERFACE" "$LOCAL_WG_IP" "$ENTRY_WG_IP" "$ENTRY_WG_PUBLIC_KEY" "$wg_psk" "$BACKEND_WG_PORT"
+  finish_backend_install "$label"
+}
+
+finish_backend_install() {
+  local label=$1 backend_priv backend_pub
   ensure_telemt_user
   save_state
-  download_telemt
+  if [[ -e $TDH_BIN ]]; then
+    telemt_binary_is_expected || die "已有核心无法核实，未覆盖。"
+  else
+    download_telemt
+  fi
   write_telemt_config "$LOCAL_WG_IP" "$TDH_TELEMT_PORT" "$TDH_API_PORT" "$PORT_A"
   write_telemt_unit "$WG_INTERFACE"
   write_health_agent "$LOCAL_WG_IP" "$WG_INTERFACE"
@@ -4609,11 +4839,14 @@ install_backend() {
 
   backend_priv="${TDH_KEY_DIR}/backend.key"
   backend_pub=$(wg pubkey <"$backend_priv")
+  PENDING_PSK=''
   save_state
   install_self
+  INSTALL_PHASE=ready
+  save_state
   TX_ACTIVE=0 TX_KIND=""
-  ok "$requested_role 安装完成。"
-  title "请把下面整段回执码复制到入口 VPS"
+  ok "$label 安装完成。"
+  title "请复制下方回执码，回入口选「继续配对」→「录入后端回执」。"
   generate_response_code "$backend_pub"
 }
 
@@ -4631,13 +4864,13 @@ show_join_codes() {
     warn "旧 Join Code 已过期，已为未注册后端生成新码。"
   fi
   if [[ $B1_REGISTERED != 1 ]]; then
-    title "后端 VPS1 Join Code"
+    title "后端 A 加入码（VPS1）"
     generate_join_code backend1
   else
     ok "VPS1 已注册。"
   fi
   if [[ $B2_REGISTERED != 1 ]]; then
-    title "后端 VPS2 Join Code"
+    title "后端 B 加入码（VPS2）"
     generate_join_code backend2
   else
     ok "VPS2 已注册。"
@@ -4667,8 +4900,7 @@ init_entry() {
   check_china_dns_apple_owned "$TDH_DOMAIN_A"
   check_china_dns_apple_owned "$TDH_DOMAIN_B"
 
-  TX_ACTIVE=1 TX_KIND=entry TX_OWNER_PID=$BASHPID
-  init_dirs
+  TX_ACTIVE=1 TX_KIND=entry TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing
   TDH_ROLE="entry"
   CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA
   INSTALLED_VERSION=$TDH_VERSION
@@ -4683,16 +4915,25 @@ init_entry() {
   ENROLL_TOKEN_B1=$(rand_hex 32)
   ENROLL_TOKEN_B2=$(rand_hex 32)
   B1_REGISTERED=0 B2_REGISTERED=0
+  save_state
+  finish_entry_identity
+}
+
+finish_entry_identity() {
   generate_wg_keypair entry-b1
   generate_wg_keypair entry-b2
   generate_psk entry-b1
   generate_psk entry-b2
+  INSTALL_PHASE=pairing
   save_state
   install_self
   TX_ACTIVE=0 TX_KIND=""
   ok "入口初始化完成；两条线路将共享 TCP ${TDH_PUBLIC_PORT}，暂未开放 MTP 端口。"
   show_join_codes
-  printf '\n下一步：分别在 VPS1/VPS2 运行同一脚本并选择 2/3，然后把回执粘贴回入口。\n'
+  printf '\n'
+  printf '%s\n' '在另两台服务器运行同一安装命令，选「三台」。' \
+    '分别选后端 A、后端 B，粘贴对应的加入码。' \
+    '拿到回执码后，回这里选「继续配对」。'
 }
 
 register_response() {
@@ -4739,11 +4980,11 @@ register_response() {
     ENROLL_TOKEN_B2=$(rand_hex 32)
   fi
   save_state
-  ok "$role 回执验证通过。"
+  if [[ $role == backend1 ]]; then ok "后端 A 已配对。"; else ok "后端 B 已配对。"; fi
   if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
     complete_entry
   else
-    warn "还缺少另一个后端回执。"
+    if [[ $B1_REGISTERED == 1 ]]; then info "下一步请录入后端 B 的回执。"; else info "下一步请录入后端 A 的回执。"; fi
   fi
 }
 
@@ -4790,6 +5031,7 @@ complete_entry() {
   load_state || die "状态缺失。"
   [[ $TDH_ROLE == entry && $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]] || die "两个后端尚未全部注册。"
   require_current_state
+  if [[ $INSTALL_PHASE != ready ]]; then INSTALL_PHASE=activating; save_state; fi
   for capacity in "$ENTRY_MAX_CONNECTIONS" "$B1_MAX_CONNECTIONS" "$B2_MAX_CONNECTIONS"; do
     validate_connection_limit "$capacity" || die "集群容量参数缺失或无效，请重新录入两个后端回执。"
   done
@@ -4819,6 +5061,7 @@ complete_entry() {
   systemctl is-active --quiet telemt-dual-hop-haproxy.service || die "HAProxy 未成功启动。"
   wait_haproxy_backends || die "HAProxy 未将四条逻辑主备路径全部判定为 UP。"
   tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" || die "入口 TCP $PORT_A 未能仅在 IPv4 地址监听。"
+  INSTALL_PHASE=ready
   save_state
   ok "三机集群启用成功。"
   show_links
@@ -5383,8 +5626,13 @@ remove_ufw_rules() {
       fi
     done
   elif [[ $TDH_ROLE == entry ]]; then
-    if [[ $UFW_ADDED_A == 1 ]]; then ufw --force delete allow "$PORT_A/tcp" comment 'telemt-dual-hop A' >/dev/null 2>&1 || true; fi
-    if [[ $UFW_ADDED_B == 1 ]]; then ufw --force delete allow "$PORT_B/tcp" >/dev/null 2>&1 || true; fi
+    if [[ $UFW_ADDED_A == 1 ]]; then
+      local existing
+      existing=$(LC_ALL=C LANGUAGE=C ufw show added) || return 1
+      if grep -Fxq "ufw allow $PORT_A/tcp comment 'telemt-dual-hop A'" <<<"$existing"; then
+        ufw --force delete allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop A' >/dev/null || return 1
+      fi
+    fi
   else
     if [[ $UFW_ADDED_WG == 1 ]]; then
       ufw --force delete allow from "$ENTRY_PUBLIC_IP" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop WG' >/dev/null 2>&1 || true
@@ -5416,11 +5664,111 @@ remove_direct_service() {
   remove_telemt_account
 }
 
+continue_install() {
+  load_state || die "缺少已保存的安装记录。"
+  require_current_state
+  validate_hex32 "$SECRET_A" && validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "原身份不完整，已停止。"
+  case $TDH_ROLE:$INSTALL_PHASE in
+    direct:installing)
+      [[ $API_TOKEN =~ ^[0-9a-f]{64}$ ]] || die "缺少原管理凭据。"
+      finish_direct_install 1 ;;
+    entry:installing) finish_entry_identity ;;
+    entry:activating|entry:pairing) complete_entry ;;
+    backend?:installing)
+      if [[ -n $PENDING_PSK ]]; then
+        validate_wg_key "$PENDING_PSK" || die "隧道记录不完整。"
+        write_backend_wg "$WG_INTERFACE" "$LOCAL_WG_IP" "$ENTRY_WG_IP" "$ENTRY_WG_PUBLIC_KEY" "$PENDING_PSK" "$BACKEND_WG_PORT"
+      fi
+      [[ -s $TDH_KEY_DIR/backend.key && -s /etc/wireguard/$WG_INTERFACE.conf ]] || die "隧道文件不完整，已保留配置。"
+      if [[ $TDH_ROLE == backend1 ]]; then finish_backend_install '后端 A'; else finish_backend_install '后端 B'; fi ;;
+    *) die "当前安装不需要续装。" ;;
+  esac
+}
+
+# Remove activation files, but keep the same executable, identity, statistics,
+# tuning and credentials for an offline restore. Never move arbitrary paths.
+retain_services() {
+  local action=$1 unit path saved archive="$TDH_BASE/retained" item
+  local -a units=() files=() tunnels=()
+  load_state || die "缺少状态。"
+  require_current_state
+  case $TDH_ROLE in
+    direct)
+      [[ ! -e /etc/systemd/system/$TDH_BBR_UNIT ]] || die "请先完成内核试启动。"
+      units=("$TDH_DIRECT_UNIT") ;;
+    entry)
+      units=(telemt-dual-hop-haproxy.service)
+      tunnels=(wg-quick@tdh1.service wg-quick@tdh2.service) ;;
+    backend*)
+      units=(telemt-dual-hop-health-agent.service telemt-dual-hop-telemt.service)
+      tunnels=("wg-quick@$WG_INTERFACE.service") ;;
+  esac
+  for unit in "${units[@]}"; do files+=("/etc/systemd/system/$unit"); done
+  if [[ $TDH_ROLE != entry ]]; then files+=("$TDH_BIN"); fi
+  [[ ! -L $archive ]] || die "保留目录异常。"
+  install -d -m 0700 -o root -g root "$archive"
+  case $action:$INSTALL_PHASE in
+    keep:ready)
+      if queue_is_configured; then die "请先停用实验队列。"; fi
+      KEEP_WATCH=0 KEEP_MONITOR=0
+      if systemctl is-enabled --quiet "$TDH_WATCH.timer" 2>/dev/null; then KEEP_WATCH=1; fi
+      if systemctl is-enabled --quiet telemt-monitor.timer 2>/dev/null; then KEEP_MONITOR=1; fi
+      INSTALL_PHASE=keeping
+      save_state ;;
+    keep:keeping) ;;
+    restore:kept|restore:restoring) INSTALL_PHASE=restoring; save_state ;;
+    *) die "请先完成正在进行的安装或恢复。" ;;
+  esac
+  if [[ $action == keep ]]; then
+    if [[ $KEEP_MONITOR == 1 ]]; then monitor_command stop; fi
+    if [[ $KEEP_WATCH == 1 ]]; then systemctl disable --now "$TDH_WATCH.timer"; fi
+    for item in "${units[@]}" "${tunnels[@]}"; do
+      [[ ! -f $archive/$item ]] || continue
+      systemctl disable --now "$item" || die "未能停用 $item，保留文件，重试即可。"
+    done
+  fi
+  for path in "${files[@]}"; do
+    saved=$archive/${path##*/}
+    [[ ! -L $saved && ! -L $path ]] || die "恢复路径含有符号链接。"
+    if [[ $action == keep ]]; then
+      if [[ -e $saved ]]; then [[ ! -e $path ]] || die "存在同名文件。"; continue; fi
+      trusted_local_file "$path" || die "无法确认程序文件的归属。"
+      mv -T -- "$path" "$saved"
+    else
+      if [[ ! -e $saved ]]; then trusted_local_file "$path" || die "找不到恢复文件。"; continue; fi
+      [[ ! -e $path ]] && trusted_local_file "$saved" || die "恢复位置被占用或备份异常，已保留。"
+      mv -T -- "$saved" "$path"
+    fi
+  done
+  systemctl daemon-reload
+  if [[ $action == keep ]]; then
+    INSTALL_PHASE=kept
+    save_state
+    ok "代理服务已卸下。管理员入口、原配置、程序备份和监控记录已保留。输入 a 恢复。"
+    return
+  fi
+  if [[ $TDH_ROLE != entry ]]; then telemt_binary_is_expected || die "核心校验失败，未启动。"; fi
+  systemctl enable --now "${tunnels[@]}" "${units[@]}"
+  case $TDH_ROLE in
+    direct) diagnose --wait-direct ;;
+    backend*) recover_backend ;;
+    entry) wait_haproxy_backends && diagnose || die "入口尚未就绪。请先恢复两台后端，再重试。" ;;
+  esac
+  if [[ $KEEP_WATCH == 1 ]]; then systemctl enable --now "$TDH_WATCH.timer"; fi
+  if [[ $KEEP_MONITOR == 1 ]]; then monitor_command start; fi
+  KEEP_WATCH=0 KEEP_MONITOR=0
+  INSTALL_PHASE=ready
+  save_state
+  ok "已恢复原配置。"
+}
+
 uninstall_all() {
   local confirm
   load_state || die "尚未安装。"
   read -r -p "输入 UNINSTALL 确认卸载本脚本创建的服务：" confirm </dev/tty || true
   [[ $confirm == UNINSTALL ]] || { warn "已取消。"; return 0; }
+  panel_relock_if_interactive
+  if [[ -e /var/lib/telemt-monitor/settings.json ]]; then monitor_command purge; fi
   if queue_is_configured; then manage_queue disable --maintenance; fi
   if [[ $TDH_ROLE == direct ]]; then
     if [[ -f $TDH_BASE/stock-kernel && -e /etc/systemd/system/$TDH_BBR_UNIT ]]; then
@@ -5455,7 +5803,8 @@ uninstall_all() {
   restore_tuning
   safe_remove_tree "$TDH_BASE"
   remove_shortcut
-  rm -f "$TDH_MANAGER"
+  assert_manager_paths
+  rm -f "$TDH_MANAGER" "$TDH_MANAGER.previous"
   systemctl daemon-reload
   ok "卸载完成；未删除系统软件包和用户原有防火墙规则。"
 }
@@ -5471,56 +5820,575 @@ backend_response_again() {
   generate_response_code "$backend_pub"
 }
 
+monitor_command() {
+  python3 -I - "$1" "${TDH_ROLE:-}" <<'TDH_MONITOR_PY'
+"""Built-in Telemt monitoring. All remote delivery is opt-in."""
+import datetime as dt
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+BASE = Path('/var/lib/telemt-monitor')
+CFG = BASE / 'settings.json'
+DB = BASE / 'statistics.json'
+UNITS = Path('/etc/systemd/system')
+PAM = Path('/etc/pam.d/sshd')
+HOOK = Path('/usr/local/sbin/telemt-monitor-login')
+PAM_LINE = f'session optional pam_exec.so quiet type=open_session {HOOK}'
+ZONE = dt.timezone(dt.timedelta(hours=8))
+FLAGS = {'daily':'日报','weekly':'周报','monthly':'月报','health':'服务异常和恢复',
+         'boot':'开机提醒','login':'SSH 登录提醒'}
+SERVICE = """# Telemt monitor v2
+[Unit]
+Description=Telemt aggregate monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/telemt-dual-hop --monitor-tick
+TimeoutStartSec=55
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telemt-monitor
+MemoryMax=96M
+TasksMax=16
+"""
+TIMER = """# Telemt monitor v2
+[Unit]
+Description=Telemt local sample and notifications
+[Timer]
+OnBootSec=60s
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+"""
+LOGIN = """#!/usr/bin/python3 -I
+# Telemt monitor v2
+import json, os, time
+from pathlib import Path
+if os.environ.get('PAM_TYPE') == 'open_session':
+    root = Path('/var/lib/telemt-monitor')
+    if (root/'active').is_file() and len(list(root.glob('login.*'))) < 32:
+        os.umask(0o077)
+        with (root/('login.' + str(time.time_ns()))).open('x') as f:
+            json.dump([os.environ.get(k, '')[:100] for k in ('PAM_USER', 'PAM_RHOST')], f)
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def checked(path, private=True):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1 and
+            not s.st_mode & (0o077 if private else 0o022), '监控文件权限或类型异常。')
+
+
+def atomic(path, text, mode=0o600):
+    if os.path.lexists(path):
+        checked(path, private=False)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as out:
+            out.write(text)
+            out.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def load(path):
+    if not os.path.lexists(path):
+        return {}
+    checked(path)
+    return json.loads(path.read_text())
+
+
+def save(path, data):
+    atomic(path, json.dumps(data, ensure_ascii=False))
+
+
+def ask(label, default=''):
+    with open('/dev/tty', 'r') as tty:
+        print(label + (f' [{default}]' if default else '') + '：', end='', flush=True)
+        line = tty.readline()
+        require(line, '已取消。')
+        return line.strip() or default
+
+
+def valid_name(name):
+    require(0 < len(name) <= 80 and name.isprintable() and name.strip(), '名称须为 1–80 个可见字符。')
+    return name
+
+
+def run(*args):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=12, check=True, text=True).stdout
+
+
+def system(*args):
+    return run('systemctl', *args)
+
+
+def active(unit):
+    try:
+        system('is-active', '--quiet', unit)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def send(cfg, text):
+    # No token in argv, journal, query strings, redirect targets or error messages.
+    data = urllib.parse.urlencode(dict(chat_id=cfg['chat'], text=text,
+                                      disable_web_page_preview='true')).encode()
+    url = 'https://api.telegram.org/bot' + cfg['token'] + '/sendMessage'
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    try:
+        with opener.open(url, data, timeout=7) as response:
+            return json.loads(response.read(65536)).get('ok') is True
+    except Exception:
+        return False
+
+
+def bind(cfg):
+    name = valid_name(ask('服务器名称', cfg.get('name', socket.gethostname())))
+    token = getpass.getpass('Bot Token（输入隐藏）：').strip()
+    require(re.fullmatch(r'\d{5,16}:[A-Za-z0-9_-]{30,100}', token), 'Bot Token 格式不正确。')
+    chat = ask('请先向机器人发消息，再输入接收人的 Chat ID')
+    require(re.fullmatch(r'-?[1-9]\d{0,18}', chat), 'Chat ID 格式不正确。')
+    require(ask(f'向 {chat} 发送绑定测试？输入 y 确认', 'n').lower() == 'y', '已取消。')
+    candidate = dict(cfg, name=name, token=token, chat=chat)
+    require(send(candidate, name + '\n监控测试成功。'), '发送失败，未保存新绑定。请检查网络和接收人。')
+    return candidate
+
+
+def periods(now):
+    day = now.date()
+    start = day - dt.timedelta(days=day.weekday())
+    return {'daily': str(day), 'weekly': f'{start} 至 {start + dt.timedelta(days=6)}',
+            'monthly': str(day)[:7]}
+
+
+def measure():
+    # The default egress interface only, never add tunnel and public counters.
+    routes = json.loads(run('ip','-j','-4','route','get','1.1.1.1'))
+    dev = routes[0]['dev']
+    require(re.fullmatch(r'[\w.-]+', dev) and not dev.startswith(('tdh', 'wg', 'lo', 'veth')),
+            '无法确认公网网卡。')
+    fields = Path('/proc/stat').read_text().splitlines()[0].split()
+    counters = list(map(int, fields[1:9]))
+    stats = Path('/sys/class/net') / dev / 'statistics'
+    return dict(ts=int(time.time()), dev=dev, boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                rx=int((stats/'rx_bytes').read_text()), tx=int((stats/'tx_bytes').read_text()),
+                cpu=sum(counters), idle=sum(counters[3:5]))
+
+
+def aggregate(db, sample):
+    prev = db.get('sample')
+    db['sample'] = sample
+    now = dt.datetime.fromtimestamp(sample['ts'], ZONE)
+    grouped = db.setdefault('periods', {})
+    for kind in periods(now):
+        grouped.setdefault(kind, {})
+    if not prev:
+        return
+    seconds = sample['ts'] - prev['ts']
+    rx, tx, total, idle = [sample[k] - prev[k] for k in ('rx','tx','cpu','idle')]
+    valid = (sample['dev'] == prev['dev'] and sample['boot'] == prev['boot'] and
+             0 < seconds <= 450 and min(rx, tx, idle) >= 0 and total >= idle and total > 0)
+    # Split a boundary interval in proportion to its duration.
+    start = dt.datetime.fromtimestamp(prev['ts'], ZONE)
+    day_end = dt.datetime.combine(start.date()+dt.timedelta(days=1), dt.time(), ZONE)
+    split = int(day_end.timestamp()) - prev['ts']
+    portions = [(start, seconds)] if seconds <= split else [(start, split), (day_end, seconds - split)]
+    for when, span in portions:
+        for kind, key in periods(when).items():
+            value = grouped[kind].setdefault(key, dict(rx=0,tx=0,seconds=0,busy=0,gap=False))
+            if not valid:
+                value['gap'] = True
+                continue
+            value['seconds'] += span
+            value['rx'] += rx * span / seconds
+            value['tx'] += tx * span / seconds
+            value['busy'] += span * (total-idle) / total
+
+
+def report(name, key, kind, item):
+    secs = item['seconds']
+    rx, tx = item['rx'], item['tx']
+    start = dt.date.fromisoformat(key[:10] if kind != 'monthly' else key+'-01')
+    end = (start + dt.timedelta(days=32)).replace(day=1)
+    expected = {'daily':1,'weekly':7,'monthly':(end-start).days}[kind] * 86400
+    partial = '（数据不全）' if item['gap'] or secs < expected - 60 else ''
+    def field(n, scale, unit):
+        return f'{n/scale:.2f} {unit}' if secs else '暂无数据'
+    cpu = f"{100*item['busy']/secs:.0f}%" if secs else '暂无数据'
+    return '\n'.join([f'{name} {key} {FLAGS[kind]}{partial}',
+                      '进站流量: '+field(rx, 1e12, 'TB'), '出站流量: '+field(tx, 1e12, 'TB'),
+                      '总流量: '+field(rx+tx, 1e12, 'TB'),
+                      '平均进站速度: '+field(rx, secs*1e6, 'MB/s'),
+                      '平均出站速度: '+field(tx, secs*1e6, 'MB/s'), '平均CPU利用率: '+cpu])
+
+
+def enqueue(db, key, text):
+    queue = db.setdefault('pending', {})
+    if key not in queue:
+        if len(queue) >= 32:
+            queue.pop(next(iter(queue)))
+            db['dropped'] = db.get('dropped', 0) + 1
+        queue[key] = dict(text=text, tries=0, retry=0)
+
+
+def scheduled(cfg, db, now):
+    for kind, current in periods(now).items():
+        values = db.get('periods',{}).get(kind,{})
+        for key in sorted(values):
+            v = values[key]
+            if key >= current or v.get('closed') or now.strftime('%H:%M') < cfg['at']:
+                continue
+            if cfg[kind]:
+                enqueue(db, kind + key, report(cfg['name'],key,kind,v))
+            v['closed'] = True
+        for old in sorted(values)[:-40]:
+            del values[old]
+    month = periods(now)['monthly']
+    value = db.get('periods',{}).get('monthly',{}).get(month)
+    if value and cfg['limit'] and not value.get('warned') and value['rx']+value['tx'] >= cfg['limit']*1e12:
+        enqueue(db,'limit'+month,cfg['name'] + '\n本月流量已达到预警值。')
+        value['warned'] = True
+
+
+def health(role):
+    if role == 'entry':
+        if not active('telemt-dual-hop-haproxy.service'):
+            return '入口服务未运行'
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect('/run/telemt-dual-hop/haproxy.sock')
+            sock.sendall(b'show stat\n')
+            sock.shutdown(socket.SHUT_WR)
+            rows = sock.makefile('rb').read(262144).decode().splitlines()
+        routes = {}
+        for row in rows:
+            f = row.split(',')
+            if len(f)>17 and f[0] in ('telemt_a','telemt_b') and f[1] in ('vps1','vps2'):
+                routes[f[0],f[1]] = f[17].startswith('UP')
+        if len(routes)!=4:
+            return '后端状态未核实'
+        missing = [name for key,name in [('vps1','A'),('vps2','B')]
+                   if not all(routes[route,key] for route in ('telemt_a','telemt_b'))]
+        if missing:
+            return '后端 '+ '、'.join(missing) + ' 异常或维护中' + ('，另一台仍可接流' if len(missing)==1 else '')
+        return ''
+    unit = 'telemt-dual-hop-direct' if role=='direct' else 'telemt-dual-hop-telemt'
+    if not active(unit+'.service'):
+        return '代理服务未运行'
+    if role != 'direct' and not active('telemt-dual-hop-health-agent.service'):
+        return '后端健康检查未运行'
+    return ''
+
+
+def observe(cfg, db, verdict, now):
+    if db.get('last') != verdict:
+        db.update(last=verdict, count=1)
+    else:
+        db['count'] += 1
+    if db['count'] < 2 or db.get('reported','') == verdict:
+        return
+    db['reported'] = verdict
+    if cfg['health']:
+        enqueue(db,'state'+str(now),cfg['name'] + '\n' + (verdict or '服务检查已恢复正常') + '。')
+
+
+def tick(cfg, db):
+    now = int(time.time())
+    if not cfg.get('enabled'):
+        return
+    if not 0 <= now - db.get('sample',{}).get('ts',0) < 295:
+        try:
+            sample = measure()
+            if cfg['boot'] and db.get('sample',{}).get('boot',sample['boot']) != sample['boot']:
+                enqueue(db,'boot'+sample['boot'],cfg['name']+'\n服务器已启动。')
+            aggregate(db,sample)
+            db.pop('sample_error',None)
+        except Exception:
+            db['sample_error'] = True
+    scheduled(cfg,db,dt.datetime.fromtimestamp(now,ZONE))
+    try:
+        result = health(cfg['role'])
+    except Exception:
+        result = '服务状态未核实'
+    observe(cfg,db,result,now)
+    for path in sorted(BASE.glob('login.*'))[:8]:
+        if cfg.get('login'):
+            user,host = json.loads(path.read_text())
+            if user.isprintable() and host.isprintable():
+                when = dt.datetime.fromtimestamp(path.stat().st_mtime,ZONE).strftime('%F %T')
+                enqueue(db,path.name,f"{cfg['name']} SSH 登录\n用户: {user}\n来源: {host}\n时间: {when}")
+        save(DB,db)
+        path.unlink()
+    save(DB,db)
+    for key, job in list(db.get('pending',{}).items())[:3]:
+        if job['retry'] > now:
+            continue
+        if job.get('sending'):
+            db['uncertain'] = now
+            del db['pending'][key]
+        else:
+            job['sending'] = True
+            save(DB,db)
+            if send(cfg,job['text']):
+                del db['pending'][key]
+                db['delivered'] = now
+            else:
+                job.update(tries=job['tries']+1,sending=False)
+                job['retry'] = now + min(3600,60*2**job['tries'])
+                if job['tries'] >= 5:
+                    db['failed'] = now
+                    del db['pending'][key]
+        save(DB,db)
+
+
+def login_hook(enabled):
+    checked(PAM,False)
+    original = PAM.read_text()
+    if os.path.lexists(HOOK):
+        checked(HOOK,False)
+        require(HOOK.read_text()==LOGIN, '已有其他登录钩子，未覆盖。')
+    if enabled:
+        require('vps-monitor' not in original, '检测到原监控登录提醒，请先在原程序中关闭。')
+        atomic(HOOK,LOGIN,0o755)
+        if PAM_LINE not in original.splitlines():
+            atomic(PAM, original.rstrip('\n')+'\n'+PAM_LINE+'\n',stat.S_IMODE(PAM.stat().st_mode))
+    else:
+        if PAM_LINE in original.splitlines():
+            atomic(PAM,''.join(x for x in original.splitlines(True) if x.rstrip('\n') != PAM_LINE),
+                   stat.S_IMODE(PAM.stat().st_mode))
+        HOOK.unlink(missing_ok=True)
+
+
+def units(enable, purge=False):
+    files = [(UNITS/'telemt-monitor.service', SERVICE),(UNITS/'telemt-monitor.timer', TIMER)]
+    for path,content in files:
+        if os.path.lexists(path):
+            checked(path,False)
+            require(path.read_text().startswith('# Telemt monitor v2\n'), '同名监控服务不属于本程序。')
+    if enable:
+        for path,content in files:
+            atomic(path,content,0o644)
+        system('daemon-reload')
+        system('enable','--now','telemt-monitor.timer')
+    else:
+        if files[1][0].is_file():
+            system('disable','--now','telemt-monitor.timer')
+        if purge:
+            for path,_ in files:
+                path.unlink(missing_ok=True)
+            system('daemon-reload')
+
+
+def settings(cfg):
+    keys = list(FLAGS)
+    while True:
+        for i,key in enumerate(keys,1):
+            print(f"  {i}. {FLAGS[key]}    " + ('开启' if cfg[key] else '关闭'))
+        print(f"  7. 报告时间    {cfg['at']} 北京时间\n  8. 每月流量预警    {cfg['limit'] or '关闭'}\n  0. 返回")
+        choice = ask('请选择','0')
+        if choice == '0':
+            return
+        if choice in ('1','2','3','4','5','6'):
+            key = keys[int(choice)-1]
+            if key == 'login':
+                if not cfg[key]:
+                    print('将向 SSH 登录配置添加可撤销的通知钩子，发送用户、来源与时间。')
+                    if ask('确认开启请输入 LOGIN') != 'LOGIN':
+                        continue
+                login_hook(not cfg[key])
+            cfg[key] = not cfg[key]
+        elif choice == '7':
+            at = ask('报告时间 HH:MM',cfg['at'])
+            require(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',at),'时间格式不正确。')
+            cfg['at'] = at
+        elif choice == '8':
+            limit = ask('每月流量预警值（TB，0 关闭）')
+            require(re.fullmatch(r'\d{1,6}(?:\.\d{1,3})?',limit),'请输入有效的 TB 数值。')
+            cfg['limit'] = float(limit)
+        else:
+            print('请输入菜单中的数字。')
+            continue
+        save(CFG,cfg)
+
+
+def status(cfg, db):
+    print('  服务器名称    '+cfg['name'])
+    print('  定时采集      '+('已开启' if cfg['enabled'] and active('telemt-monitor.timer') else '未运行'))
+    print('  日报时间      '+(cfg['at']+' 北京时间' if cfg['daily'] else '关闭'))
+    key = periods(dt.datetime.now(ZONE))['monthly']
+    month = db.get('periods',{}).get('monthly',{}).get(key)
+    if month and month['seconds']:
+        print(f"  本月整机流量  {(month['rx']+month['tx'])/1e12:.2f} TB")
+    else:
+        print('  本月整机流量  暂无数据')
+    print('  待发消息      '+str(len(db.get('pending',{}))))
+    if 'delivered' in db:
+        print('  最近发送      '+dt.datetime.fromtimestamp(db['delivered'],ZONE).strftime('%m-%d %H:%M'))
+    if db.get('sample_error'):
+        print('  未能采集，请检查公网网卡。')
+    if max(db.get('failed',0),db.get('uncertain',0)) > db.get('delivered',0) or db.get('dropped'):
+        print('  存在发送失败或结果未确认的消息。请检查绑定和网络。')
+
+
+def main(action, role):
+    os.umask(0o077)
+    require(os.geteuid()==0,'需要管理员身份。')
+    if not BASE.exists() and action not in ('install','menu'):
+        require(action in ('tick','purge'),'尚未开启监控。')
+        return
+    BASE.mkdir(mode=0o700,exist_ok=True)
+    s = BASE.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode & 0o077,'监控目录权限异常。')
+    with (BASE/'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if action=='tick':
+                return
+            raise ValueError('监控正在处理其他任务，请稍后重试。')
+        cfg = load(CFG)
+        db = load(DB)
+        if action == 'tick':
+            tick(cfg,db)
+            return
+        if action=='menu':
+            print('\n  Telemt / Telegram 监控\n')
+            if cfg:
+                status(cfg,db)
+                print('\n  1. 发送测试通知\n  2. 通知设置\n  3. 修改服务器名称\n  4. 重新绑定机器人')
+                print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n  6. 自检与修复\n  0. 返回')
+                action = {'1':'test','2':'settings','3':'rename','4':'bind',
+                          '5':'stop' if cfg['enabled'] else 'start','6':'doctor'}.get(ask('请选择','0'))
+            else:
+                print('  尚未绑定。开启后会向指定会话发送整机流量与服务提醒。\n  1. 开启监控\n  0. 返回')
+                action = 'install' if ask('请选择','0')=='1' else None
+            if not action:
+                return
+        if action=='install' and not cfg:
+            require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
+            require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
+            initial = dict(role=role, at='12:00', limit=0, enabled=False, daily=True, weekly=False,
+                           monthly=False, health=True, boot=False, login=False)
+            cfg = bind(initial)
+            save(CFG,cfg)
+            action='start'
+        require(cfg,'尚未开启监控。')
+        if action in ('start','install','doctor'):
+            if action=='doctor' and not cfg['enabled']:
+                print('监控已关闭，配置已保留。')
+                return
+            units(True)
+            cfg['enabled'] = True
+            save(CFG,cfg)
+            atomic(BASE/'active','1')
+            print('监控已开启。输入 a monitor 可查看状态。')
+        elif action in ('stop','purge','uninstall'):
+            if action=='uninstall':
+                require(ask('删除监控配置与统计请输入 UNINSTALL')=='UNINSTALL','已取消。')
+            if action=='stop' and sys.argv[1]=='menu':
+                require(ask('停止采集与通知并保留历史？输入 y 确认','n').lower()=='y','已取消。')
+            (BASE/'active').unlink(missing_ok=True)
+            if cfg['login'] or HOOK.exists():
+                login_hook(False)
+            cfg.update(enabled=False,login=False)
+            save(CFG,cfg)
+            units(False,action!='stop')
+            for path in BASE.glob('login.*'):
+                path.unlink()
+            if action!='stop':
+                DB.unlink(missing_ok=True)
+                CFG.unlink()
+            print('监控已关闭。')
+        elif action=='test':
+            require(send(cfg,cfg['name']+'\n监控测试成功。'),'发送失败。请检查绑定和网络。')
+            print('测试通知已发送。')
+        elif action=='settings':
+            settings(cfg)
+        elif action=='bind':
+            candidate = bind(cfg)
+            db['pending'] = {}
+            for path in BASE.glob('login.*'):
+                path.unlink()
+            save(DB,db)
+            save(CFG,candidate)
+            print('已更新绑定。原接收人的待发通知已清空。')
+        elif action=='rename':
+            cfg['name']=valid_name(ask('服务器名称',cfg['name']))
+            save(CFG,cfg)
+            print('服务器名称已更新。')
+        elif action in ('report','weekly','monthly'):
+            kind = 'daily' if action=='report' else action
+            current = periods(dt.datetime.now(ZONE))[kind]
+            values = db.get('periods',{}).get(kind,{})
+            keys = sorted(k for k in values if k < current)
+            require(keys,'暂无已完成的统计周期。')
+            key=keys[-1]
+            require(send(cfg,report(cfg['name'],key,kind,values[key])), '发送失败。')
+            print('报告已发送。')
+        elif action=='status':
+            status(cfg,db)
+        else:
+            raise ValueError('未知监控操作。')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1],sys.argv[2])
+    except ValueError as exc:
+        print(str(exc) if type(exc) is ValueError and str(exc).endswith('。') else '监控配置异常，未覆盖原文件。',file=sys.stderr)
+        sys.exit(1)
+    except (KeyboardInterrupt,EOFError):
+        sys.exit(130)
+    except Exception:
+        print('监控操作未完成，请检查网络、磁盘和定时任务。',file=sys.stderr)
+        sys.exit(1)
+TDH_MONITOR_PY
+}
+
 run_vps_monitor() {
-  local action=${1:-} script=$TDH_MONITOR_SCRIPT answer rc=0
-  (( $# == 1 )) || die "用法：a monitor [install|status|test|doctor|rename|report|weekly|monthly|uninstall]"
-  case $action in
-    install|status|test|doctor|rename|report|weekly|monthly|uninstall) ;;
-    *) die "未知监控命令：$action" ;;
+  (( $# == 1 )) || die "用法：a monitor [操作]"
+  case "$1" in
+    install|menu|start|stop|settings|bind|status|test|doctor|rename|report|weekly|monthly|uninstall) monitor_command "$1" ;;
+    *) die "未知操作。输入 a monitor 查看选项。" ;;
   esac
-  if [[ $action != install || -e $script || -L $script ]]; then
-    if ! trusted_local_directory "$(dirname "$script")" || ! trusted_local_file "$script" || \
-       ! grep -Fqx '# VPS_TELEGRAM_MONITOR_SCRIPT=1' "$script"; then
-      die "未找到可验证的 VPS Monitor。请先在控制面板启用监控。"
-    fi
-  fi
-  case $action in
-    install|doctor|uninstall)
-      if ! trusted_local_directory /etc/pam.d || ! trusted_local_file /etc/pam.d/sshd; then
-        die "SSH PAM 文件必须是 root 所有的普通文件，才能安全操作登录提醒。"
-      fi ;;
-  esac
-  if [[ $action == uninstall ]]; then
-    if ! IFS= read -r -p '将删除监控配置和流量记录。输入 UNINSTALL 确认：' answer </dev/tty || [[ $answer != UNINSTALL ]]; then
-      info "已取消卸载监控。"
-      return 0
-    fi
-  elif [[ $action == install ]]; then
-    { : </dev/tty; } 2>/dev/null || die "请在交互式 SSH 终端启用 Telegram 监控。"
-    info "VPS Monitor ${TDH_MONITOR_VERSION} 会接入 SSH 登录提醒，并将本机时区设为 Asia/Shanghai。"
-    TDH_MONITOR_TEMP=$(mktemp -d)
-    TDH_MONITOR_TEMP_PID=$BASHPID
-    script="$TDH_MONITOR_TEMP/TG-check-notify.sh"
-    if ! (ulimit -f 1024 || exit 1
-      curl -q -fsSL --retry 2 --max-redirs 5 --connect-timeout 10 --max-time 60 --max-filesize 1048576 \
-        --proto '=https' --proto-redir '=https' --tlsv1.2 \
-        "https://raw.githubusercontent.com/bababoyi6/nihao/${TDH_MONITOR_COMMIT}/TG-check-notify.sh" -o "$script"); then
-      die "固定版本监控程序下载失败，请稍后重试。"
-    fi
-    if ! printf '%s  %s\n' "$TDH_MONITOR_SHA256" "$script" | sha256sum --check --status || \
-       ! grep -Fqx '# VPS_TELEGRAM_MONITOR_SCRIPT=1' "$script" || ! BASH_ENV='' bash -n "$script"; then
-      die "监控程序校验失败。"
-    fi
-  fi
-  # Keep the monitor's variables, traps, and lock separate from the MTP manager.
-  env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u VPS_MONITOR_NO_MAIN \
-    -u VPS_MONITOR_SYSTEMD_DIR -u VPS_MONITOR_PAM_SSHD_FILE -u VPS_MONITOR_SSHD_BIN \
-    -u VPS_MONITOR_BOOT_ID_FILE -u VPS_MONITOR_OS_RELEASE_FILE \
-    bash "$script" "$action" 9>&- <&0 &
-  PANEL_ACTION_PID=$!
-  wait "$PANEL_ACTION_PID" || rc=$?
-  PANEL_ACTION_PID=""
-  return "$rc"
 }
 
 pause_panel() {
@@ -5532,10 +6400,18 @@ pause_panel() {
 
 read_panel_choice() {
   local prompt=$1 default=$2 answer
-  if ! read -r -p "$prompt [$default]: " answer </dev/tty; then
+  if ! IFS= read -rs -p "$prompt [$default]: " answer </dev/tty; then
     printf '\n' >&2
+    PANEL_EXIT_REQUESTED=1
     return 1
   fi
+  # Do not echo escape sequences or a credential pasted into the wrong field.
+  if [[ $answer =~ ^[0-9yYnNqQ]$ ]]; then
+    printf '%s' "$answer"
+  elif [[ -n $answer ]]; then
+    answer=invalid
+  fi
+  printf '\n'
   PANEL_CHOICE=${answer:-$default}
 }
 
@@ -5553,6 +6429,12 @@ run_panel_action() {
     trap 'on_signal 130' INT
     trap 'on_signal 143' TERM
     trap 'on_signal 129' HUP
+    # Confirmation dialogs take the lock only after the operator accepts.
+    case $1 in
+      core_panel|maintenance_panel|uninstall_all) ;;
+      run_vps_monitor) panel_relock_if_interactive; exec 9>&- ;;
+      *) panel_relock_if_interactive ;;
+    esac
     "$@"
   ) <&0 &
   PANEL_ACTION_PID=$!
@@ -5567,58 +6449,119 @@ run_panel_action() {
   pause_panel
 }
 
+# Only emit ordinary lines and, on color terminals, SGR. A terminal may
+# restore an unrelated saved cursor if we leave a screen we never entered.
 panel_header() {
-  printf '\n'
-  printf '%s%s Telemt Dual-Hop 控制面板 %s%s\n' "$C_BOLD" "$C_BLUE" "$TDH_VERSION" "$C_RESET"
-  printf '快捷入口：a    退出面板：0\n'
-  printf '%s\n' '────────────────────────────────────────'
+  local width bar
+  width=$(stty size </dev/tty 2>/dev/null) || width=""
+  width=${width##* }
+  [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=40
+  (( width <= 52 )) || width=52
+  printf -v bar '%*s' "$((width-1))" ''
+  printf '\n  %s%sTelemt%s  v%s%s\n' "$C_BOLD" "$C_BLUE" "$C_RESET" "$TDH_VERSION" "${1:+ / $1}"
+  printf '%s\n' "${bar// /─}"
+}
+
+panel_file_id() {
+  if [[ ! -e $1 && ! -L $1 ]]; then
+    printf 'absent'
+    return
+  fi
+  [[ -f $1 && ! -L $1 ]] || return 1
+  local digest
+  digest=$(sha256sum <"$1") || return 1
+  printf '%s' "${digest%% *}"
+}
+
+# The snapshot belongs to the prompt, not the lifetime of the SSH session.
+panel_snapshot() {
+  acquire_lock
+  local manager
+  manager=$(panel_file_id "$TDH_MANAGER") || die "管理器路径异常。"
+  if [[ -n $PANEL_MANAGER && $manager != "$PANEL_MANAGER" ]]; then
+    exec 9>&-
+    info "管理器已变更，请退出后重新打开。"
+    PANEL_EXIT_REQUESTED=1
+    return 0
+  fi
+  PANEL_MANAGER=$manager
+  PANEL_STATE=$(panel_file_id "$TDH_STATE") || die "状态文件类型异常。"
+  if [[ $PANEL_STATE != absent ]]; then
+    load_state || die "无法读取节点状态。"
+  fi
+  exec 9>&-
+}
+
+panel_relock_if_interactive() {
+  [[ -n ${PANEL_STATE:-} ]] || return 0
+  acquire_lock
+  local state manager
+  state=$(panel_file_id "$TDH_STATE") || die "无法核实节点状态。"
+  manager=$(panel_file_id "$TDH_MANAGER") || die "无法核实管理器。"
+  [[ $state == "$PANEL_STATE" && $manager == "$PANEL_MANAGER" ]] ||
+    die "等待期间配置或管理器已变更，操作已取消。请重新选择。"
+  if [[ $state != absent ]]; then
+    load_state || die "无法重新读取节点状态。"
+  fi
+}
+
+panel_invalid() {
+  warn "请输入菜单中的数字。"
 }
 
 monitor_panel() {
-  local PANEL_CHOICE
-  panel_header
-  title "Telegram VPS 监控"
-  printf '%s\n' "  1) 启用或更新监控（固定 v${TDH_MONITOR_VERSION}）" \
-    '  2) 查看定时任务、流量和提醒状态' '  3) 发送测试通知' \
-    '  4) 自检与修复' '  5) 修改服务器名称' '  9) 卸载监控' '  0) 返回'
-  read_panel_choice '请选择' 0 || return 0
-  case $PANEL_CHOICE in
-    1) run_panel_action run_vps_monitor install ;;
-    2) run_panel_action run_vps_monitor status ;;
-    3) run_panel_action run_vps_monitor test ;;
-    4) run_panel_action run_vps_monitor doctor ;;
-    5) run_panel_action run_vps_monitor rename ;;
-    9) run_panel_action run_vps_monitor uninstall ;;
-  esac
+  run_panel_action run_vps_monitor menu
 }
 
 menu_fresh() {
-  local PANEL_CHOICE
-  while [[ ! -f $TDH_STATE ]]; do
-    panel_header
-    printf 'Debian 13 · %s · 尚未安装\n' "$(uname -m)"
-    printf '一台 VPS 选 4 或 5。三台 VPS 先选 1，再到另两台分别选 2 和 3。\n\n'
-    printf '  1) 安装入口 VPS（第一台，默认）\n'
-    printf '  2) 安装后端 VPS1（需要 Join Code）\n'
-    printf '  3) 安装后端 VPS2（需要 Join Code）\n'
-    if [[ $(uname -m) == x86_64 ]]; then
-      printf '\n  4) 安装单机直连（推荐，兼容时准备 BBRv3，需稍后手动重启）\n'
-      printf '  5) 安装单机直连（保留当前内核，无需重启）\n'
-    else
-      printf '\n  单机直连需要 x86_64，本机可安装中转。\n'
-    fi
-    printf '  0) 退出\n\n'
-    read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
-    case $PANEL_CHOICE in
-      1) run_panel_action init_entry ;;
-      2) run_panel_action install_backend backend1 ;;
-      3) run_panel_action install_backend backend2 ;;
-      4) run_panel_action install_direct ;;
-      5) run_panel_action install_direct --stock-kernel ;;
-      0|q|Q) PANEL_EXIT_REQUESTED=1; return 0 ;;
-      *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
-    esac
-  done
+  local PANEL_CHOICE arch
+  arch=$(uname -m)
+  panel_header
+  printf '  Debian 13 · %s · 尚未安装\n\n' "$arch"
+  printf '  你有几台服务器？\n\n'
+  if [[ $arch == x86_64 ]]; then
+    printf '  1. 一台    单机直连\n'
+  else
+    printf '  单机直连仅支持 x86_64\n'
+  fi
+  printf '  2. 三台    一台入口，两台后端\n  0. 退出\n\n'
+  local default=0
+  if [[ $arch == x86_64 ]]; then default=1; fi
+  read_panel_choice '请选择' "$default" || return 0
+  case $PANEL_CHOICE in
+    1)
+      [[ $arch == x86_64 ]] || { panel_invalid; return 0; }
+      panel_header '单机直连'
+      printf '%s\n' '  公网端口    TCP 443' '  自动恢复    开启' '' \
+        '  推荐配置会在兼容时准备 BBRv3。' '  可先用代理，稍后手动重启生效。' '' \
+        '  1. 按推荐配置安装' '  2. 保留当前内核安装' '  0. 返回'
+      while read_panel_choice '请选择' 0; do
+        case $PANEL_CHOICE in
+          1) run_panel_action install_direct ;;
+          2) run_panel_action install_direct --stock-kernel ;;
+          0|q|Q) return 0 ;;
+          *) panel_invalid; continue ;;
+        esac
+        return 0
+      done ;;
+    2)
+      panel_header '三机中转'
+      printf '%s\n' '  先安装入口，再分别安装后端。' '' \
+        '  1. 安装入口' '  2. 安装后端 A（需要 A 加入码）' \
+        '  3. 安装后端 B（需要 B 加入码）' '  0. 返回'
+      while read_panel_choice '请选择' 0; do
+        case $PANEL_CHOICE in
+          1) run_panel_action init_entry ;;
+          2) run_panel_action install_backend backend1 ;;
+          3) run_panel_action install_backend backend2 ;;
+          0|q|Q) return 0 ;;
+          *) panel_invalid; continue ;;
+        esac
+        return 0
+      done ;;
+    0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+    *) panel_invalid ;;
+  esac
 }
 
 maintenance_panel() {
@@ -5627,13 +6570,13 @@ maintenance_panel() {
   local confirmation action index
   printf '\n维护操作不会自动登录其他节点。\n'
   if [[ $TDH_ROLE == entry ]]; then
-    printf '  1) 排空后端 VPS1 的新连接\n'
-    printf '  2) 恢复后端 VPS1 接收新连接\n'
-    printf '  3) 排空后端 VPS2 的新连接\n'
-    printf '  4) 恢复后端 VPS2 接收新连接\n'
+    printf '  1. 暂停向后端 A 分配新连接\n'
+    printf '  2. 恢复向后端 A 分配新连接\n'
+    printf '  3. 暂停向后端 B 分配新连接\n'
+    printf '  4. 恢复向后端 B 分配新连接\n'
   fi
-  printf '  5) 回退上次管理脚本更新（不回退核心）\n'
-  printf '  0) 返回（默认）\n'
+  printf '  5. 仅回退管理脚本\n'
+  printf '  0. 返回\n'
   read_panel_choice '请选择' 0 || return 0
   case $PANEL_CHOICE in
     0) return 0 ;;
@@ -5652,6 +6595,7 @@ maintenance_panel() {
   printf '确认操作请输入 MAINTENANCE，其他输入取消：' >&2
   read -r confirmation </dev/tty || return 0
   [[ $confirmation == MAINTENANCE ]] || { info "已取消维护。"; return 0; }
+  panel_relock_if_interactive
   if [[ $action == manager ]]; then
     rollback_manager
   else
@@ -5699,6 +6643,7 @@ core_panel() {
   printf '已完成维护准备才输入 MAINTENANCE，其他输入取消：' >&2
   read -r confirmation </dev/tty || return 0
   [[ $confirmation == MAINTENANCE ]] || { info "已取消核心维护。"; return 0; }
+  panel_relock_if_interactive
   case $PANEL_CHOICE in
     1) manage_core upgrade --maintenance replay1 ;;
     2) manage_core upgrade --maintenance balanced2 ;;
@@ -5708,145 +6653,252 @@ core_panel() {
   esac
 }
 
-menu_direct() {
-  local PANEL_CHOICE
-  printf '\n  1) 查看运行状态（默认）\n'
-  printf '  2) 显示 MTP 链接\n'
-  printf '  3) 一键诊断\n'
-  printf '  4) 检查普通 TLS 与证书\n'
-  printf '  5) 只读脱敏性能采样（5 秒）\n'
-  printf '  6) 恢复单机服务\n'
-  printf '  7) 安全更新管理脚本\n'
-  printf '  8) 管理脚本回退\n'
-  printf '  9) 卸载\n'
-  printf ' 10) 核心维护与回退\n'
-  printf ' 11) 查看当前内核与 BBR 版本\n'
-  printf '  0) 退出\n\n'
-  read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
-  case $PANEL_CHOICE in
-    1) run_panel_action show_status ;;
-    2) run_panel_action show_links ;;
-    3) run_panel_action diagnose ;;
-    4) run_panel_action check_entry_tls ;;
-    5) run_panel_action performance_report ;;
-    6) run_panel_action recover_backend ;;
-    7) run_panel_action update_manager ;;
-    8) run_panel_action rollback_manager ;;
-    9) run_panel_action uninstall_all ;;
-    10) run_panel_action core_panel ;;
-    11) run_panel_action show_bbr_status ;;
-    0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
-    *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
+panel_entry_health() {
+  local summary
+  if [[ -S /run/telemt-dual-hop/haproxy.sock ]] &&
+      summary=$(printf 'show stat\n' | timeout 2 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null |
+        awk -F, '
+          ($1=="telemt_a" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
+            seen[$2]++
+            if ($18 ~ /^UP( |$)/) up[$2]++
+          }
+          function health(name) {
+            if (seen[name]!=2) return "未核实"
+            return up[name]==2 ? "正常" : "请检查"
+          }
+          END {print health("vps1"), health("vps2")}'); then
+    printf '  后端 A      %s\n  后端 B      %s\n' "${summary% *}" "${summary#* }"
+  else
+    printf '  后端状态    未核实\n'
+  fi
+}
+
+panel_summary() {
+  local unit port role active version count started uptime elapsed monitor=未安装
+  case $TDH_ROLE in
+    entry) unit=telemt-dual-hop-haproxy.service port=$TDH_PUBLIC_PORT role=中转入口 ;;
+    direct) unit=$TDH_DIRECT_UNIT port=$TDH_PUBLIC_PORT role=单机直连 ;;
+    backend1|backend2)
+      unit=telemt-dual-hop-telemt.service port=$TDH_TELEMT_PORT role='后端 A'
+      if [[ $TDH_ROLE == backend2 ]]; then role='后端 B'; fi ;;
   esac
+  active=$(timeout 2 systemctl show -p ActiveState --value "$unit" 2>/dev/null) || active=unknown
+  case $active in
+    active) printf '  %s● 服务运行中%s    %s\n' "$C_GREEN" "$C_RESET" "$role" ;;
+    failed|inactive) printf '  %s● 服务未运行%s    %s\n' "$C_RED" "$C_RESET" "$role" ;;
+    *) printf '  %s● 状态未核实%s    %s\n' "$C_YELLOW" "$C_RESET" "$role" ;;
+  esac
+  if [[ $TDH_ROLE == entry ]]; then
+    panel_entry_health
+  elif [[ $TDH_ROLE == direct ]]; then
+    if [[ $active == active ]] &&
+        started=$(timeout 2 systemctl show -p ActiveEnterTimestampMonotonic --value "$unit" 2>/dev/null) &&
+        [[ $started =~ ^[1-9][0-9]*$ ]] && read -r uptime _ </proc/uptime; then
+      elapsed=$(( ${uptime%%.*} - started / 1000000 ))
+      if (( elapsed >= 0 )); then
+        printf '  运行时间    %d 天 %d 小时 %d 分\n' "$((elapsed/86400))" "$((elapsed/3600%24))" "$((elapsed/60%60))"
+      fi
+    fi
+    version=$(bbr_socket_version 2>/dev/null) || version=unknown
+    case $version in
+      1|2|3) printf '  网络优化    BBRv%s\n' "$version" ;;
+      *) printf '  BBR 版本    未核实\n' ;;
+    esac
+  else
+    if wireguard_handshake_is_fresh "$WG_INTERFACE"; then
+      printf '  中转隧道    最近已握手\n'
+    else
+      printf '  中转隧道    请检查\n'
+    fi
+  fi
+  if [[ $active == active ]] &&
+      count=$(timeout 2 ss -Hnt4 state established "sport = :$port" 2>/dev/null | awk 'END {print NR}'); then
+    printf '  当前连接    %s\n' "$count"
+  else
+    printf '  当前连接    暂无数据\n'
+  fi
+  if [[ -f /var/lib/telemt-monitor/settings.json ]]; then
+    monitor=已停止
+    if timeout 2 systemctl is-active --quiet telemt-monitor.timer 2>/dev/null; then monitor=采集中; fi
+  fi
+  printf '  监控        %s\n\n' "$monitor"
+}
+
+panel_diagnostics() {
+  local PANEL_CHOICE
+  panel_header '状态与诊断'
+  printf '%s\n' '  1. 一键诊断' '  2. 查看服务状态' '  3. 采样网络性能（5 秒）'
+  if [[ $TDH_ROLE != backend* ]]; then printf '  4. 检查 TLS 证书\n'; fi
+  if [[ $TDH_ROLE != entry ]]; then printf '  5. 尝试恢复服务\n'; fi
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
+    case $PANEL_CHOICE in
+      1) run_panel_action diagnose ;;
+      2) run_panel_action show_status ;;
+      3) run_panel_action performance_report ;;
+      4) if [[ $TDH_ROLE != backend* ]]; then run_panel_action check_entry_tls; else panel_invalid; continue; fi ;;
+      5) if [[ $TDH_ROLE != entry ]]; then run_panel_action recover_backend; else panel_invalid; continue; fi ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid; continue ;;
+    esac
+    return 0
+  done
+}
+
+panel_settings() {
+  local PANEL_CHOICE
+  panel_header '更多设置'
+  if [[ $TDH_ROLE == entry ]]; then
+    printf '%s\n' '  1. 配对与启用入口' '  2. 后端维护与管理器回退'
+  else
+    printf '%s\n' '  1. 重启代理服务' '  2. 网络优化与内核状态' \
+      '  3. 核心维护与回退' '  4. 管理器回退'
+    if [[ $TDH_ROLE == direct ]]; then printf '  5. 自动恢复设置\n'; fi
+  fi
+  printf '\n  9. 卸载代理\n  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
+    case $TDH_ROLE:$PANEL_CHOICE in
+      *:0|*:q|*:Q) return 0 ;;
+      *:9)
+        printf '%s\n' '  1. 卸下服务，保留配置和程序备份' '  2. 完全卸载，删除密钥和监控记录' '  0. 取消'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1)
+            warn "代理和监控将停用。保留管理入口、系统调优、网络规则及本机恢复文件。"
+            read_panel_choice '输入 y 确认停用' n || return 0
+            [[ $PANEL_CHOICE == [yY] ]] || return 0
+            run_panel_action retain_services keep ;;
+          2) warn "将删除本机配置、密钥和监控记录，原链接会失效。"; run_panel_action uninstall_all ;;
+          0|q|Q) return 0 ;;
+          *) panel_invalid; continue ;;
+        esac ;;
+      entry:1) panel_pairing ;;
+      entry:2) run_panel_action maintenance_panel ;;
+      entry:*) panel_invalid; continue ;;
+      direct:1|backend?:1)
+        warn "重启将断开这台服务器上的现有连接。"
+        if [[ $TDH_ROLE != direct ]]; then warn "请先在入口排空该后端，确认备用可用。"; fi
+        read_panel_choice '输入 y 确认重启' n || return 0
+        [[ $PANEL_CHOICE == [yY] ]] || return 0
+        run_panel_action recover_backend --restart ;;
+      direct:2|backend?:2) run_panel_action show_bbr_status ;;
+      direct:3|backend?:3) run_panel_action core_panel ;;
+      direct:4|backend?:4)
+        read_panel_choice '仅回退管理器？输入 y 确认' n || return 0
+        [[ $PANEL_CHOICE == [yY] ]] || return 0
+        run_panel_action rollback_manager ;;
+      direct:5)
+        printf '%s\n' '  1. 开启无响应自动恢复' '  2. 关闭并清除恢复记录' '  0. 返回'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action enable_direct_watch ;;
+          2) run_panel_action disable_direct_watch ;;
+          0|q|Q) return 0 ;;
+          *) panel_invalid; continue ;;
+        esac ;;
+      *) panel_invalid; continue ;;
+    esac
+    return 0
+  done
+}
+
+panel_pairing() {
+  local PANEL_CHOICE a=待接入 b=待接入
+  panel_header '中转配对'
+  if [[ $B1_REGISTERED == 1 ]]; then a=已配对; fi
+  if [[ $B2_REGISTERED == 1 ]]; then b=已配对; fi
+  printf '  后端 A  %s    后端 B  %s\n\n' "$a" "$b"
+  if [[ $B1_REGISTERED != 1 || $B2_REGISTERED != 1 ]]; then
+    printf '%s\n' '  在后端运行同一安装命令，选三台。' \
+      '  用对应加入码安装后，回这里录入回执。' '' \
+      '  1. 查看未用加入码（过期会更新）' '  2. 录入后端回执'
+  else
+    printf '  3. 重试启用入口\n'
+  fi
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
+    case $PANEL_CHOICE:$B1_REGISTERED:$B2_REGISTERED in
+      0:*|q:*|Q:*) return 0 ;;
+      3:1:1) run_panel_action complete_entry ;;
+      *:1:1) panel_invalid; continue ;;
+      1:*) run_panel_action show_join_codes ;;
+      2:*) run_panel_action register_response ;;
+      *) panel_invalid; continue ;;
+    esac
+    return 0
+  done
 }
 
 menu_existing() {
-  local PANEL_CHOICE progress
-  while [[ -f $TDH_STATE ]]; do
-    load_state
-    panel_header
-    printf '当前节点：%s\n' "$TDH_ROLE"
-    if ! state_is_current; then
-      warn "检测到不兼容的旧版配置；不能与 ${TDH_VERSION} 混装。"
-      printf '\n  1) 查看旧集群状态\n'
-      if [[ $TDH_ROLE == entry ]]; then printf '  2) 显示旧版 MTP 链接\n'; fi
-      printf '  8) 安全更新管理脚本\n'
-      printf '  9) 完整卸载后重新安装 %s\n' "$TDH_VERSION"
-      printf ' 10) Telegram VPS 监控\n'
-      printf '  0) 退出\n\n'
-      read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
-      case $PANEL_CHOICE in
-        1) run_panel_action show_status ;;
-        2)
-          if [[ $TDH_ROLE == entry ]]; then run_panel_action show_links; else warn "无效选择：2"; pause_panel; fi
-          ;;
-        8) run_panel_action update_manager ;;
-        9) run_panel_action uninstall_all ;;
-        10) monitor_panel ;;
-        0|q|Q) PANEL_EXIT_REQUESTED=1; return 0 ;;
-        *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
-      esac
-      continue
-    fi
-
-    if [[ $TDH_ROLE == direct ]]; then
-      menu_direct
-      (( PANEL_EXIT_REQUESTED == 0 )) || return 0
-    elif [[ $TDH_ROLE == entry ]]; then
-      progress="VPS1 $([[ $B1_REGISTERED == 1 ]] && printf '已配对' || printf '待配对') / VPS2 $([[ $B2_REGISTERED == 1 ]] && printf '已配对' || printf '待配对')"
-      printf '安装进度：%s\n\n' "$progress"
-      printf '  1) 查看运行状态（默认）\n'
-      printf '  2) 录入一个后端回执\n'
-      printf '  3) 查看未使用的 Join Code\n'
-      printf '  4) 显示两条 MTP 链接\n'
-      printf '  5) 一键诊断\n'
-      printf '  6) 完成或重试启用入口\n'
-      printf '  7) 安全更新管理脚本\n'
-      printf '  8) 只读脱敏性能采样（5 秒）\n'
-      printf '  9) 卸载\n'
-      printf ' 10) 后端排空、恢复与管理脚本回退\n'
-      printf ' 11) Telegram VPS 监控\n'
-      printf ' 12) 检查两域名普通 TLS 与证书\n'
-      printf '  0) 退出\n\n'
-      read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
-      case $PANEL_CHOICE in
-        1) run_panel_action show_status ;;
-        2) run_panel_action register_response ;;
-        3) run_panel_action show_join_codes ;;
-        4) run_panel_action show_links ;;
-        5) run_panel_action diagnose ;;
-        6) run_panel_action complete_entry ;;
-        7) run_panel_action update_manager ;;
-        8) run_panel_action performance_report ;;
-        9) run_panel_action uninstall_all ;;
-        10) run_panel_action maintenance_panel ;;
-        11) monitor_panel ;;
-        12) run_panel_action check_entry_tls ;;
-        0|q|Q) PANEL_EXIT_REQUESTED=1; return 0 ;;
-        *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
-      esac
-    else
-      printf '\n  1) 查看运行状态（默认）\n'
-      printf '  2) 重新显示给入口使用的回执码\n'
-      printf '  3) 一键诊断\n'
-      printf '  4) 安全更新管理脚本\n'
-      printf '  5) 只读脱敏性能采样（5 秒）\n'
-      printf '  6) 后端实验队列（默认关闭，可撤销）\n'
-      printf '  7) 核心维护与回退\n'
-      printf '  8) 管理脚本回退\n'
-      printf '  9) 卸载\n'
-      printf ' 10) Telegram VPS 监控\n'
-      printf '  0) 退出\n\n'
-      read_panel_choice '请选择' 1 || { PANEL_EXIT_REQUESTED=1; return 0; }
-      case $PANEL_CHOICE in
-        1) run_panel_action show_status ;;
-        2) run_panel_action backend_response_again ;;
-        3) run_panel_action diagnose ;;
-        4) run_panel_action update_manager ;;
-        5) run_panel_action performance_report ;;
-        6) run_panel_action queue_panel ;;
-        7) run_panel_action core_panel ;;
-        8) run_panel_action maintenance_panel ;;
-        9) run_panel_action uninstall_all ;;
-        10) monitor_panel ;;
-        0|q|Q) PANEL_EXIT_REQUESTED=1; return 0 ;;
-        *) warn "无效选择：${PANEL_CHOICE}"; pause_panel ;;
-      esac
-    fi
+  local PANEL_CHOICE first='代理链接'
+  panel_header
+  if ! state_is_current; then
+    warn '检测到不兼容的旧配置。请使用兼容版本，现有服务和配置已保留。'
+    PANEL_EXIT_REQUESTED=1
+    return 0
+  fi
+  if [[ $INSTALL_PHASE == installing || $INSTALL_PHASE == activating ||
+        $INSTALL_PHASE == keeping || $INSTALL_PHASE == kept || $INSTALL_PHASE == restoring ]]; then
+    local -a next
+    case $INSTALL_PHASE in
+      keeping) next=(retain_services keep); printf '  1. 继续停用，保留原配置\n' ;;
+      kept|restoring) next=(retain_services restore); printf '  1. 使用保留的配置恢复服务\n' ;;
+      *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
+    esac
+    printf '  9. 完全卸载（删除配置与密钥）\n  0. 退出\n'
+    read_panel_choice '请选择' 0 || return 0
+    case $PANEL_CHOICE in
+      1) run_panel_action "${next[@]}" ;;
+      9) run_panel_action uninstall_all ;;
+      0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+      *) panel_invalid ;;
+    esac
+    return 0
+  fi
+  if [[ $TDH_ROLE == entry && ( $B1_REGISTERED != 1 || $B2_REGISTERED != 1 ) ]]; then
+    first='继续配对'
+    printf '  ● 中转入口 · 等待后端配对\n\n'
+  else
+    panel_summary
+    if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
+  fi
+  printf '  1. %s\n' "$first"
+  printf '%s\n' '  2. 状态与诊断' '  3. Telegram 监控' '  4. 检查更新' '  5. 更多设置' '' '  0. 退出'
+  while read_panel_choice '请选择' 0; do
+    case $PANEL_CHOICE in
+      1)
+        case $TDH_ROLE in
+          backend*) run_panel_action backend_response_again ;;
+          entry)
+            if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
+              run_panel_action show_links
+            else
+              panel_pairing
+            fi ;;
+          direct) run_panel_action show_links ;;
+        esac ;;
+      2) panel_diagnostics ;;
+      3) monitor_panel ;;
+      4) run_panel_action update_manager ;;
+      5) panel_settings ;;
+      0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+      *) panel_invalid; continue ;;
+    esac
+    return 0
   done
 }
 
 control_panel() {
-  local PANEL_EXIT_REQUESTED=0
-  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-    # Use normal scrollback even if the terminal inherited full-screen modes.
-    printf '\033[?1049l\033[?1007l\033[?1l'
-  fi
+  local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE=''
   while (( PANEL_EXIT_REQUESTED == 0 )); do
-    if [[ -f $TDH_STATE ]]; then
-      menu_existing
-    else
+    panel_snapshot
+    (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+    if [[ $PANEL_STATE == absent ]]; then
       menu_fresh
+      # A successful fresh install also creates the manager.
+      if [[ -f $TDH_STATE ]]; then PANEL_MANAGER=''; fi
+    else
+      menu_existing
     fi
   done
 }
@@ -5905,6 +6957,13 @@ main() {
   validate_runtime_paths
   require_root
   check_os
+  if [[ ${1:-} == --check-local-state ]]; then
+    load_state || die "找不到本机配置。"
+    require_current_state
+    [[ $INSTALL_PHASE == ready ]] || die "本机安装未完成。"
+    return
+  fi
+  if [[ ${1:-} == --monitor-tick ]]; then monitor_command tick; return; fi
   if [[ ${1:-} == --direct-watch ]]; then
     direct_watch
     return
@@ -5924,12 +6983,26 @@ main() {
     manage_queue "$2"
     return
   fi
+  case ${1:-} in
+    ""|menu|panel|monitor)
+      if [[ ${1:-} != monitor || $# == 1 ]]; then
+        [[ -t 1 && -t 2 ]] && { : </dev/tty; } 2>/dev/null || die "请使用交互式 SSH 终端打开面板。"
+      fi ;;
+  esac
   ensure_bootstrap_tools
   acquire_lock
-  # Re-running a newly downloaded copy on an existing VPS updates the manager
-  # in place and creates or repairs the short `a` entry point.
-  if [[ -f $TDH_STATE && -z ${1:-} ]]; then
-    install_self
+  if [[ -e $TDH_BASE/manager-update/journal ]]; then manager_transaction recover; fi
+  if [[ -f $TDH_STATE ]]; then
+    load_state || die "无法验证已有配置。"
+    require_current_state
+    case ${1:-} in
+      ""|menu|panel|uninstall|restore|status|diagnose|links|--confirm-bbr) ;;
+      *)
+        case $INSTALL_PHASE in
+          kept|keeping|restoring|installing) die "上次操作未完成。请打开面板继续。" ;;
+        esac ;;
+    esac
+    if [[ -z ${1:-} && ! -e $TDH_MANAGER ]]; then install_self; fi
   fi
   case ${1:-} in
     entry) init_entry ;;
@@ -5984,16 +7057,31 @@ main() {
         *) die "用法：a watchdog on|off" ;;
       esac ;;
     monitor)
-      if (( $# == 1 )); then monitor_panel; else run_vps_monitor "${@:2}"; fi ;;
+      if (( $# == 1 )); then
+        local PANEL_MANAGER='' PANEL_STATE='' PANEL_EXIT_REQUESTED=0
+        exec 9>&-
+        panel_snapshot
+        monitor_panel
+      else
+        exec 9>&-
+        run_vps_monitor "${@:2}"
+      fi ;;
     queue)
       shift
       case ${1:-} in
         enable|disable|status) manage_queue "$@" ;;
         *) die "用法：a queue status | enable <发送Mbps> <路径Mbps> --experimental --maintenance | disable --maintenance" ;;
       esac ;;
-    uninstall) uninstall_all ;;
-    menu|panel) control_panel ;;
-    "") control_panel ;;
+    uninstall)
+      if [[ $# == 2 && $2 == --keep ]]; then
+        local confirm
+        read -r -p "停用代理和监控，保留本机配置。请输入 KEEP 确认：" confirm </dev/tty || return 1
+        [[ $confirm == KEEP ]] || return 1
+        retain_services keep
+      elif [[ $# == 1 ]]; then uninstall_all
+      else die "用法：a uninstall [--keep]"; fi ;;
+    restore) retain_services restore ;;
+    ""|menu|panel) exec 9>&-; control_panel ;;
     *) usage; die "未知命令：$1" ;;
   esac
 }
