@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.0.0"
+readonly TDH_VERSION="2.1.0"
 # TDH_MONITOR_FORMAT=1
 # TDH_IDENTITY_FORMAT=1
 readonly TDH_CONFIG_SCHEMA="5"
@@ -103,9 +103,27 @@ on_error() {
 }
 trap 'on_error $? $LINENO' ERR
 
+# Guard only unattended stages. Preserve ISIG and the user's complete tty mode.
+TDH_BUSY_TTY='' TDH_TTY_OWNER=''
+busy_begin() {
+  [[ -t 1 && -z $TDH_BUSY_TTY ]] || return 0
+  TDH_BUSY_TTY=$(stty -g 2>/dev/null </dev/tty) || { TDH_BUSY_TTY=''; return 0; }
+  TDH_TTY_OWNER=$BASHPID
+  stty -echo -echonl </dev/tty || busy_end
+}
+
+busy_end() {
+  [[ -n $TDH_BUSY_TTY && $TDH_TTY_OWNER == "$BASHPID" ]] || return 0
+  # Drop both complete lines and incomplete cursor-key sequences before prompting.
+  python3 -I -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)' 2>/dev/null </dev/tty || :
+  stty "$TDH_BUSY_TTY" 2>/dev/null </dev/tty || warn "请重新连接终端或运行 stty sane。"
+  TDH_BUSY_TTY='' TDH_TTY_OWNER=''
+}
+
 on_exit() {
   local rc=$1
   trap - EXIT
+  busy_end
   if transaction_is_owned && declare -F rollback_transaction >/dev/null; then
     # Do not leave a half-installed node on explicit exit or handled signals.
     trap '' HUP INT TERM
@@ -195,6 +213,7 @@ usage() {
   a recover --restart                       重启单机或后端服务（会断开该节点连接）
   a watchdog on|off                         启用或关闭单机无响应自动恢复
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
+  a speed                                   查看当前收发速度、连接延迟和重传
   a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
   a monitor                                 打开 Telegram VPS 监控菜单
   a monitor install|status|test|doctor|rename|report|weekly|monthly|uninstall
@@ -354,9 +373,11 @@ install_packages() {
   if [[ ${1:-} == entry ]]; then
     packages+=(haproxy)
   fi
-  info "安装所需的系统软件包……"
+  busy_begin
+  info "正在安装依赖，请稍候…"
   apt_get_with_lock_wait update -qq
   apt_get_with_lock_wait install -y --no-install-recommends "${packages[@]}"
+  busy_end
 }
 
 shortcut_is_managed() {
@@ -4350,7 +4371,7 @@ EOF
     chmod 0644 "$path.timer"
   fi
   systemctl daemon-reload
-  systemctl enable --now "$TDH_WATCH.timer"
+  systemctl --quiet enable --now "$TDH_WATCH.timer"
 }
 
 disable_direct_watch() {
@@ -4466,19 +4487,32 @@ wait_for_direct_ready() {
   return 1
 }
 
-wait_for_link() {
-  local api_port=$1 username=$2 domain=$3 i link
-  for ((i=1; i<=60; i++)); do
-    link=$(query_telemt_link "$api_port" "$username" "$domain" 2>/dev/null || true)
-    if [[ -n $link ]]; then printf '%s\n' "$link"; return 0; fi
-    sleep 1
-  done
-  warn "Telemt 在等待期内未生成可用链接；请检查服务状态和本机诊断。"
-  return 1
-}
-
 join_core_version_is_compatible() {
   [[ $1 == "$TELEMT_VERSION" || $1 == "$TELEMT_PREVIOUS_VERSION" ]]
+}
+
+# The two relay links must come from the same authenticated /v1/users snapshot.
+wait_backend_links() {
+  local deadline=$((SECONDS+${1:-60})) remaining suffix_a suffix_b pair
+  RESPONSE_LINK_A='' RESPONSE_LINK_B=''
+  suffix_a=$(printf '%s' "$TDH_DOMAIN_A" | od -An -tx1 | tr -d ' \n')
+  suffix_b=$(printf '%s' "$TDH_DOMAIN_B" | od -An -tx1 | tr -d ' \n')
+  while (( (remaining=deadline-SECONDS) > 0 )); do
+    if (( remaining > 5 )); then remaining=5; fi
+    if pair=$(query_telemt_api "$TDH_API_PORT" /v1/users "$remaining" 2>/dev/null |
+        jq -er --arg a "$suffix_a" --arg b "$suffix_b" '
+          def link($name;$domain): first(.data[] | select(.username==$name)
+            | .links.tls[]? | select(ascii_downcase | endswith($domain)));
+          [link("line_a";$a),link("line_b";$b)] | select(length==2) | @tsv' 2>/dev/null) &&
+       [[ $pair == *$'\t'* && $pair != *$'\n'* ]]; then
+      IFS=$'\t' read -r RESPONSE_LINK_A RESPONSE_LINK_B <<<"$pair"
+      [[ -n $RESPONSE_LINK_A && -n $RESPONSE_LINK_B ]] && return 0
+    fi
+    [[ ${2:-} != once ]] || break
+    if (( SECONDS < deadline )); then sleep 1; fi
+  done
+  RESPONSE_LINK_A='' RESPONSE_LINK_B=''
+  return 1
 }
 
 bbr_socket_version() {
@@ -4596,7 +4630,7 @@ prepare_direct_kernel() (
   env=$(grub-editenv list) || return 1
   if grep -Eq '^(next_entry|saved_entry)=.' <<<"$env"; then warn "已有 GRUB 启动选择，保留当前设置。"; return 0; fi
   boot_entry=$(grub_kernel_entry "$release") || return 1
-  info "准备已锁定的 XanMod LTS BBRv3 内核，保留 $release。请在安装完成后自行安排重启。"
+  info "BBRv3  1/3  正在下载内核，原内核会保留。"
   tmp=$(mktemp -d) || return 1
   trap 'rm -f -- "$tmp/$TDH_BBR_DEB"; rmdir -- "$tmp"' EXIT
   for source in "https://downloads.sourceforge.net/project/xanmod/releases/lts/6.18.67-xanmod1/$TDH_BBR_KERNEL" \
@@ -4608,6 +4642,7 @@ prepare_direct_kernel() (
     fi
   done
   (( downloaded )) || return 1
+  info "BBRv3  2/3  正在校验并安装，可能需要几分钟。"
   printf '%s  %s\n' "$TDH_BBR_SHA256" "$tmp/$TDH_BBR_DEB" | sha256sum -c - >/dev/null || return 1
   mkdir -p /etc/default/grub.d || return 1
   trusted_local_directory /etc/default/grub.d || return 1
@@ -4639,7 +4674,8 @@ ExecStart=$TDH_MANAGER --confirm-bbr
 WantedBy=multi-user.target
 EOF
   chmod 0644 "/etc/systemd/system/$TDH_BBR_UNIT" || return 1
-  systemctl daemon-reload && systemctl enable "$TDH_BBR_UNIT" || return 1
+  info "BBRv3  3/3  正在设置下次试启动。"
+  systemctl daemon-reload && systemctl --quiet enable "$TDH_BBR_UNIT" || return 1
   grub-reboot "$test_entry" || return 1
   grub-editenv list | grep -Fxq "next_entry=$test_entry" || return 1
   ok "已安排下次开机试用 BBRv3。通过诊断后设为默认。重启后运行 a bbr-status 核实。"
@@ -4699,6 +4735,7 @@ install_direct() {
 
 finish_direct_install() {
   local stock_kernel=$1
+  busy_begin
   ensure_telemt_user
   if [[ -e $TDH_BIN ]]; then
     telemt_binary_is_expected || die "已有核心无法核实，未覆盖。"
@@ -4714,7 +4751,7 @@ finish_direct_install() {
     warn "当前内核未提供 BBR/fq，单机服务使用现有 TCP 设置。"
   fi
   systemctl daemon-reload
-  systemctl enable --now "$TDH_DIRECT_UNIT"
+  systemctl --quiet enable --now "$TDH_DIRECT_UNIT"
   local link
   link=$(wait_for_direct_ready) || die "单机 Telemt 在 60 秒内未就绪。"
   LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || \
@@ -4735,6 +4772,7 @@ finish_direct_install() {
       warn "BBRv3 内核准备未完成，当前单机服务可用。请检查上面的提示及 a bbr-status。"
     fi
   fi
+  busy_end
   info "安装完成。输入 a 管理，a links 可再次查看链接。请妥善保管以下链接。"
   printf '%s\n' "$LINK_A"
 }
@@ -4815,6 +4853,7 @@ install_backend() {
 
 finish_backend_install() {
   local label=$1 backend_priv backend_pub
+  busy_begin
   ensure_telemt_user
   save_state
   if [[ -e $TDH_BIN ]]; then
@@ -4828,17 +4867,17 @@ finish_backend_install() {
   open_firewall_backend
   apply_tuning
   systemctl daemon-reload
-  systemctl enable --now "wg-quick@${WG_INTERFACE}.service"
-  systemctl enable --now telemt-dual-hop-telemt.service
-  systemctl enable --now telemt-dual-hop-health-agent.service
+  systemctl --quiet enable --now "wg-quick@${WG_INTERFACE}.service"
+  systemctl --quiet enable --now telemt-dual-hop-telemt.service
+  systemctl --quiet enable --now telemt-dual-hop-health-agent.service
 
-  RESPONSE_LINK_A=$(wait_for_link "$TDH_API_PORT" line_a "$TDH_DOMAIN_A") || die "Telemt 未能生成线路 A 连接链接。"
-  RESPONSE_LINK_B=$(wait_for_link "$TDH_API_PORT" line_b "$TDH_DOMAIN_B") || die "Telemt 未能生成线路 B 连接链接。"
+  wait_backend_links || die "60 秒内未取得完整双线路链接，请检查服务状态和本地管理接口。"
   normalize_and_validate_link "$RESPONSE_LINK_A" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null || die "线路 A 链接校验失败。"
   normalize_and_validate_link "$RESPONSE_LINK_B" "$PORT_B" "$SECRET_B" "$TDH_DOMAIN_B" >/dev/null || die "线路 B 链接校验失败。"
 
   backend_priv="${TDH_KEY_DIR}/backend.key"
   backend_pub=$(wg pubkey <"$backend_priv")
+  busy_end
   PENDING_PSK=''
   save_state
   install_self
@@ -4891,6 +4930,7 @@ init_entry() {
   check_tuning_support
   select_public_ipv4 ENTRY_PUBLIC_IP "入口 VPS 公网 IPv4"
   validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "入口必须是可路由的公网 IPv4。"
+  busy_begin
   PORT_A=$TDH_PUBLIC_PORT PORT_B=$TDH_PUBLIC_PORT
   port_is_free_tcp "$TDH_PUBLIC_PORT" || die "TCP ${TDH_PUBLIC_PORT} 已被占用；双 SNI 模式必须独占该端口。"
   [[ ! -e /etc/systemd/system/telemt-dual-hop-haproxy.service ]] || die "检测到残留入口服务。"
@@ -4929,6 +4969,7 @@ finish_entry_identity() {
   install_self
   TX_ACTIVE=0 TX_KIND=""
   ok "入口初始化完成；两条线路将共享 TCP ${TDH_PUBLIC_PORT}，暂未开放 MTP 端口。"
+  busy_end
   show_join_codes
   printf '\n'
   printf '%s\n' '在另两台服务器运行同一安装命令，选「三台」。' \
@@ -5185,8 +5226,7 @@ diagnose() {
     if tuning_is_active; then ok "BBR / 默认队列 fq 已设置；a perf 可查看实际连接和接口"; else warn "BBR/fq 默认值异常"; ((failures+=1)); fi
     if telemt_binary_is_expected; then ok "Telemt 二进制身份通过（a perf 可查看构建标识）"; else warn "Telemt 二进制身份异常"; ((failures+=1)); fi
     if health_agent_is_up "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ok "Telemt API 就绪且 DC 多数可达（非协议级保证）"; else warn "Telemt API 或 DC 多数连通性异常"; ((failures+=1)); fi
-    RESPONSE_LINK_A=$(query_telemt_link "$TDH_API_PORT" line_a "$TDH_DOMAIN_A" 2>/dev/null || true)
-    RESPONSE_LINK_B=$(query_telemt_link "$TDH_API_PORT" line_b "$TDH_DOMAIN_B" 2>/dev/null || true)
+    wait_backend_links 5 once || :
     config="${TDH_CONFIG_DIR}/telemt.toml"
     if validate_connection_limit "${BACKEND_MAX_CONNECTIONS:-}" && \
        validate_direct_buffer_budget "${BACKEND_BUFFER_BUDGET_BYTES:-}" && \
@@ -5231,14 +5271,82 @@ check_entry_tls() {
 
 # This path deliberately bypasses bootstrap installation, state sourcing and the
 # manager lock. Only fixed read commands and allow-listed numeric fields escape.
+speed_summary() {
+  python3 -I - 3<&0 <<'TDH_SPEED_PY'
+"""Render only allowlisted metrics. Never include connection identifiers."""
+import json
+import os
+import sys
+
+
+def summary(report):
+    rates = report['egress_MBps']
+    print('默认出口 · 全机当前流量')
+    if 'rx_bytes' in rates and 'tx_bytes' in rates:
+        print(f"接收 {rates['rx_bytes']:.2f} MB/s    发送 {rates['tx_bytes']:.2f} MB/s")
+    else:
+        print('暂时无法读取出口速度')
+    print('这是实时流量，不代表带宽上限。')
+    tcp = report['tcp']
+    labels = {'user-direct':'用户到单机', 'direct-upstream':'单机到上游',
+              'user-entry':'用户到入口', 'entry-backend':'入口到后端',
+              'backend-entry':'后端到入口', 'backend-upstream':'后端到上游'}
+    shown = False
+    backlog = 0
+    for key, label in labels.items():
+        if key not in tcp:
+            continue
+        group = tcp[key]
+        median = group['rtt_ms_median']
+        if median is not None:
+            print(f"{label}    {median:.1f} ms（{group['count']} 条连接，往返中位数）")
+            shown = True
+        backlog += group['send_q_bytes']
+    if not shown:
+        print('暂无连接延迟数据，传输文件时再查看。')
+    if backlog >= 1048576:
+        print(f'当前待发送 {backlog/1048576:.1f} MiB')
+    cpu = report.get('cpu', {})
+    if (cpu.get('steal_percent') or 0) >= 5:
+        print(f"虚拟机 CPU 等待占比 {cpu['steal_percent']:.1f}%，主机负载可能影响速度。")
+    elif (cpu.get('busy_percent') or 0) >= 90:
+        print(f"整机 CPU 使用率 {cpu['busy_percent']:.1f}%，请查看高负载进程。")
+    stats = report['system_counters_delta']
+    out, retries = stats.get('Tcp.OutSegs'), stats.get('Tcp.RetransSegs')
+    if out and retries is not None:
+        print(f'全机 TCP 发出 {out} 段，重传 {retries} 段')
+    if stats.get('TcpExt.TCPMemoryPressures') or stats.get('Vm.oom_kill'):
+        print('检测到内存压力，请先检查可用内存。')
+
+
+if __name__ == '__main__':
+    try:
+        with os.fdopen(3) as stream:
+            summary(json.load(stream))
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit('采样失败，请检查服务状态。')
+TDH_SPEED_PY
+}
+
+speed_report() {
+  performance_report 3 brief | speed_summary
+}
+
+speed_panel() {
+  printf '正在采样，请稍候…\n'
+  speed_report
+}
+
 performance_report() {
   local seconds=${1:-5}
   [[ $seconds =~ ^([2-9]|[12][0-9]|30)$ ]] || die "采样时长必须为 2-30 秒。"
   command -v python3 >/dev/null || die "缺少 python3；只读诊断不会自动安装软件。"
   command -v timeout >/dev/null || die "缺少 timeout。"
-  local -x TDH_VERIFIED_CORE_VERSION
-  TDH_VERIFIED_CORE_VERSION=$(telemt_binary_is_expected --print-version 2>/dev/null) || TDH_VERIFIED_CORE_VERSION=""
-  timeout 55 python3 - "$seconds" "$TDH_STATE" <<'PY'
+  local -x TDH_VERIFIED_CORE_VERSION="" TDH_SAMPLE_MODE=${2:-full}
+  if [[ $TDH_SAMPLE_MODE != brief ]]; then
+    TDH_VERIFIED_CORE_VERSION=$(telemt_binary_is_expected --print-version 2>/dev/null) || TDH_VERIFIED_CORE_VERSION=""
+  fi
+  timeout 55 python3 -I - "$seconds" "$TDH_STATE" <<'PY'
 import csv
 import datetime
 import http.client
@@ -5416,13 +5524,15 @@ def qdisc_report(before, after):
         result.append({"kind": identity[0], **metrics, **{key + "_delta": value for key, value in delta.items()}})
     return result
 
-def interfaces(details=False):
+def interfaces(details=False, only=None):
     result = {}
-    queues = qdisc_snapshot()
+    queues = qdisc_snapshot() if only is None else None
     for path in sorted(pathlib.Path("/sys/class/net").glob("*")):
         if path.name == "lo":
             continue
         name = path.name
+        if only is not None and name != only:
+            continue
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", name):
             continue
         alias = name if name in ("tdh1", "tdh2", "tdh-b1", "tdh-b2") else f"nic{len(result)}"
@@ -5431,6 +5541,7 @@ def interfaces(details=False):
                "qdisc": queues.get(name, []) if queues is not None else None}
         for field in ("rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors"):
             row[field] = integer(read(path / "statistics" / field).strip())
+        row["_at"] = time.monotonic()
         if details:
             features = command("ethtool", "-k", name)
             row["offload"] = {k: v == "on" for k, v in re.findall(
@@ -5447,7 +5558,8 @@ def sockets():
         "rwnd_limited_ms": r"\brwnd_limited:(\d+)ms", "sndbuf_limited_ms": r"\bsndbuf_limited:(\d+)ms",
     }
     # Address and process information stay in memory; only aggregates leave.
-    text = command("ss", "-Htinmp", "state", "established")
+    text = command("ss", "-Htinmp", "state", "established",
+                   "( sport = :443 or dport = :443 or sport = :24431 or dport = :24431 )")
     current = None
     for line in text.splitlines():
         if line and not line[0].isspace():
@@ -5555,10 +5667,20 @@ def telemt():
 seconds = int(sys.argv[1])
 role_match = re.search(r"^TDH_ROLE=(entry|backend1|backend2|direct)$", read(sys.argv[2]), re.M)
 role = role_match[1] if role_match else "unknown"
+def route_device():
+    # A kernel route lookup sends no probe packets.
+    match = re.search(r"\bdev\s+([A-Za-z0-9_.:-]{1,15})(?=\s|$)", command("ip","-4","route","get","1.1.1.1"))
+    return match[1] if match else None
+
+brief = os.environ.get('TDH_SAMPLE_MODE') == 'brief'
+if brief:
+    os.nice(8)
+route0 = route_device()
+only = (route0 or '') if brief else None
 start = time.monotonic()
-c0, p0, i0, n0, pressure0 = cpu(), processes(), interfaces(), counters(), pressure_totals()
+c0, p0, i0, n0, pressure0 = cpu(), {} if brief else processes(), interfaces(only=only), counters(), pressure_totals()
 time.sleep(seconds)
-c1, p1, i1, n1, pressure1 = cpu(), processes(), interfaces(True), counters(), pressure_totals()
+c1, p1, i1, n1, pressure1 = cpu(), {} if brief else processes(), interfaces(not brief, only), counters(), pressure_totals()
 elapsed = time.monotonic() - start
 for name, row in p1.items():
     previous = p0.get(name, {})
@@ -5572,14 +5694,26 @@ for name, row in p1.items():
         values = {key: control.pop(key) for key in ("nr_periods", "nr_throttled", "throttled_usec") if key in control}
         control.update({key + "_delta": value for key, value in counter_deltas(prior, values).items()})
 prior_interfaces = {row["_device"]: row for row in i0.values() if row["_device"][1] is not None}
+route1 = route_device()
+rates = {}
 for row in i1.values():
     device = row.pop("_device")
     prior = prior_interfaces.get(device, {})
+    stamp = row.pop("_at")
+    period = stamp - prior.get("_at",stamp)
     row["qdisc"] = qdisc_report(prior.get("qdisc"), row["qdisc"])
     for field in ("rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors"):
         old, new = prior.get(field), row[field]
         row[field + "_delta"] = new - old if old is not None and new is not None and new >= old else None
+        if device[0] == route0 == route1 and period > 0 and field in ("rx_bytes","tx_bytes"):
+            delta = row[field + "_delta"]
+            if delta is not None:
+                rates[field] = round(delta / period / 1e6, 3)
 cpu_load = {name: cpu_usage(c0.get(name, values), values) for name, values in c1.items()}
+if brief:
+    print(json.dumps(dict(egress_MBps=rates, tcp=sockets(), cpu=cpu_load.get('cpu',{}),
+                          system_counters_delta=counter_deltas(n0,n1))))
+    sys.exit(0)
 sysctls = {}
 for key in ("net.core.default_qdisc", "net.ipv4.tcp_congestion_control", "net.ipv4.tcp_available_congestion_control",
             "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem", "net.core.rmem_max", "net.core.wmem_max",
@@ -5597,12 +5731,17 @@ if versions["telemt"] and role in ("backend1", "backend2", "direct"):
     unit = "direct" if role == "direct" else "telemt"
     pid = integer(command("systemctl", "show", f"telemt-dual-hop-{unit}.service", "--property=MainPID", "--value").strip())
     listeners = command("ss", "-H", "-ltnp", "sport = :19091").splitlines()
-    if pid and len(listeners) == 1 and listeners[0].split()[3:4] == ["127.0.0.1:19091"] and f"pid={pid}," in listeners[0]:
+    try:
+        expected = pid and os.path.samefile(f"/proc/{pid}/exe","/usr/local/lib/telemt-dual-hop/telemt")
+    except OSError:
+        expected = False
+    if expected and len(listeners) == 1 and listeners[0].split()[3:4] == ["127.0.0.1:19091"] and f"pid={pid}," in listeners[0]:
         stats = telemt()
 haproxy_version = re.search(r"HAProxy version ([0-9][a-zA-Z0-9.+_-]*)", command("haproxy", "-v"))
 versions["haproxy"] = haproxy_version[1] if haproxy_version else None
 report = {"说明": "只读本机采样；null 表示不可用。TCP RTT 为当前连接分布。bbr_v3_observed 为明确报告 v3 的连接数，0 不能判定版本。",
           "schema": 1, "role": role, "kernel": os.uname().release, "sample_seconds": round(elapsed, 3),
+          "egress_MBps": rates,
           "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "versions": versions,
           "memory_kib": numeric_fields(read("/proc/meminfo"), {"MemTotal", "MemAvailable", "SwapFree", "SwapTotal"}),
           "cpu": cpu_load, "services": p1, "interfaces": i1, "tcp": sockets(), "wireguard": wg,
@@ -6271,37 +6410,51 @@ def status(cfg, db):
 def main(action, role):
     os.umask(0o077)
     require(os.geteuid()==0,'需要管理员身份。')
+    if action=='tick':
+        os.nice(8)
     if not BASE.exists() and action not in ('install','menu'):
         require(action in ('tick','purge'),'尚未开启监控。')
         return
     BASE.mkdir(mode=0o700,exist_ok=True)
     s = BASE.lstat()
     require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode & 0o077,'监控目录权限异常。')
+    # Waiting at the menu must not suppress timer ticks. Files are atomically replaced.
+    snapshot = None
+    if action=='menu':
+        snapshot = load(CFG)
+        cfg = snapshot
+        db = load(DB)
+        print('\n  Telemt / Telegram 监控\n')
+        if cfg:
+            status(cfg,db)
+            print('\n  1. 发送测试通知\n  2. 通知设置\n  3. 修改服务器名称\n  4. 重新绑定机器人')
+            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n  6. 自检与修复\n  0. 返回')
+            action = {'1':'test','2':'settings','3':'rename','4':'bind',
+                      '5':'stop' if cfg['enabled'] else 'start','6':'doctor'}.get(ask('请选择','0'))
+        else:
+            print('  尚未绑定。开启后会向指定会话发送整机流量与服务提醒。\n  1. 开启监控\n  0. 返回')
+            action = 'install' if ask('请选择','0')=='1' else None
+        if not action:
+            return
     with (BASE/'lock').open('a') as lock:
-        try:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            if action=='tick':
-                return
-            raise ValueError('监控正在处理其他任务，请稍后重试。')
+        until = time.monotonic()+3
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if action=='tick':
+                    return
+                if time.monotonic()>=until:
+                    raise ValueError('监控正在处理其他任务，请稍后重试。')
+                time.sleep(.1)
         cfg = load(CFG)
+        if snapshot is not None:
+            require(cfg==snapshot,'监控配置已变更，请重新打开菜单。')
         db = load(DB)
         if action == 'tick':
             tick(cfg,db)
             return
-        if action=='menu':
-            print('\n  Telemt / Telegram 监控\n')
-            if cfg:
-                status(cfg,db)
-                print('\n  1. 发送测试通知\n  2. 通知设置\n  3. 修改服务器名称\n  4. 重新绑定机器人')
-                print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n  6. 自检与修复\n  0. 返回')
-                action = {'1':'test','2':'settings','3':'rename','4':'bind',
-                          '5':'stop' if cfg['enabled'] else 'start','6':'doctor'}.get(ask('请选择','0'))
-            else:
-                print('  尚未绑定。开启后会向指定会话发送整机流量与服务提醒。\n  1. 开启监控\n  0. 返回')
-                action = 'install' if ask('请选择','0')=='1' else None
-            if not action:
-                return
         if action=='install' and not cfg:
             require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
             require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
@@ -6431,8 +6584,8 @@ run_panel_action() {
     trap 'on_signal 129' HUP
     # Confirmation dialogs take the lock only after the operator accepts.
     case $1 in
-      core_panel|maintenance_panel|uninstall_all) ;;
-      run_vps_monitor) panel_relock_if_interactive; exec 9>&- ;;
+      core_panel|maintenance_panel|uninstall_all|reinstall_panel) ;;
+      run_vps_monitor|speed_panel) panel_relock_if_interactive; exec 9>&- ;;
       *) panel_relock_if_interactive ;;
     esac
     "$@"
@@ -6513,6 +6666,56 @@ monitor_panel() {
   run_panel_action run_vps_monitor menu
 }
 
+fetch_reinstaller() {
+  local ref=52b2feb001a36b028baab2eee35a3cb92b309e37
+  local sha=0ff015ea6484c54b32d5054aee847e7a50af87a4c518464f0833567884077eb7
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 \
+    --connect-timeout 10 --max-time 45 --max-filesize 1048576 --retry 1 \
+    "https://raw.githubusercontent.com/bin456789/reinstall/$ref/reinstall.sh" -o reinstall.sh &&
+    printf '%s  reinstall.sh\n' "$sha" | sha256sum --check --status &&
+    bash -n reinstall.sh
+}
+
+prepare_reinstallation() (
+  local dir boot
+  if [[ -e $TDH_BBR_GUARD || -e /etc/systemd/system/$TDH_BBR_UNIT ]]; then
+    die "有待完成的内核试启动，请先处理后再重装。"
+  fi
+  if command -v grub-editenv >/dev/null; then
+    boot=$(grub-editenv list) || die "无法核实下次启动项。"
+    if grep -Eq '^next_entry=.' <<<"$boot"; then die "已有下次启动安排，已取消。"; fi
+  fi
+  trusted_local_directory /root || die "请先检查 /root 的权限。"
+  dir=$(mktemp -d /root/telemt-reinstall.XXXXXXXX) || die "无法建立私有工作目录。"
+  cd "$dir" || exit 1
+  info "正在下载并校验重装工具…"
+  if ! fetch_reinstaller; then
+    rm -f -- reinstall.sh
+    rmdir -- "$dir" || :
+    die "下载或校验失败，未运行重装工具。"
+  fi
+  warn "重启前取消重装可用：bash $dir/reinstall.sh reset"
+  if ! bash ./reinstall.sh debian 13 </dev/tty; then
+    warn "准备未完成。请勿重启，先核对启动项。取消命令：bash $dir/reinstall.sh reset"
+    exit 1
+  fi
+  ok "工具已返回成功。核对登录信息与备份后，手动重启才会开始重装。"
+  printf '重启前取消：bash %s/reinstall.sh reset\n' "$dir"
+)
+
+reinstall_panel() {
+  local PANEL_CHOICE machine
+  panel_header '危险操作 / 重装 Debian 13'
+  machine=$(uname -n | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)
+  printf '  本机  %s\n' "${machine:-未知}"
+  warn "重装会清空系统盘所有分区和密钥，请先备份。"
+  printf '  使用 bin456789/reinstall，手动重启后生效。请勿分享登录信息。\n'
+  read_panel_choice '确认重装？输入 y 继续，回车取消' N || return 0
+  [[ $PANEL_CHOICE == [yY] ]] || { info "已取消，未执行重装。"; return 0; }
+  panel_relock_if_interactive
+  prepare_reinstallation
+}
+
 menu_fresh() {
   local PANEL_CHOICE arch
   arch=$(uname -m)
@@ -6524,7 +6727,7 @@ menu_fresh() {
   else
     printf '  单机直连仅支持 x86_64\n'
   fi
-  printf '  2. 三台    一台入口，两台后端\n  0. 退出\n\n'
+  printf '  2. 三台    一台入口，两台后端\n\n  8. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
   read_panel_choice '请选择' "$default" || return 0
@@ -6559,6 +6762,7 @@ menu_fresh() {
         esac
         return 0
       done ;;
+    8) run_panel_action reinstall_panel ;;
     0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
     *) panel_invalid ;;
   esac
@@ -6727,7 +6931,7 @@ panel_summary() {
 panel_diagnostics() {
   local PANEL_CHOICE
   panel_header '状态与诊断'
-  printf '%s\n' '  1. 一键诊断' '  2. 查看服务状态' '  3. 采样网络性能（5 秒）'
+  printf '%s\n' '  1. 一键诊断' '  2. 查看服务状态' '  3. 查看速度与延迟'
   if [[ $TDH_ROLE != backend* ]]; then printf '  4. 检查 TLS 证书\n'; fi
   if [[ $TDH_ROLE != entry ]]; then printf '  5. 尝试恢复服务\n'; fi
   printf '  0. 返回\n'
@@ -6735,7 +6939,7 @@ panel_diagnostics() {
     case $PANEL_CHOICE in
       1) run_panel_action diagnose ;;
       2) run_panel_action show_status ;;
-      3) run_panel_action performance_report ;;
+      3) run_panel_action speed_panel ;;
       4) if [[ $TDH_ROLE != backend* ]]; then run_panel_action check_entry_tls; else panel_invalid; continue; fi ;;
       5) if [[ $TDH_ROLE != entry ]]; then run_panel_action recover_backend; else panel_invalid; continue; fi ;;
       0|q|Q) return 0 ;;
@@ -6755,10 +6959,11 @@ panel_settings() {
       '  3. 核心维护与回退' '  4. 管理器回退'
     if [[ $TDH_ROLE == direct ]]; then printf '  5. 自动恢复设置\n'; fi
   fi
-  printf '\n  9. 卸载代理\n  0. 返回\n'
+  printf '\n  8. 重装 Debian 13（清空系统盘）\n  9. 卸载代理\n  0. 返回\n'
   while read_panel_choice '请选择' 0; do
     case $TDH_ROLE:$PANEL_CHOICE in
       *:0|*:q|*:Q) return 0 ;;
+      *:8) run_panel_action reinstall_panel ;;
       *:9)
         printf '%s\n' '  1. 卸下服务，保留配置和程序备份' '  2. 完全卸载，删除密钥和监控记录' '  0. 取消'
         read_panel_choice '请选择' 0 || return 0
@@ -6966,6 +7171,10 @@ main() {
   if [[ ${1:-} == --monitor-tick ]]; then monitor_command tick; return; fi
   if [[ ${1:-} == --direct-watch ]]; then
     direct_watch
+    return
+  fi
+  if [[ ${1:-} == speed && $# == 1 ]]; then
+    speed_report
     return
   fi
   if [[ ${1:-} == perf ]]; then
