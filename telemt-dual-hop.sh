@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.1"
+readonly TDH_VERSION="2.2.2"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -795,7 +795,7 @@ TDH_UPDATE_PY
 }
 
 update_manager() {
-  local result answer expected
+  local result expected
   [[ ${INSTALL_PHASE:-} == ready ]] || die "请先完成安装。"
   if [[ $# == 1 && $1 == --apply ]]; then manager_transaction apply; return; fi
   (( $# == 0 )) || die "用法：a update [--apply]"
@@ -804,7 +804,7 @@ update_manager() {
   if [[ $expected != v*' '* ]]; then printf '%s\n' "$result"; return 0; fi
   printf '%s\n' "${result%$'\n'*}"
   exec 9>&-
-  if ! read -r -p '现在更新？[y/N] ' answer </dev/tty || [[ $answer != [Yy] ]]; then return 0; fi
+  confirm_yn '现在更新？' y || return 0
   if [[ -n ${PANEL_STATE:-} ]]; then panel_relock_if_interactive; else acquire_lock; load_state; require_current_state; fi
   [[ $INSTALL_PHASE == ready ]] || die "状态已变更，请重新检查。"
   manager_transaction apply "$expected"
@@ -6141,6 +6141,10 @@ def ask(label, default=''):
         return line.strip() or default
 
 
+def confirm_yn(label, default):
+    return (ask(f'{label} [y/n]（默认 {default}）') or default).lower() == 'y'
+
+
 def valid_name(name):
     require(0 < len(name) <= 80 and name.isprintable() and name.strip(), '名称须为 1–80 个可见字符。')
     return name
@@ -6666,7 +6670,7 @@ def main(action, role):
             if action=='uninstall':
                 require(ask('删除监控配置与统计请输入 UNINSTALL')=='UNINSTALL','已取消。')
             if action=='stop' and interactive:
-                require(ask('停止采集与通知并保留历史？输入 y 确认','n').lower()=='y','已取消。')
+                require(confirm_yn('停止采集和通知，保留历史？','y'),'已取消。')
             (BASE/'active').unlink(missing_ok=True)
             if cfg.get('login') or os.path.lexists(HOOK):
                 login_hook(False)
@@ -6688,8 +6692,10 @@ def main(action, role):
             settings(cfg,advanced=not interactive)
         elif action=='login':
             enabled = not cfg.get('login')
-            if enabled and ask('发送登录用户、来源 IP 和时间。确认开启？','n').lower()!='y':
-                return
+            if enabled:
+                print('  登录时会发送用户名、来源 IP 和时间。')
+                if not confirm_yn('开启 SSH 登录提醒？','y'):
+                    return
             if cfg.get('enabled') or HOOK.exists():
                 login_hook(enabled)
             cfg['login'] = enabled
@@ -6771,6 +6777,17 @@ read_panel_choice() {
   fi
   printf '\n'
   PANEL_CHOICE=${answer:-$default}
+}
+
+confirm_yn() {
+  local prompt=$1 default=$2 answer
+  if ! IFS= read -rs -p "$prompt [y/n]（默认 $default） " answer </dev/tty; then
+    printf '\n'
+    return 1
+  fi
+  if [[ $answer == [yYnN] ]]; then printf '%s' "$answer"; fi
+  printf '\n'
+  [[ ${answer:-$default} == [yY] ]]
 }
 
 run_panel_action() {
@@ -6926,14 +6943,13 @@ prepare_reinstallation() (
 )
 
 reinstall_panel() {
-  local PANEL_CHOICE machine
+  local machine
   panel_header '危险操作 / 重装 Debian 13'
   machine=$(uname -n | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)
   printf '  本机        %s\n\n' "${machine:-未知}"
   warn "重装会清空系统盘所有分区和密钥，请先备份。"
   printf '  使用 bin456789/reinstall，手动重启后生效。请勿分享登录信息。\n'
-  read_panel_choice '确认重装？输入 y 继续，回车取消' N || return 0
-  [[ $PANEL_CHOICE == [yY] ]] || { info "已取消，未执行重装。"; return 0; }
+  confirm_yn '确认重装？' n || { info "已取消，未执行重装。"; return 0; }
   panel_relock_if_interactive
   prepare_reinstallation
 }
