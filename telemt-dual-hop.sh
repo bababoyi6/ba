@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.2"
+readonly TDH_VERSION="2.2.3"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -325,9 +325,11 @@ acquire_lock() {
     temporary=$(mktemp "${TDH_LOCK}.XXXXXX")
     if ! ln -T -- "$temporary" "$TDH_LOCK" 2>/dev/null; then
       rm -f -- "$temporary"
-      die "管理锁已被其他操作占用或发生变化，请稍后重试。"
+      # A peer may have just created the same lock. Verify it before joining it.
+      lock_file_is_safe || die "管理锁无法安全建立，请稍后重试。"
+    else
+      rm -f -- "$temporary"
     fi
-    rm -f -- "$temporary"
   fi
   lock_file_is_safe || die "管理锁文件权限或类型异常，已停止以保护现有文件。"
   # Keep the legacy inode for mutual exclusion, without truncating its contents.
@@ -1530,28 +1532,37 @@ PY
 
 normalize_and_validate_link() {
   local link=$1 expected_port=$2 expected_secret=$3 expected_domain=$4
-  TDH_LINK=$link TDH_EXPECT_IP=$ENTRY_PUBLIC_IP TDH_EXPECT_PORT=$expected_port \
-  TDH_EXPECT_SECRET=$expected_secret TDH_EXPECT_DOMAIN=$expected_domain python3 - <<'PY'
-import os, urllib.parse
-u = urllib.parse.urlparse(os.environ["TDH_LINK"])
+  # Keep the proxy credential out of the validator's command line and environment.
+  printf '%s\0%s\0%s\0%s\0%s' "$link" "$ENTRY_PUBLIC_IP" "$expected_port" \
+    "$expected_secret" "$expected_domain" | python3 -I -c "$(cat <<'PY'
+import sys, urllib.parse
+raw = sys.stdin.buffer.read(16385)
+if len(raw) > 16384:
+    raise SystemExit("链接过长")
+try:
+    link, expected_ip, expected_port, expected_secret, expected_domain = raw.decode("utf-8").split("\0")
+    u = urllib.parse.urlparse(link)
+    q = urllib.parse.parse_qs(u.query, strict_parsing=True, max_num_fields=3)
+except ValueError:
+    raise SystemExit("链接输入无效") from None
 if u.fragment or u.params or u.username or u.password:
     raise SystemExit("链接包含不允许的附加部分")
 if u.scheme == "tg" and u.netloc == "proxy" and u.path in ("", "/"): pass
 elif u.scheme == "https" and u.netloc == "t.me" and u.path == "/proxy": pass
 else: raise SystemExit("链接协议或路径错误")
-q = urllib.parse.parse_qs(u.query, strict_parsing=True)
 for key in ("server", "port", "secret"):
     if len(q.get(key, [])) != 1: raise SystemExit(f"链接缺少 {key}")
 if set(q) != {"server", "port", "secret"}: raise SystemExit("链接包含未知参数")
-expected_full = "ee" + os.environ["TDH_EXPECT_SECRET"] + os.environ["TDH_EXPECT_DOMAIN"].encode().hex()
-if q["server"][0] != os.environ["TDH_EXPECT_IP"]: raise SystemExit("链接入口 IP 不匹配")
-if q["port"][0] != os.environ["TDH_EXPECT_PORT"]: raise SystemExit("链接端口不匹配")
+expected_full = "ee" + expected_secret + expected_domain.encode().hex()
+if q["server"][0] != expected_ip: raise SystemExit("链接入口 IP 不匹配")
+if q["port"][0] != expected_port: raise SystemExit("链接端口不匹配")
 secret = q["secret"][0].lower()
 if secret != expected_full.lower(): raise SystemExit("链接 Secret/SNI 不匹配")
 print("https://t.me/proxy?" + urllib.parse.urlencode({
     "server": q["server"][0], "port": q["port"][0], "secret": secret
 }))
 PY
+)"
 }
 
 # A core restart interrupts this node's existing TCP sessions. Drain a dual-hop
@@ -4139,12 +4150,12 @@ wireguard_handshake_is_fresh() {
 }
 
 telemt_binary_is_expected() {
-  local version expected checksum
-  [[ -x $TDH_BIN ]] || return 1
-  trusted_local_file "$TDH_BIN" || return 1
-  trusted_local_directory "$(dirname "$TDH_BIN")" || return 1
+  local version expected checksum binary=${2:-$TDH_BIN}
+  [[ -x $binary ]] || return 1
+  trusted_local_file "$binary" || return 1
+  trusted_local_directory "$(dirname "$binary")" || return 1
   # Authenticate existing bytes BEFORE executing even --version as root.
-  checksum=$(sha256sum "$TDH_BIN" | awk '{print $1}')
+  checksum=$(sha256sum "$binary" | awk '{print $1}')
   case $(uname -m):$checksum in
     x86_64:"$TELEMT_BINARY_SHA256_AMD64"|amd64:"$TELEMT_BINARY_SHA256_AMD64"|aarch64:"$TELEMT_BINARY_SHA256_ARM64"|arm64:"$TELEMT_BINARY_SHA256_ARM64") expected="telemt ${TELEMT_VERSION}" ;;
     x86_64:"$TELEMT_PREVIOUS_BINARY_SHA256_AMD64"|amd64:"$TELEMT_PREVIOUS_BINARY_SHA256_AMD64"|aarch64:"$TELEMT_PREVIOUS_BINARY_SHA256_ARM64"|arm64:"$TELEMT_PREVIOUS_BINARY_SHA256_ARM64") expected="telemt ${TELEMT_PREVIOUS_VERSION}" ;;
@@ -4155,7 +4166,7 @@ telemt_binary_is_expected() {
     x86_64:"$TELEMT_AUDIT2_BINARY_SHA256"|amd64:"$TELEMT_AUDIT2_BINARY_SHA256") expected="telemt ${TELEMT_AUDIT2_VERSION}" ;;
     *) return 1 ;;
   esac
-  version=$(timeout 5 "$TDH_BIN" --version 2>/dev/null) || return 1
+  version=$(timeout 5 "$binary" --version 2>/dev/null) || return 1
   [[ $version == "$expected" ]] || return 1
   if [[ ${1:-} == --print-version ]]; then printf '%s\n' "$version"; fi
 }
@@ -4275,8 +4286,9 @@ EOF
   chmod 0644 /etc/systemd/system/telemt-dual-hop-haproxy.service
 }
 
-telemt_api_is_owned() {
-  local pid unit
+telemt_listener_is_owned() {
+  local address=$1 port=$2 pid unit
+  validate_port "$port" || return 1
   case $TDH_ROLE in
     direct) unit=$TDH_DIRECT_UNIT ;;
     backend1|backend2) unit=telemt-dual-hop-telemt.service ;;
@@ -4284,11 +4296,15 @@ telemt_api_is_owned() {
   esac
   pid=$(timeout 2 systemctl show "$unit" --property=MainPID --value) || return 1
   [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $TDH_BIN ]] || return 1
-  timeout 2 ss -H -ltnp "sport = :$TDH_API_PORT" 2>/dev/null | \
-    awk -v addr="127.0.0.1:$TDH_API_PORT" -v owner="pid=$pid," '
+  timeout 2 ss -H -ltnp "sport = :$port" 2>/dev/null | \
+    awk -v addr="$address:$port" -v owner="pid=$pid," '
       $4 == addr && index($0, owner) {found++}
       END {exit !(NR == 1 && found == 1)}
     '
+}
+
+telemt_api_is_owned() {
+  telemt_listener_is_owned 127.0.0.1 "$TDH_API_PORT"
 }
 
 query_telemt_api() {
@@ -4786,8 +4802,8 @@ finish_direct_install() {
   link=$(wait_for_direct_ready) || die "单机 Telemt 在 60 秒内未就绪。"
   LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || \
     die "单机链接校验失败。"
-  tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" && tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT" || \
-    die "单机服务监听范围异常。"
+  telemt_listener_is_owned 0.0.0.0 "$PORT_A" && telemt_api_is_owned || \
+    die "单机服务监听范围或进程归属异常。"
   verify_front_tls 127.0.0.1 "$PORT_A" "$TDH_DOMAIN_A" || die "单机普通 TLS 回落验证失败。"
   open_firewall_direct
   save_state
@@ -5173,12 +5189,13 @@ status_entry() {
     if systemctl is-active --quiet "$unit"; then ok "$unit 正常"; else warn "$unit 异常"; fi
   done
   printf '\nHAProxy 后端：\n'
-  if [[ -S /run/telemt-dual-hop/haproxy.sock ]]; then
-    printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
-      awk -F, 'NR==1 || $1=="telemt_a" || $1=="telemt_b" || $1=="telemt_health" {print $1, $2, $18}'
-  else
-    warn "HAProxy Runtime Socket 不存在。"
+  if [[ -S /run/telemt-dual-hop/haproxy.sock ]] && command -v socat >/dev/null; then
+    if printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
+       awk -F, 'NR==1 || $1=="telemt_a" || $1=="telemt_b" || $1=="telemt_health" {print $1, $2, $18}'; then
+      return
+    fi
   fi
+  warn "暂时无法读取 HAProxy 后端状态。"
 }
 
 status_backend() {
@@ -5200,8 +5217,20 @@ status_backend() {
 }
 
 show_status() {
+  local phase
   load_state || die "尚未安装。"
+  require_current_state
   title "节点角色：$TDH_ROLE"
+  case $INSTALL_PHASE in
+    installing) phase='安装未完成，输入 a 继续' ;;
+    pairing) phase='等待后端配对，输入 a 继续' ;;
+    activating) phase='启用未完成，输入 a 继续' ;;
+    keeping) phase='停用未完成，输入 a 继续' ;;
+    kept) phase='已停用，配置已保留' ;;
+    restoring) phase='恢复未完成，输入 a 继续' ;;
+    ready) phase='已完成安装' ;;
+  esac
+  printf '  配置        %s\n' "$phase"
   if [[ $TDH_ROLE == entry ]]; then status_entry; else status_backend; fi
 }
 
@@ -5240,7 +5269,11 @@ diagnose() {
     if systemctl is-active --quiet "$TDH_DIRECT_UNIT"; then ok "$TDH_DIRECT_UNIT"; else warn "$TDH_DIRECT_UNIT"; ((failures+=1)); fi
     if [[ -n $PREV_SOMAX ]] && ! tuning_is_active; then warn "BBR/fq 默认值异常"; ((failures+=1)); fi
     if telemt_binary_is_expected; then ok "Telemt 二进制身份通过"; else warn "Telemt 二进制身份异常"; ((failures+=1)); fi
-    if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "公网 TCP $PORT_A 只监听 IPv4"; else warn "公网监听范围异常"; ((failures+=1)); fi
+    if telemt_listener_is_owned 0.0.0.0 "$PORT_A"; then
+      ok "公网 TCP $PORT_A 由当前 Telemt 进程监听（IPv4）"
+    else
+      warn "公网 TCP $PORT_A 的监听范围或进程归属异常"; ((failures+=1))
+    fi
     if tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT"; then ok "Telemt API 只监听回环地址"; else warn "Telemt API 监听范围异常"; ((failures+=1)); fi
     if [[ -n $link ]] && \
        normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null; then
@@ -5317,10 +5350,12 @@ def summary(report):
         print(f"  发送        {rates['tx_bytes']:>7.2f} MB/s")
     else:
         print('  暂时无法读取出口速度。')
-    print('\n  连接延迟 · 往返中位数')
+    print('\n  代理各段 · 往返延迟和本机收发')
     tcp = report['tcp']
+    speeds = report.get('tcp_MBps', {})
     labels = {'user-direct':'用户到单机', 'direct-upstream':'单机到上游',
               'user-entry':'用户到入口', 'entry-backend':'入口到后端',
+              'entry-backend-1':'入口到后端 1', 'entry-backend-2':'入口到后端 2',
               'backend-entry':'后端到入口', 'backend-upstream':'后端到上游'}
     shown = False
     backlog = 0
@@ -5332,9 +5367,15 @@ def summary(report):
         if median is not None:
             print(f"  {label}  {median:>7.1f} ms    {group['count']} 条连接")
             shown = True
+        if sample := speeds.get(key):
+            print(f"    收 {sample.get('rx_bytes',0):.2f} MB/s"
+                  f"    发 {sample.get('tx_bytes',0):.2f} MB/s"
+                  f"    重传 {sample.get('retrans',0)}")
         backlog += group['send_q_bytes']
     if not shown:
         print('  暂无连接延迟数据，传输文件时再查看。')
+    if speeds:
+        print('  分段速率仅统计采样前后都存在的连接。')
     if backlog >= 1048576:
         print(f'  当前待发送 {backlog/1048576:.1f} MiB')
     cpu = report.get('cpu', {})
@@ -5342,10 +5383,19 @@ def summary(report):
         print(f"  虚拟机 CPU 等待占比 {cpu['steal_percent']:.1f}%，主机负载可能影响速度。")
     elif (cpu.get('busy_percent') or 0) >= 90:
         print(f"  整机 CPU 使用率 {cpu['busy_percent']:.1f}%，请查看高负载进程。")
+    elif (report.get('hottest_cpu_percent') or 0) >= 90:
+        print(f"  最忙的 CPU 核心使用率 {report['hottest_cpu_percent']:.1f}%")
     stats = report['system_counters_delta']
     out, retries = stats.get('Tcp.OutSegs'), stats.get('Tcp.RetransSegs')
     if out and retries is not None:
         print(f'  全机 TCP 发出 {out} 段，重传 {retries} 段')
+    if report.get('role') == 'direct':
+        syn = stats.get('TcpExt.TCPSynRetrans')
+        overflows = stats.get('TcpExt.ListenOverflows')
+        if syn:
+            print(f'  全机 TCP 建连重传 {syn} 次')
+        if overflows:
+            print(f'  全机 TCP 监听等待队列溢出 {overflows} 次')
     if stats.get('TcpExt.TCPMemoryPressures') or stats.get('Vm.oom_kill'):
         print('  检测到内存压力，请先检查可用内存。')
 
@@ -5447,7 +5497,7 @@ def numeric_fields(text, names):
 def counters():
     result = {}
     allowed = {"RetransSegs", "OutSegs", "InSegs", "ListenOverflows", "ListenDrops",
-               "TCPTimeouts", "TCPLostRetransmit", "TCPMemoryPressures", "TCPBacklogDrop",
+               "TCPSynRetrans", "TCPTimeouts", "TCPLostRetransmit", "TCPMemoryPressures", "TCPBacklogDrop",
                "TCPRcvQDrop", "IpFragFails", "FragFails", "FragCreates", "ReasmFails",
                "InErrors", "RcvbufErrors", "SndbufErrors"}
     for path in ("/proc/net/snmp", "/proc/net/netstat"):
@@ -5582,7 +5632,7 @@ def interfaces(details=False, only=None):
         result[alias] = row
     return result
 
-def sockets():
+def sockets(sample=None):
     groups = {}
     numeric = {
         "rtt_ms": r"\brtt:([\d.]+)", "cwnd_segments": r"\bcwnd:(\d+)",
@@ -5591,13 +5641,14 @@ def sockets():
         "rwnd_limited_ms": r"\brwnd_limited:(\d+)ms", "sndbuf_limited_ms": r"\bsndbuf_limited:(\d+)ms",
     }
     # Address and process information stay in memory; only aggregates leave.
-    text = command("ss", "-Htinmp", "state", "established",
+    options = "-Htinmpe" if sample is not None else "-Htinmp"
+    text = command("ss", options, "state", "established",
                    "( sport = :443 or dport = :443 or sport = :24431 or dport = :24431 )")
-    current = None
+    current = key = None
     for line in text.splitlines():
         if line and not line[0].isspace():
             fields = line.split()
-            current = None
+            current = key = None
             if len(fields) < 4:
                 continue
             local, remote = fields[2:4]
@@ -5606,8 +5657,12 @@ def sockets():
                     current = "user-direct"
                 elif '"telemt"' in line and remote.endswith(":443"):
                     current = "direct-upstream"
-            elif remote.startswith(("10.77.1.2:24431", "10.77.2.2:24431")):
-                current = "entry-backend"
+            elif remote in ("10.77.1.2:24431", "10.77.2.2:24431"):
+                if role == "entry" and sample is not None:
+                    if '"haproxy"' in line:
+                        current = "entry-backend-1" if remote == "10.77.1.2:24431" else "entry-backend-2"
+                else:
+                    current = "entry-backend"
             elif local.startswith(("10.77.1.2:24431", "10.77.2.2:24431")):
                 current = "backend-entry"
             elif local.endswith(":443") and '"haproxy"' in line:
@@ -5621,8 +5676,20 @@ def sockets():
                 row["count"] += 1
                 row["recv_q_bytes"] += integer(fields[0]) or 0
                 row["send_q_bytes"] += integer(fields[1]) or 0
+                if sample is not None:
+                    cookie = re.search(r"\bsk:([0-9a-fA-F]{1,16})(?=\s|$)", line)
+                    if cookie and int(cookie[1], 16):
+                        key = (current, cookie[1].lower())
         elif current:
             row = groups[current]
+            if key is not None:
+                values = {field: int(value) for field, value in re.findall(
+                    r"\b(bytes_acked|bytes_received):(\d{1,20})(?=\s|$)", line)}
+                retrans = re.search(r"\bretrans:\d{1,20}/(\d{1,20})(?=\s|$)", line)
+                if retrans:
+                    values["retrans"] = int(retrans[1])
+                if values:
+                    sample[key] = values
             row["bbr"] += int(bool(re.search(r"\bbbr\b", line)))
             # Stock ss shows basic BBR fields for both v1 and v3.
             # Only the version field from the BBR diagnostic struct proves v3.
@@ -5644,6 +5711,25 @@ def sockets():
             row[field + "_min"] = values[0] if values else None
             row[field + "_max"] = values[-1] if values else None
     return groups
+
+def socket_rates(before, after, elapsed):
+    if elapsed <= 0:
+        return {}
+    result = {}
+    for key, latest in after.items():
+        if key not in before:
+            continue
+        previous = before[key]
+        group = result.setdefault(key[0], {})
+        for source, target in (("bytes_acked","tx_bytes"),("bytes_received","rx_bytes"),("retrans","retrans")):
+            # ss omits zero counters. A missing end counter after a positive
+            # start is treated as unavailable. Closed or new sockets are excluded.
+            first = previous.get(source,0)
+            if (last := latest.get(source,0)) >= first:
+                group[target] = group.get(target,0) + last-first
+    return {label: {field:(value if field=="retrans" else round(value / elapsed / 1e6,3))
+                    for field,value in group.items()}
+            for label,group in result.items() if any(group.values())}
 
 def counter_deltas(before, after):
     return {key: value - before[key] if key in before and value >= before[key] else None
@@ -5712,7 +5798,14 @@ route0 = route_device()
 only = (route0 or '') if brief else None
 start = time.monotonic()
 c0, p0, i0, n0, pressure0 = cpu(), {} if brief else processes(), interfaces(only=only), counters(), pressure_totals()
+tcp0, tcp1 = {}, {}
+if brief:
+    sockets(tcp0)
+    socket_start = time.monotonic()
 time.sleep(seconds)
+if brief:
+    links = sockets(tcp1)
+    socket_elapsed = time.monotonic() - socket_start
 c1, p1, i1, n1, pressure1 = cpu(), {} if brief else processes(), interfaces(not brief, only), counters(), pressure_totals()
 elapsed = time.monotonic() - start
 for name, row in p1.items():
@@ -5744,7 +5837,11 @@ for row in i1.values():
                 rates[field] = round(delta / period / 1e6, 3)
 cpu_load = {name: cpu_usage(c0.get(name, values), values) for name, values in c1.items()}
 if brief:
-    print(json.dumps(dict(egress_MBps=rates, tcp=sockets(), cpu=cpu_load.get('cpu',{}),
+    peak_core = max((stats["busy_percent"] for name,stats in cpu_load.items()
+                     if name!="cpu" and stats["busy_percent"] is not None),default=None)
+    print(json.dumps(dict(role=role, egress_MBps=rates, tcp=links, cpu=cpu_load.get('cpu',{}),
+                          hottest_cpu_percent=peak_core,
+                          tcp_MBps=socket_rates(tcp0,tcp1,socket_elapsed),
                           system_counters_delta=counter_deltas(n0,n1))))
     sys.exit(0)
 sysctls = {}
@@ -5860,8 +5957,8 @@ continue_install() {
 # Remove activation files, but keep the same executable, identity, statistics,
 # tuning and credentials for an offline restore. Never move arbitrary paths.
 retain_services() {
-  local action=$1 unit path saved archive="$TDH_BASE/retained" item
-  local -a units=() files=() tunnels=()
+  local action=$1 unit path saved archive="$TDH_BASE/retained" item source destination index
+  local -a units=() files=() tunnels=() sources=() destinations=()
   load_state || die "缺少状态。"
   require_current_state
   case $TDH_ROLE in
@@ -5877,7 +5974,34 @@ retain_services() {
   esac
   for unit in "${units[@]}"; do files+=("/etc/systemd/system/$unit"); done
   if [[ $TDH_ROLE != entry ]]; then files+=("$TDH_BIN"); fi
-  [[ ! -L $archive ]] || die "保留目录异常。"
+  case $action:$INSTALL_PHASE in
+    keep:ready|keep:keeping|restore:kept|restore:restoring) ;;
+    *) die "请先完成正在进行的安装或恢复。" ;;
+  esac
+  if [[ -e $archive || -L $archive ]]; then
+    trusted_local_directory "$archive" && [[ $(stat -c '%a' -- "$archive") == 700 ]] ||
+      die "保留目录权限或类型异常。"
+  fi
+  # Check the complete file set before changing the phase, moving any file or
+  # starting a service. A valid split set can be left by an interrupted move.
+  for path in "${files[@]}"; do
+    saved=$archive/${path##*/}
+    [[ ! -L $saved && ! -L $path ]] || die "维护路径含有符号链接。"
+    trusted_local_directory "$(dirname "$path")" || die "程序目录权限或类型异常。"
+    if [[ -e $saved && -e $path ]]; then die "维护位置有同名文件，已保留两份。"; fi
+    source=$path
+    if [[ -e $saved ]]; then source=$saved; fi
+    trusted_local_file "$source" || die "无法确认 ${path##*/} 的归属或文件已缺失。"
+    if [[ $action == restore && $path == "$TDH_BIN" ]]; then
+      telemt_binary_is_expected --check "$source" || die "核心校验失败，未移动文件或启动服务。"
+    fi
+    destination=$path
+    if [[ $action == keep ]]; then destination=$saved; fi
+    if [[ $source != "$destination" ]]; then
+      sources+=("$source")
+      destinations+=("$destination")
+    fi
+  done
   install -d -m 0700 -o root -g root "$archive"
   case $action:$INSTALL_PHASE in
     keep:ready)
@@ -5889,7 +6013,6 @@ retain_services() {
       save_state ;;
     keep:keeping) ;;
     restore:kept|restore:restoring) INSTALL_PHASE=restoring; save_state ;;
-    *) die "请先完成正在进行的安装或恢复。" ;;
   esac
   if [[ $action == keep ]]; then
     if [[ $KEEP_MONITOR == 1 ]]; then monitor_command stop; fi
@@ -5899,18 +6022,11 @@ retain_services() {
       systemctl disable --now "$item" || die "未能停用 $item，保留文件，重试即可。"
     done
   fi
-  for path in "${files[@]}"; do
-    saved=$archive/${path##*/}
-    [[ ! -L $saved && ! -L $path ]] || die "恢复路径含有符号链接。"
-    if [[ $action == keep ]]; then
-      if [[ -e $saved ]]; then [[ ! -e $path ]] || die "存在同名文件。"; continue; fi
-      trusted_local_file "$path" || die "无法确认程序文件的归属。"
-      mv -T -- "$path" "$saved"
-    else
-      if [[ ! -e $saved ]]; then trusted_local_file "$path" || die "找不到恢复文件。"; continue; fi
-      [[ ! -e $path ]] && trusted_local_file "$saved" || die "恢复位置被占用或备份异常，已保留。"
-      mv -T -- "$saved" "$path"
-    fi
+  for index in "${!sources[@]}"; do
+    source=${sources[index]}
+    destination=${destinations[index]}
+    mv -nT -- "$source" "$destination" || die "无法移动 ${destination##*/}，请检查后重试。"
+    [[ ! -e $source && ! -L $source ]] || die "维护位置发生变化，已保留 ${destination##*/}。"
   done
   systemctl daemon-reload
   if [[ $action == keep ]]; then
@@ -5919,7 +6035,6 @@ retain_services() {
     ok "代理服务已卸下。管理员入口、原配置、程序备份和监控记录已保留。输入 a 恢复。"
     return
   fi
-  if [[ $TDH_ROLE != entry ]]; then telemt_binary_is_expected || die "核心校验失败，未启动。"; fi
   systemctl enable --now "${tunnels[@]}" "${units[@]}"
   case $TDH_ROLE in
     direct) diagnose --wait-direct ;;
@@ -6833,13 +6948,16 @@ run_panel_action() {
 panel_clear() {
   [[ -t 1 && ${TERM:-dumb} != dumb ]] || return 0
   # Preserve scrollback and avoid altering terminal modes.
-  clear -x 2>/dev/null || :
+  if ! clear -x 2>/dev/null; then
+    case $TERM in
+      xterm*|screen*|tmux*|rxvt*|foot*|vt100|vt220|linux|ansi) printf '\033[H\033[2J' ;;
+    esac
+  fi
 }
 
 panel_header() {
   local width bar
-  if [[ ${PANEL_DRAWN:-0} == 1 ]]; then panel_clear; fi
-  PANEL_DRAWN=1
+  panel_clear
   width=$(stty size </dev/tty 2>/dev/null) || width=""
   width=${width##* }
   [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=40
@@ -6968,42 +7086,44 @@ menu_fresh() {
   printf '  2. 三台服务器     一台入口，两台后端\n\n  5. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
-  read_panel_choice '请选择' "$default" || return 0
-  case $PANEL_CHOICE in
-    1)
-      [[ $arch == x86_64 ]] || { panel_invalid; return 0; }
-      panel_header '单机直连'
-      printf '%s\n' '  公网端口    TCP 443' '  自动恢复    开启' '' \
-        '  1. 按推荐配置安装' '     兼容时安排 BBRv3，重启前也能使用代理。' \
-        '  2. 保留当前内核安装' '' '  0. 返回'
-      while read_panel_choice '请选择' 0; do
-        case $PANEL_CHOICE in
-          1) run_panel_action install_direct ;;
-          2) run_panel_action install_direct --stock-kernel ;;
-          0|q|Q) return 0 ;;
-          *) panel_invalid; continue ;;
-        esac
-        return 0
-      done ;;
-    2)
-      panel_header '三机中转'
-      printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
-        '  1. 安装入口       生成两份加入码' '  2. 安装后端 A     使用 A 加入码' \
-        '  3. 安装后端 B     使用 B 加入码' '' '  0. 返回'
-      while read_panel_choice '请选择' 0; do
-        case $PANEL_CHOICE in
-          1) run_panel_action init_entry ;;
-          2) run_panel_action install_backend backend1 ;;
-          3) run_panel_action install_backend backend2 ;;
-          0|q|Q) return 0 ;;
-          *) panel_invalid; continue ;;
-        esac
-        return 0
-      done ;;
-    5) run_panel_action reinstall_panel ;;
-    0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
-    *) panel_invalid ;;
-  esac
+  while read_panel_choice '请选择' "$default"; do
+    case $PANEL_CHOICE in
+      1)
+        [[ $arch == x86_64 ]] || { panel_invalid; continue; }
+        panel_header '单机直连'
+        printf '%s\n' '  公网端口    TCP 443' '  自动恢复    开启' '' \
+          '  1. 按推荐配置安装' '     兼容时安排 BBRv3，重启前也能使用代理。' \
+          '  2. 保留当前内核安装' '' '  0. 返回'
+        while read_panel_choice '请选择' 0; do
+          case $PANEL_CHOICE in
+            1) run_panel_action install_direct ;;
+            2) run_panel_action install_direct --stock-kernel ;;
+            0|q|Q) return 0 ;;
+            *) panel_invalid; continue ;;
+          esac
+          return 0
+        done ;;
+      2)
+        panel_header '三机中转'
+        printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
+          '  1. 安装入口       生成两份加入码' '  2. 安装后端 A     使用 A 加入码' \
+          '  3. 安装后端 B     使用 B 加入码' '' '  0. 返回'
+        while read_panel_choice '请选择' 0; do
+          case $PANEL_CHOICE in
+            1) run_panel_action init_entry ;;
+            2) run_panel_action install_backend backend1 ;;
+            3) run_panel_action install_backend backend2 ;;
+            0|q|Q) return 0 ;;
+            *) panel_invalid; continue ;;
+          esac
+          return 0
+        done ;;
+      5) run_panel_action reinstall_panel ;;
+      0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+      *) panel_invalid; continue ;;
+    esac
+    return 0
+  done
 }
 
 panel_entry_health() {
@@ -7106,14 +7226,16 @@ menu_existing() {
       *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
     esac
     printf '  5. 重装 Debian 13\n  9. 完全卸载（删除配置与密钥）\n  0. 退出\n'
-    read_panel_choice '请选择' 0 || return 0
-    case $PANEL_CHOICE in
-      1) run_panel_action "${next[@]}" ;;
-      5) run_panel_action reinstall_panel ;;
-      9) run_panel_action uninstall_all ;;
-      0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
-      *) panel_invalid ;;
-    esac
+    while read_panel_choice '请选择' 0; do
+      case $PANEL_CHOICE in
+        1) run_panel_action "${next[@]}" ;;
+        5) run_panel_action reinstall_panel ;;
+        9) run_panel_action uninstall_all ;;
+        0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+        *) panel_invalid; continue ;;
+      esac
+      return 0
+    done
     return 0
   fi
   if [[ $TDH_ROLE == entry && ( $B1_REGISTERED != 1 || $B2_REGISTERED != 1 ) ]]; then
@@ -7161,7 +7283,7 @@ menu_existing() {
 }
 
 control_panel() {
-  local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE='' PANEL_DRAWN=0
+  local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE=''
   while (( PANEL_EXIT_REQUESTED == 0 )); do
     panel_snapshot
     (( PANEL_EXIT_REQUESTED == 0 )) || return 0
@@ -7248,6 +7370,12 @@ main() {
   if [[ ${1:-} == perf ]]; then
     (( $# <= 2 )) || die "用法：a perf [2-30]"
     performance_report "${2:-5}"
+    return
+  fi
+  # Ordinary status reads avoid the manager lock. An interrupted update retains
+  # the existing journal recovery path before any installed command continues.
+  if [[ ${1:-} == status && ! -e $TDH_BASE/manager-update/journal && ! -L $TDH_BASE/manager-update/journal ]]; then
+    show_status
     return
   fi
   if [[ ${1:-} == --queue-service ]]; then
