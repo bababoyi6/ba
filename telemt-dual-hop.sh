@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.3"
+readonly TDH_VERSION="2.2.4"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -6109,6 +6109,7 @@ backend_response_again() {
 monitor_command() {
   python3 -I - "$1" "${TDH_ROLE:-}" <<'TDH_MONITOR_PY'
 """Built-in Telemt monitoring. All remote delivery is opt-in."""
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import getpass
@@ -6118,6 +6119,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
@@ -6138,7 +6140,7 @@ HOOK = Path('/usr/local/sbin/telemt-monitor-login')
 PAM_LINE = f'session optional pam_exec.so quiet type=open_session {HOOK}'
 ZONE = dt.timezone(dt.timedelta(hours=8))
 FLAGS = {'daily':'日报','weekly':'周报','monthly':'月报','health':'服务异常和恢复',
-         'boot':'开机提醒','login':'SSH 登录提醒'}
+         'boot':'开机提醒'}
 SERVICE = """# Telemt monitor v2
 [Unit]
 Description=Telemt aggregate monitor
@@ -6258,6 +6260,19 @@ def ask(label, default=''):
 
 def confirm_yn(label, default):
     return (ask(f'{label} [y/n]（默认 {default}）') or default).lower() == 'y'
+
+
+def panel_header(title):
+    term = os.environ.get('TERM','dumb')
+    if sys.stdout.isatty() and term != 'dumb':
+        sys.stdout.flush()
+        try:
+            subprocess.run(['clear','-x'],stderr=subprocess.DEVNULL,check=True,timeout=2)
+        except (OSError,subprocess.SubprocessError):
+            if re.fullmatch(r'(?:xterm|screen|tmux|rxvt|foot).*|vt100|vt220|linux|ansi',term):
+                print('\033[H\033[2J',end='')
+    width = min(shutil.get_terminal_size(fallback=(40,24)).columns-1,51)
+    print(f'\n  Telemt / {title}\n'+'─'*width+'\n')
 
 
 def valid_name(name):
@@ -6581,6 +6596,8 @@ def tick(cfg, db):
 
 
 def login_hook(enabled):
+    if not enabled and not os.path.lexists(PAM) and not os.path.lexists(HOOK):
+        return
     checked(PAM,False)
     original = PAM.read_text()
     if os.path.lexists(HOOK):
@@ -6620,41 +6637,61 @@ def units(enable, purge=False):
             system('daemon-reload')
 
 
-def settings(cfg, advanced=False):
-    keys = list(FLAGS) if advanced else [key for key in FLAGS if key!='login']
+@contextmanager
+def monitor_lock(skip_busy=False):
+    with (BASE/'lock').open('a') as lock:
+        until = time.monotonic()+3
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if skip_busy:
+                    yield False
+                    return
+                if time.monotonic()>=until:
+                    raise ValueError('监控正在处理其他任务，请稍后重试。')
+                time.sleep(.1)
+        yield True
+
+
+def settings(cfg):
+    require(cfg,'尚未开启监控。')
+    choices = {str(i):key for i,key in enumerate(FLAGS,1)}
+    at_choice = str(len(choices)+1)
     while True:
-        for i,key in enumerate(keys,1):
+        panel_header('报表和运行提醒')
+        for i,key in choices.items():
             print(f"  {i}. {FLAGS[key]}    " + ('开启' if cfg[key] else '关闭'))
-        at_choice = str(len(keys)+1)
         print(f"  {at_choice}. 报告时间    {cfg['at']} 北京时间\n\n  0. 返回")
-        choice = ask('请选择','0')
-        if choice == '0':
-            return
-        if choice in [str(i) for i in range(1,len(keys)+1)]:
-            key = keys[int(choice)-1]
-            if key == 'login':
-                if not cfg[key]:
-                    print('将向 SSH 登录配置添加可撤销的通知钩子，发送用户、来源与时间。')
-                    if ask('确认开启请输入 LOGIN') != 'LOGIN':
-                        continue
-                if cfg.get('enabled') or HOOK.exists():
-                    login_hook(not cfg[key])
-            cfg[key] = not cfg[key]
-        elif choice == at_choice:
-            at = ask('报告时间 HH:MM',cfg['at'])
-            require(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',at),'时间格式不正确。')
-            cfg['at'] = at
-        else:
-            print('请输入菜单中的数字。')
-            continue
-        save(CFG,cfg)
+        while True:
+            choice = ask('请选择','0')
+            if choice in ('0','q','Q'):
+                return
+            if choice in choices:
+                key = choices[choice]
+                value = not cfg[key]
+                break
+            if choice == at_choice:
+                key = 'at'
+                value = ask('报告时间 HH:MM',cfg['at'])
+                if re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',value):
+                    break
+                print('  时间格式不正确，请输入 HH:MM。')
+            else:
+                print('  请输入菜单中的数字。')
+        with monitor_lock():
+            require(load(CFG)==cfg,'监控配置已变更，请重新打开菜单。')
+            cfg = dict(cfg, **{key:value})
+            save(CFG,cfg)
 
 
 def status(cfg, db):
     print('  服务器名称    '+cfg['name'])
     print('  定时采集      '+('已开启' if cfg['enabled'] and active('telemt-monitor.timer') else '未运行'))
     print('  日报时间      '+(cfg['at']+' 北京时间' if cfg['daily'] else '关闭'))
-    login = '关闭'
+    print('  周报时间      '+('每周一 '+cfg['at']+' 北京时间' if cfg['weekly'] else '关闭'))
+    login = '待启用' if cfg['enabled'] else '暂停'
     if cfg.get('login'):
         login = '暂停'
         if cfg['enabled']:
@@ -6680,7 +6717,34 @@ def status(cfg, db):
         print('  存在发送失败或结果未确认的消息。请检查绑定和网络。')
 
 
-def main(action, role):
+def monitor_menu(role):
+    while True:
+        panel_header('TG Bot 监控')
+        cfg = load(CFG)
+        if cfg:
+            status(cfg,load(DB))
+            print('\n  1. 发送测试消息\n  2. 报表和运行提醒\n  3. 修改服务器名称\n  4. 更换机器人')
+            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控')+'\n\n  0. 返回')
+            choices = {'1':'test','2':'settings','3':'rename','4':'bind',
+                       '5':'stop' if cfg['enabled'] else 'start'}
+        else:
+            print('  状态          未绑定\n\n  1. 绑定机器人\n     默认开启日报、周报和 SSH 登录提醒。\n\n  0. 返回')
+            choices = {'1':'install'}
+        while True:
+            choice = ask('请选择','0')
+            if choice in ('0','q','Q'):
+                return 3
+            if choice in choices:
+                action = choices[choice]
+                break
+            print('  请输入菜单中的数字。')
+        print()
+        main(action,role,snapshot=cfg,interactive=True)
+        if action != 'settings':
+            ask('按 Enter 返回监控……')
+
+
+def main(action, role, *, snapshot=None, interactive=False):
     os.umask(0o077)
     require(os.geteuid()==0,'需要管理员身份。')
     if action=='tick':
@@ -6694,32 +6758,11 @@ def main(action, role):
     if action=='name':
         print(valid_name(load(CFG).get('name','')))
         return
-    # Waiting at the menu must not suppress timer ticks. Files are atomically replaced.
-    snapshot = None
-    interactive = action=='menu'
-    if interactive:
-        snapshot = load(CFG)
-        cfg = snapshot
-        db = load(DB)
-        print()
-        if cfg:
-            status(cfg,db)
-            print('\n  1. 发送测试消息\n  2. 报表和运行提醒\n  3. 修改服务器名称\n  4. 更换机器人')
-            print('  5. '+('关闭监控' if cfg['enabled'] else '开启监控'))
-            print('  6. '+('关闭' if cfg.get('login') else '开启')+' SSH 登录提醒\n\n  0. 返回')
-            choices = {'1':'test','2':'settings','3':'rename','4':'bind',
-                       '5':'stop' if cfg['enabled'] else 'start','6':'login'}
-        else:
-            print('  状态          未绑定\n\n  1. 绑定机器人，启用日报和 SSH 登录提醒\n\n  0. 返回')
-            choices = {'1':'install'}
-        while True:
-            choice = ask('请选择','0')
-            if choice in ('0','q','Q'):
-                return 3
-            if choice in choices:
-                action = choices[choice]
-                break
-            print('  请输入菜单中的数字。')
+    # Waiting at a menu must not suppress timer ticks. Files are atomically replaced.
+    if action=='menu':
+        return monitor_menu(role)
+    if action=='settings':
+        return settings(load(CFG) if snapshot is None else snapshot)
     candidate = None
     if action in ('install','bind'):
         # Pairing waits on Telegram, so leave the sampler's lock free.
@@ -6728,24 +6771,15 @@ def main(action, role):
         if action == 'install' and not snapshot:
             require(not Path('/etc/vps-monitor').exists(), '检测到原独立监控。请先停用并保留其备份，避免重复发送。')
             require(role in ('direct','entry','backend1','backend2'),'请先安装代理。')
-            initial = dict(role=role, at='12:00', enabled=False, daily=True, weekly=False,
-                           monthly=False, health=True, boot=False, login=interactive)
+            initial = dict(role=role, at='12:00', enabled=False, daily=True, weekly=True,
+                           monthly=False, health=True, boot=False, login=True)
             candidate = bind(initial)
         elif action == 'bind':
             require(snapshot,'尚未开启监控。')
             candidate = bind(snapshot)
-    with (BASE/'lock').open('a') as lock:
-        until = time.monotonic()+3
-        while True:
-            try:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if action=='tick':
-                    return
-                if time.monotonic()>=until:
-                    raise ValueError('监控正在处理其他任务，请稍后重试。')
-                time.sleep(.1)
+    with monitor_lock(skip_busy=action=='tick') as acquired:
+        if not acquired:
+            return
         cfg = load(CFG)
         if snapshot is not None:
             require(cfg==snapshot,'监控配置已变更，请重新打开菜单。')
@@ -6772,11 +6806,11 @@ def main(action, role):
                 print('监控已关闭，配置已保留。')
                 return
             units(True)
-            if cfg.get('login'):
-                try:
-                    login_hook(True)
-                except (OSError,ValueError):
-                    print('SSH 登录提醒未能启用，请检查 SSH 配置。',file=sys.stderr)
+            cfg['login'] = True
+            try:
+                login_hook(True)
+            except (OSError,ValueError):
+                print('SSH 登录提醒未能启用，请检查 SSH 配置和原独立监控。',file=sys.stderr)
             cfg['enabled'] = True
             save(CFG,cfg)
             atomic(BASE/'active','1')
@@ -6803,25 +6837,6 @@ def main(action, role):
         elif action=='test':
             require(send(cfg,cfg['name']+'\n监控测试成功。'),'发送失败。请检查绑定和网络。')
             print('测试通知已发送。')
-        elif action=='settings':
-            settings(cfg,advanced=not interactive)
-        elif action=='login':
-            enabled = not cfg.get('login')
-            if enabled:
-                print('  登录时会发送用户名、来源 IP 和时间。')
-                if not confirm_yn('开启 SSH 登录提醒？','y'):
-                    return
-            if cfg.get('enabled') or HOOK.exists():
-                login_hook(enabled)
-            cfg['login'] = enabled
-            if not enabled:
-                for path in BASE.glob('login.*'):
-                    path.unlink(missing_ok=True)
-                db['pending'] = {key:job for key,job in db.get('pending',{}).items() if not key.startswith('login.')}
-                save(DB,db)
-            save(CFG,cfg)
-            print('SSH 登录提醒'+('已开启。' if enabled and cfg.get('enabled') else
-                                  '会在监控启动后开启。' if enabled else '已关闭。'))
         elif action=='bind':
             db['pending'] = {}
             for path in BASE.glob('login.*'):
@@ -7015,7 +7030,6 @@ panel_invalid() {
 }
 
 monitor_panel() {
-  panel_header 'TG Bot 监控'
   run_panel_action run_vps_monitor menu
 }
 

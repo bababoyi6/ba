@@ -1,9 +1,9 @@
-# Telemt 一键安装 · v2.2.3
+# Telemt 一键安装 · v2.2.4
 
 在全新 Debian 13 上用 root 登录 SSH，复制整行命令。缺少 curl 和 CA 证书时会自动安装。下载后先校验 SHA-256。已有 v1.x 的服务器请继续使用原管理器，本版不迁移旧配置。
 
 ```bash
-bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v2.2.3/telemt-dual-hop.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "8b52da9d7a27918cc711f12422be1480051a60a82087eb2f03d2114a05c25f77" "$tmp" | sha256sum --check; grep -Fqx "# Telemt Dual-Hop - three VPS / two native MTProxy links" "$tmp"; bash -n "$tmp"; as_root bash "$tmp"'
+bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v2.2.4/telemt-dual-hop.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "74f28e497f46166cb0b71481f398df26de941f6c44bfde35b43ed2719e1447ae" "$tmp" | sha256sum --check; grep -Fqx "# Telemt Dual-Hop - three VPS / two native MTProxy links" "$tmp"; bash -n "$tmp"; as_root bash "$tmp"'
 ```
 
 ## 单机直连
@@ -22,13 +22,13 @@ bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ $
 
 ## 日常管理
 
-已有 v2.2.2 请在每台服务器输入 `a update`，核对版本后确认。无需重装，无需更换链接。
+已有 v2.2.3 请在每台服务器输入 `a update`，核对版本后确认。无需重装，无需更换链接。
 
 传输文件时用 `a speed` 看全机当前收发速度和各段延迟。多网卡只统计默认 IPv4 出口。
 
 输入 `a` 清理可见区域并打开面板，保留 SSH 滚动历史。输入 `a status` 可单独查看安装阶段与服务状态。单机首页显示 BBRv3 实际状态。输入 `a links` 查看私密链接，`a diagnose` 检查服务。请勿分享密钥、加入码或回执。
 
-- 选择「3. TG Bot 监控」或输入 `a monitor` 开启自带监控。首次绑定输入 Bot Token，打开脚本生成的链接并在 Telegram 点「开始」。可自定义服务器名。首次在面板绑定会启用 SSH 登录提醒，可用监控页第 6 项开关。默认按北京时间中午 12 点推送前一天整机流量与 CPU 日报。可关闭。
+- 选择「3. TG Bot 监控」或输入 `a monitor` 开启自带监控。首次绑定输入 Bot Token，打开脚本生成的链接并在 Telegram 点「开始」。可自定义服务器名。新绑定默认开启日报、周报和 SSH 登录提醒。报告时间默认是北京时间 12:00，周报在周一发送。监控首页显示报告时间和登录提醒状态。已开启监控的旧配置如果显示 SSH 提醒「待启用」，运行 `a monitor doctor` 即可开启。
 - `a update` 查看签名版本，确认后只更新管理器和内置监控。代理服务保持运行。`a update-rollback` 回退上一次管理器更新。
 - 重启、核心维护与内核试启动会断开当前连接。卸载时可选择保留配置，完全卸载会删除密钥。
 
