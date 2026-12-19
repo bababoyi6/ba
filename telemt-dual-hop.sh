@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.4"
+readonly TDH_VERSION="2.2.5"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -159,6 +159,8 @@ BACKEND_BUFFER_BUDGET_BYTES=""
 LINK_A="" LINK_B="" BACKEND_PUBLIC_IP="" BACKEND_WG_PORT=""
 ENTRY_WG_PUBLIC_KEY="" ENROLL_TOKEN="" LOCAL_WG_IP="" ENTRY_WG_IP=""
 WG_INTERFACE="" RESPONSE_LINK_A="" RESPONSE_LINK_B="" API_TOKEN=""
+# UFW_ADDED_B is retained for the state file schema (indirect STATE_VARS access).
+# shellcheck disable=SC2034
 UFW_ADDED_A=0 UFW_ADDED_B=0 UFW_ADDED_WG=0
 UFW_ADDED_P24431=0 UFW_ADDED_P24432=0 UFW_ADDED_P19101=0 UFW_ADDED_P19102=0
 CREATED_TELEMT_USER=0 CREATED_TELEMT_GROUP=0
@@ -758,8 +760,9 @@ def main(action, manager, root, running, expected=''):
     before = checked(root/'state.env')
     staged = base/'candidate'
     atomic(staged,candidate)
+    require(checked(staged) == candidate)
     validate(staged,candidate,current)
-    require(checked(root/'state.env')==before and checked(manager)==current)
+    require(checked(staged)==candidate and checked(root/'state.env')==before and checked(manager)==current)
     if action=='rollback' and b'# TDH_SSH_LOGIN_HOOK=2' not in candidate.splitlines():
         subprocess.run(['bash',manager,'--monitor-legacy-hook'],
                        stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=15)
@@ -1639,7 +1642,7 @@ manage_core() {
   fi
   python3 - "${args[@]}" <<'TDH_CORE_UPGRADE_PY' || result=$?
 # BEGIN GENERATED CORE UPGRADE
-HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    try:\n        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):\n            return True\n    except OSError:\n        return False\n\n\ndef listener_matches_account(port):\n    # Both production units run as telemt. Check the listening UID without\n    # granting the health agent root or executing a helper on every tick.\n    expected = f"0100007F:{port:04X}"\n    try:\n        with open("/proc/net/tcp", encoding="ascii") as table:\n            next(table, None)\n            for line in table:\n                fields = line.split()\n                if len(fields) < 10:\n                    return False\n                if fields[3] != "0A":\n                    # The kernel lists listening sockets before established ones.\n                    break\n                if fields[1] == expected:\n                    return int(fields[7]) == os.geteuid()\n    except (OSError, ValueError):\n        pass\n    return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=2):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
+HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\nfrom http.client import HTTPException\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError, HTTPException):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    try:\n        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):\n            return True\n    except OSError:\n        return False\n\n\ndef listener_matches_account(port):\n    # Both production units run as telemt. Check the listening UID without\n    # granting the health agent root or executing a helper on every tick.\n    expected = f"0100007F:{port:04X}"\n    try:\n        with open("/proc/net/tcp", encoding="ascii") as table:\n            next(table, None)\n            for line in table:\n                fields = line.split()\n                if len(fields) < 10:\n                    return False\n                if fields[3] != "0A":\n                    # The kernel lists listening sockets before established ones.\n                    break\n                if fields[1] == expected:\n                    return int(fields[7]) == os.geteuid()\n    except (OSError, ValueError):\n        pass\n    return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=2):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
 
 """Validate a pinned core archive and stage a fresh install; never update a node.
 
@@ -3690,6 +3693,7 @@ write_health_agent() {
   cat >/usr/local/lib/telemt-dual-hop/health_agent.py <<'PY'
 #!/usr/bin/env python3
 import concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request
+from http.client import HTTPException
 
 BIND = os.environ["TDH_BIND_IP"]
 with open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:
@@ -3732,7 +3736,7 @@ def healthy(http, api_port):
     except urllib.error.HTTPError as error:
         error.close()
         return False
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, HTTPException):
         return False
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -4079,16 +4083,16 @@ tuning_is_active() {
 }
 
 check_tuning_support() {
-  local missing=""
+  local unavailable=""
   if ! modprobe sch_fq >/dev/null 2>&1; then
-    missing=fq
+    unavailable=fq
   elif ! modprobe tcp_bbr >/dev/null 2>&1 || \
        ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    missing=BBR
+    unavailable=BBR
   fi
-  [[ -n $missing ]] || return 0
+  [[ -n $unavailable ]] || return 0
   if [[ ${1:-} == optional ]]; then return 1; fi
-  die "当前内核缺少 $missing 支持；请确认当前内核及匹配的模块后重试。"
+  die "当前内核缺少 $unavailable 支持；请确认当前内核及匹配的模块后重试。"
 }
 
 apply_tuning() {
@@ -4172,9 +4176,15 @@ telemt_binary_is_expected() {
 }
 
 write_haproxy_config() {
-  local maxconn dns tmp
+  local maxconn dns tmp fallback_limit pending_limit source_limit pressure
   maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
-  dns=$(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2; exit}' /etc/resolv.conf)
+  # Limit unfinished handshakes separately from established sessions behind NAT.
+  # The broader per-source cap applies only under global pressure.
+  fallback_limit=$((maxconn / 16))
+  pending_limit=$((maxconn / 16))
+  source_limit=$((maxconn / 4))
+  pressure=$((maxconn * 3 / 4))
+  dns=$(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null) || dns=''
   validate_ipv4 "${dns:-}" 2>/dev/null || dns="1.1.1.1"
   tmp=$(mktemp "${TDH_BASE}/haproxy.cfg.XXXXXX")
   cat >"$tmp" <<EOF
@@ -4195,6 +4205,9 @@ defaults
     timeout connect 5s
     timeout client 12h
     timeout server 12h
+    timeout client-fin 30s
+    timeout server-fin 30s
+    timeout queue 1s
     timeout check 3s
 
 resolvers system_dns
@@ -4208,8 +4221,14 @@ frontend mtp_tls
     bind 0.0.0.0:${PORT_A}
     maxconn ${maxconn}
     option tcp-smart-accept
+    stick-table type ip size 64k expire 30s store conn_cur
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { fe_conn ge ${pressure} } { sc0_conn_cur gt ${source_limit} }
+    tcp-request connection set-var(sess.classified) src_conn_cur(tdh_hello)
+    tcp-request connection reject if { sc0_conn_cur,sub(sess.classified) gt ${pending_limit} }
     tcp-request inspect-delay 3s
-    tcp-request content accept if { req.ssl_hello_type 1 }
+    tcp-request content reject unless { req.ssl_hello_type 1 }
+    tcp-request content track-sc1 src table tdh_hello
     acl sni_line_a req.ssl_sni -i ${TDH_DOMAIN_A}
     acl sni_line_b req.ssl_sni -i ${TDH_DOMAIN_B}
     use_backend telemt_a if sni_line_a
@@ -4227,15 +4246,22 @@ backend telemt_health
 backend telemt_a
     server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2
     server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 backup
-    server apple_a ${TDH_DOMAIN_A}:443 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+    server apple_a ${TDH_DOMAIN_A}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
 
 backend telemt_b
     server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2
     server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 backup
-    server apple_b ${TDH_DOMAIN_B}:443 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+    server apple_b ${TDH_DOMAIN_B}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
 
 backend tls_fallback_unknown
-    server apple_unknown ${TDH_DOMAIN_A}:443 check inter 10s fall 3 rise 2 resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+    timeout server 60s
+    timeout tunnel 60s
+    tcp-request content reject if { be_conn gt ${fallback_limit} }
+    server apple_unknown ${TDH_DOMAIN_A}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+
+# Counter only. A connection enters this table once its ClientHello is complete.
+backend tdh_hello
+    stick-table type ip size 64k expire 30s store conn_cur
 EOF
   chmod 0640 "$tmp"
   chown root:haproxy "$tmp"
@@ -4243,7 +4269,7 @@ EOF
     rm -f "$tmp"
     die "HAProxy 配置校验失败；保留原有有效配置。"
   fi
-  mv -f "$tmp" "$TDH_HAPROXY_CFG"
+  mv -fT -- "$tmp" "$TDH_HAPROXY_CFG"
 }
 
 write_haproxy_unit() {
@@ -4670,9 +4696,9 @@ prepare_direct_kernel() (
   [[ $(df -Pk /boot | awk 'END {print $4}') -ge 307200 && $(df -Pk / | awk 'END {print $4}') -ge 1200000 ]] || return 1
   [[ ! -e $TDH_BBR_GUARD && ! -L $TDH_BBR_GUARD && ! -e $TDH_BBR_GUARD.confirming &&
      ! -e /etc/systemd/system/$TDH_BBR_UNIT && ! -L /etc/systemd/system/$TDH_BBR_UNIT ]] || return 1
-  tuning_is_active && grep -Eq '^[[:space:]]*set default="0"[[:space:]]*$' /boot/grub/grub.cfg || {
+  if ! tuning_is_active || ! grep -Eq '^[[:space:]]*set default="0"[[:space:]]*$' /boot/grub/grub.cfg; then
     warn "BBR/fq 或 GRUB 默认项不符合试启动要求。"; return 1;
-  }
+  fi
   env=$(grub-editenv list) || return 1
   if grep -Eq '^(next_entry|saved_entry)=.' <<<"$env"; then warn "已有 GRUB 启动选择，保留当前设置。"; return 0; fi
   boot_entry=$(grub_kernel_entry "$release") || return 1
@@ -4732,7 +4758,9 @@ install_direct() {
   while (( $# )); do
     case $1 in
       --public-ip)
-        [[ $# -ge 2 && -z $public_ip ]] && validate_public_ipv4 "$2" || die "请指定一个有效的公网 IPv4。"
+        if [[ $# -lt 2 || -n $public_ip ]] || ! validate_public_ipv4 "$2"; then
+          die "请指定一个有效的公网 IPv4。"
+        fi
         public_ip=$2
         shift 2 ;;
       --stock-kernel) stock_kernel=1; shift ;;
@@ -4802,8 +4830,9 @@ finish_direct_install() {
   link=$(wait_for_direct_ready) || die "单机 Telemt 在 60 秒内未就绪。"
   LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || \
     die "单机链接校验失败。"
-  telemt_listener_is_owned 0.0.0.0 "$PORT_A" && telemt_api_is_owned || \
+  if ! telemt_listener_is_owned 0.0.0.0 "$PORT_A" || ! telemt_api_is_owned; then
     die "单机服务监听范围或进程归属异常。"
+  fi
   verify_front_tls 127.0.0.1 "$PORT_A" "$TDH_DOMAIN_A" || die "单机普通 TLS 回落验证失败。"
   open_firewall_direct
   save_state
@@ -5066,6 +5095,9 @@ register_response() {
     B2_MAX_CONNECTIONS=$max_connections
     ENROLL_TOKEN_B2=$(rand_hex 32)
   fi
+  # Save the continuation point together with the last receipt. SSH may
+  # disconnect before complete_entry has a chance to run.
+  if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then INSTALL_PHASE=activating; fi
   save_state
   if [[ $role == backend1 ]]; then ok "后端 A 已配对。"; else ok "后端 B 已配对。"; fi
   if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
@@ -5098,9 +5130,10 @@ haproxy_all_telemt_up() {
   printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
     awk -F, '
       ($1=="telemt_a" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
-        seen++; if ($18 ~ /^UP/) up++
+        if (++seen[$1,$2] == 1 && $18 == "UP") up++
+        count++
       }
-      END { exit !(seen == 4 && up == 4) }
+      END { exit !(count == 4 && up == 4) }
     '
 }
 
@@ -5118,7 +5151,7 @@ complete_entry() {
   load_state || die "状态缺失。"
   [[ $TDH_ROLE == entry && $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]] || die "两个后端尚未全部注册。"
   require_current_state
-  if [[ $INSTALL_PHASE != ready ]]; then INSTALL_PHASE=activating; save_state; fi
+  if [[ $INSTALL_PHASE == pairing ]]; then INSTALL_PHASE=activating; save_state; fi
   for capacity in "$ENTRY_MAX_CONNECTIONS" "$B1_MAX_CONNECTIONS" "$B2_MAX_CONNECTIONS"; do
     validate_connection_limit "$capacity" || die "集群容量参数缺失或无效，请重新录入两个后端回执。"
   done
@@ -5148,6 +5181,7 @@ complete_entry() {
   systemctl is-active --quiet telemt-dual-hop-haproxy.service || die "HAProxy 未成功启动。"
   wait_haproxy_backends || die "HAProxy 未将四条逻辑主备路径全部判定为 UP。"
   tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" || die "入口 TCP $PORT_A 未能仅在 IPv4 地址监听。"
+  entry_capacity || die "入口暂时无法接收新连接，请检查 a status。"
   INSTALL_PHASE=ready
   save_state
   ok "三机集群启用成功。"
@@ -5164,7 +5198,7 @@ show_links() {
     return
   fi
   [[ $TDH_ROLE == entry ]] || die "连接链接只在入口显示。"
-  [[ -n $LINK_A && -n $LINK_B ]] || die "两个后端尚未完成配对。"
+  [[ $INSTALL_PHASE == ready && -n $LINK_A && -n $LINK_B ]] || die "入口尚未启用，请先完成配对和安装。"
   if state_is_current; then
     title "线路 A（${TDH_DOMAIN_A}，入口 $PORT_A，主 VPS1 / 备 VPS2）"
   else
@@ -5179,6 +5213,52 @@ show_links() {
   printf '%s\n' "$LINK_B"
 }
 
+entry_capacity() {
+  local failed=0
+  printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null |
+    awk -F, '
+      $1=="mtp_tls" && $2=="FRONTEND" {
+        seen++
+        used=$5
+        limit=$7
+        state=$18
+      }
+      $1=="tls_fallback_unknown" && $2=="apple_unknown" {
+        fallback=$5
+        cap=$7
+      }
+      $2=="BACKEND" && ($1=="telemt_a" || $1=="telemt_b" || $1=="tls_fallback_unknown") {
+        if (++rows[$1]==1 && $5 ~ /^[0-9]+$/) { routed+=$5; valid++ }
+        else invalid=1
+      }
+      END {
+        if (seen!=1 || used !~ /^[0-9]+$/ || limit !~ /^[1-9][0-9]*$/ || state!="OPEN") {
+          print "  入口连接    监听状态异常或未核实"
+          exit 1
+        }
+        full=(used+0 >= limit+0)
+        printf "  入口连接    %d/%d%s\n",used,limit,full ? " 已满" : (used*10>=limit*9 ? " 接近上限" : "")
+        if (fallback ~ /^[0-9]+$/) {
+          printf "  默认回落    %d/%s\n",fallback,cap ~ /^[1-9][0-9]*$/ ? cap : "未设上限"
+        }
+        if (!invalid && valid==3 && used+0>routed)
+          printf "  未分流估计  %d\n",used-routed
+        exit full
+      }' || failed=1
+  timeout 2 ss -H -lnt "sport = :$PORT_A" 2>/dev/null |
+    awk '
+      END {
+        if (NR!=1 || $1!="LISTEN" || $2 !~ /^[0-9]+$/ || $3 !~ /^[1-9][0-9]*$/) {
+          print "  监听队列    无法核实"
+          exit 1
+        }
+        full=($2+0 >= $3+0)
+        printf "  监听队列    %d/%d%s\n",$2,$3,full ? " 已满" : ""
+        exit full
+      }' || failed=1
+  return "$failed"
+}
+
 status_entry() {
   local unit maxconn
   if maxconn=$(configured_cluster_connection_limit 2>/dev/null); then
@@ -5188,10 +5268,14 @@ status_entry() {
   for unit in wg-quick@tdh1.service wg-quick@tdh2.service telemt-dual-hop-haproxy.service; do
     if systemctl is-active --quiet "$unit"; then ok "$unit 正常"; else warn "$unit 异常"; fi
   done
+  entry_capacity || warn "入口可能无法接收新连接。"
   printf '\nHAProxy 后端：\n'
   if [[ -S /run/telemt-dual-hop/haproxy.sock ]] && command -v socat >/dev/null; then
     if printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
-       awk -F, 'NR==1 || $1=="telemt_a" || $1=="telemt_b" || $1=="telemt_health" {print $1, $2, $18}'; then
+       awk -F, '$1=="telemt_a" || $1=="telemt_b" || $1=="telemt_health" || $1=="tls_fallback_unknown" {
+         print $1, $2, $18, "当前连接", $5, "排队", $3
+         seen++
+       } END {exit !seen}'; then
       return
     fi
   fi
@@ -5259,6 +5343,7 @@ diagnose() {
     if health_agent_is_up 10.77.1.2 "$TDH_AGENT_PORT"; then ok "VPS1 双线路 Telemt 就绪"; else warn "VPS1 Telemt 未就绪"; ((failures+=1)); fi
     if health_agent_is_up 10.77.2.2 "$TDH_AGENT_PORT"; then ok "VPS2 双线路 Telemt 就绪"; else warn "VPS2 Telemt 未就绪"; ((failures+=1)); fi
     if haproxy_all_telemt_up; then ok "HAProxy 四条逻辑主备路径"; else warn "HAProxy 主备路径状态"; ((failures+=1)); fi
+    if ! entry_capacity; then warn "入口无法确认有可用连接名额"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "双 SNI 公网端口 $PORT_A 只监听 IPv4"; else warn "入口端口 $PORT_A 的监听范围异常"; ((failures+=1)); fi
   elif [[ $TDH_ROLE == direct ]]; then
     local link="" readiness_budget=5
@@ -5389,13 +5474,15 @@ def summary(report):
     out, retries = stats.get('Tcp.OutSegs'), stats.get('Tcp.RetransSegs')
     if out and retries is not None:
         print(f'  全机 TCP 发出 {out} 段，重传 {retries} 段')
-    if report.get('role') == 'direct':
-        syn = stats.get('TcpExt.TCPSynRetrans')
-        overflows = stats.get('TcpExt.ListenOverflows')
-        if syn:
-            print(f'  全机 TCP 建连重传 {syn} 次')
-        if overflows:
-            print(f'  全机 TCP 监听等待队列溢出 {overflows} 次')
+    syn = stats.get('TcpExt.TCPSynRetrans')
+    overflows = stats.get('TcpExt.ListenOverflows')
+    drops = stats.get('TcpExt.ListenDrops')
+    if syn:
+        print(f'  全机 TCP 建连重传 {syn} 次')
+    if overflows:
+        print(f'  全机 TCP 监听等待队列溢出 {overflows} 次')
+    if drops:
+        print(f'  全机 TCP 监听丢包 {drops} 次')
     if stats.get('TcpExt.TCPMemoryPressures') or stats.get('Vm.oom_kill'):
         print('  检测到内存压力，请先检查可用内存。')
 
@@ -5751,8 +5838,8 @@ def haproxy():
         return [{k: r[k] for k in ("pxname", "svname", "status") if k in r} |
                 {k: integer(r.get(k, "")) for k in ("qcur", "qmax", "scur", "smax", "slim", "bin", "bout",
                  "econ", "eresp", "wretr", "wredis", "chkfail", "chkdown", "downtime", "qtime", "ctime", "rtime", "ttime")}
-                for r in rows if r.get("pxname") in ("mtp_tls", "telemt_a", "telemt_b", "telemt_health")
-                and r.get("svname") in ("FRONTEND", "BACKEND", "vps1", "vps2")
+                for r in rows if r.get("pxname") in ("mtp_tls", "telemt_a", "telemt_b", "telemt_health", "tls_fallback_unknown")
+                and r.get("svname") in ("FRONTEND", "BACKEND", "vps1", "vps2", "apple_unknown", "apple_a", "apple_b")
                 and re.fullmatch(r"[A-Z0-9 /()+_-]{1,40}|DOWN \(agent\)", r.get("status", ""))]
     except (OSError, ValueError, UnicodeError):
         return None
@@ -5936,7 +6023,9 @@ remove_direct_service() {
 continue_install() {
   load_state || die "缺少已保存的安装记录。"
   require_current_state
-  validate_hex32 "$SECRET_A" && validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "原身份不完整，已停止。"
+  if ! validate_hex32 "$SECRET_A" || ! validate_public_ipv4 "$ENTRY_PUBLIC_IP"; then
+    die "原身份不完整，已停止。"
+  fi
   case $TDH_ROLE:$INSTALL_PHASE in
     direct:installing)
       [[ $API_TOKEN =~ ^[0-9a-f]{64}$ ]] || die "缺少原管理凭据。"
@@ -6039,7 +6128,9 @@ retain_services() {
   case $TDH_ROLE in
     direct) diagnose --wait-direct ;;
     backend*) recover_backend ;;
-    entry) wait_haproxy_backends && diagnose || die "入口尚未就绪。请先恢复两台后端，再重试。" ;;
+    entry)
+      wait_haproxy_backends || die "入口尚未就绪。请先恢复两台后端，再重试。"
+      diagnose ;;
   esac
   if [[ $KEEP_WATCH == 1 ]]; then systemctl enable --now "$TDH_WATCH.timer"; fi
   if [[ $KEEP_MONITOR == 1 ]]; then monitor_command start; fi
@@ -6110,6 +6201,8 @@ monitor_command() {
   python3 -I - "$1" "${TDH_ROLE:-}" <<'TDH_MONITOR_PY'
 """Built-in Telemt monitoring. All remote delivery is opt-in."""
 from contextlib import contextmanager
+import csv
+import http.client
 import datetime as dt
 import fcntl
 import getpass
@@ -6319,7 +6412,7 @@ def bot_api(token, method, data, timeout=7):
     except urllib.error.HTTPError as error:
         error.close()
         raise BotAPIError(error.code) from None
-    except (ValueError, OSError):
+    except (ValueError, OSError, http.client.HTTPException):
         raise BotAPIError(0) from None
     if not isinstance(packet,dict) or packet.get('ok') is not True or 'result' not in packet:
         raise BotAPIError(0)
@@ -6471,7 +6564,9 @@ def enqueue(db, key, text):
     queue = db.setdefault('pending', {})
     if key not in queue:
         if len(queue) >= 32:
-            queue.pop(next(iter(queue)))
+            # Login bursts must not evict an outstanding service alert.
+            oldest = next((name for name in queue if not name.startswith('state')), next(iter(queue)))
+            queue.pop(oldest)
             db['dropped'] = db.get('dropped', 0) + 1
         queue[key] = dict(text=text, tries=0, retry=0)
 
@@ -6490,6 +6585,66 @@ def scheduled(cfg, db, now):
             del values[old]
 
 
+ENTRY_HIGH = '入口连接已使用至少 90%'
+ENTRY_FULL = '入口连接已满，新连接可能超时'
+
+
+def entry_health(rows):
+    routes = {}
+    totals = {}
+    frontend = None
+    for row in csv.DictReader(rows):
+        name, server = row.get('pxname'), row.get('svname')
+        if server == 'BACKEND' and name in ('telemt_a', 'telemt_b', 'tls_fallback_unknown'):
+            value = row.get('scur') or ''
+            totals[name] = int(value) if name not in totals and re.fullmatch('[0-9]{1,9}', value) else None
+        if (name, server) == ('mtp_tls', 'FRONTEND'):
+            if frontend is not None:
+                return '入口状态未核实'
+            frontend = row
+        if name in ('telemt_a', 'telemt_b') and server in ('vps1', 'vps2'):
+            if (name, server) in routes:
+                return '后端状态未核实'
+            routes[name,server] = row.get('status') == 'UP'
+    if not frontend or not all((frontend.get(k) or '').isdigit() for k in ('scur','slim')):
+        return '入口状态未核实'
+    used, limit = int(frontend['scur']), int(frontend['slim'])
+    if limit <= 0 or frontend.get('status') != 'OPEN':
+        return '入口监听异常'
+    missing = [name for key,name in [('vps1','A'),('vps2','B')]
+               if not all(routes.get((route,key)) for route in ('telemt_a','telemt_b'))]
+    issue = ''
+    if len(routes) != 4:
+        issue = '后端状态未核实'
+    elif missing:
+        issue = '后端 '+ '、'.join(missing) + ' 异常或维护中' + ('，另一台仍可接流' if len(missing)==1 else '')
+    if issue and used < limit:
+        return issue
+    if used * 10 >= limit * 9:
+        level = ENTRY_FULL if used >= limit else ENTRY_HIGH
+        detail = f'入口 {used}/{limit}'
+        if len(totals) == 3 and None not in totals.values():
+            detail += (f"  A {totals['telemt_a']}  B {totals['telemt_b']}"
+                       f"  默认回落 {totals['tls_fallback_unknown']}")
+            # HAProxy samples the rows sequentially. Avoid a negative estimate.
+            if used >= sum(totals.values()):
+                detail += f'  未分流约 {used - sum(totals.values())}'
+        return level + '\n' + detail + ('\n' + issue if issue else '')
+    return ''
+
+
+def listener_health(port):
+    rows = run('ss', '-H', '-lnt', f'sport = :{port}').splitlines()
+    if len(rows) != 1:
+        return '代理监听异常'
+    fields = rows[0].split()
+    if len(fields) < 4 or fields[0] != 'LISTEN' or not all(v.isdigit() for v in fields[1:3]):
+        return '代理监听未核实'
+    if int(fields[1]) >= int(fields[2]):
+        return '代理监听队列已满，新连接可能超时'
+    return ''
+
+
 def health(role):
     if role == 'entry':
         if not active('telemt-dual-hop-haproxy.service'):
@@ -6499,35 +6654,43 @@ def health(role):
             sock.connect('/run/telemt-dual-hop/haproxy.sock')
             sock.sendall(b'show stat\n')
             sock.shutdown(socket.SHUT_WR)
-            rows = sock.makefile('rb').read(262144).decode().splitlines()
-        routes = {}
-        for row in rows:
-            f = row.split(',')
-            if len(f)>17 and f[0] in ('telemt_a','telemt_b') and f[1] in ('vps1','vps2'):
-                routes[f[0],f[1]] = f[17].startswith('UP')
-        if len(routes)!=4:
-            return '后端状态未核实'
-        missing = [name for key,name in [('vps1','A'),('vps2','B')]
-                   if not all(routes[route,key] for route in ('telemt_a','telemt_b'))]
-        if missing:
-            return '后端 '+ '、'.join(missing) + ' 异常或维护中' + ('，另一台仍可接流' if len(missing)==1 else '')
-        return ''
+            deadline = time.monotonic() + 2
+            data = bytearray()
+            while len(data) < 262144:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return '入口状态未核实'
+                sock.settimeout(remaining)
+                block = sock.recv(8192)
+                if not block:
+                    return entry_health(data.decode().lstrip('# ').splitlines()) or listener_health(443)
+                data.extend(block)
+            return '入口状态未核实'
     unit = 'telemt-dual-hop-direct' if role=='direct' else 'telemt-dual-hop-telemt'
     if not active(unit+'.service'):
         return '代理服务未运行'
     if role != 'direct' and not active('telemt-dual-hop-health-agent.service'):
         return '后端健康检查未运行'
-    return ''
+    return listener_health(443 if role == 'direct' else 24431)
 
 
 def observe(cfg, db, verdict, now):
-    if db.get('last') != verdict:
-        db.update(last=verdict, count=1)
+    # Varying counts and alternating high/full samples are one pressure event.
+    level = verdict.partition('\n')[0]
+    group = ENTRY_HIGH if level == ENTRY_FULL else level
+    if db.get('last') != group:
+        db.update(last=group, count=1)
     else:
         db['count'] += 1
-    if db['count'] < 2 or db.get('reported','') == verdict:
+    prior = db.get('reported','')
+    if db['count'] < 2 or prior == level or (prior == ENTRY_FULL and level == ENTRY_HIGH):
         return
-    db['reported'] = verdict
+    db['reported'] = level
+    # Once a new verdict is confirmed, delayed retries of the old verdict
+    # would report an outage after recovery, or vice versa.
+    for key in list(db.get('pending', {})):
+        if key.startswith('state'):
+            del db['pending'][key]
     if cfg['health']:
         enqueue(db,'state'+str(now),cfg['name'] + '\n' + (verdict or '服务检查已恢复正常') + '。')
 
@@ -6574,7 +6737,7 @@ def tick(cfg, db):
     save(DB,db)
     ready = [key for key, job in queue.items() if job['retry'] <= now]
     # A delayed report must not hold up an alert or a recovery message.
-    ready.sort(key=lambda key: not key.startswith(('state','login.')))
+    ready.sort(key=lambda key: (not key.startswith('state'), not key.startswith('login.')))
     for key in ready[:3]:
         job = queue[key]
         if job.get('sending'):
@@ -7142,6 +7305,7 @@ menu_fresh() {
 
 panel_entry_health() {
   local summary
+  entry_capacity || :
   if [[ -S /run/telemt-dual-hop/haproxy.sock ]] &&
       summary=$(printf 'show stat\n' | timeout 2 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null |
         awk -F, '
@@ -7322,7 +7486,7 @@ self_test() {
   PORT_A=$TDH_PUBLIC_PORT PORT_B=$TDH_PUBLIC_PORT
   [[ $INSTALLED_VERSION != "$TDH_VERSION" ]] || die "版本兼容性测试样本无效。"
   state_is_current || die "旧管理器版本的配置兼容性测试失败。"
-  ( TDH_ROLE=direct PORT_B=; state_is_current ) || die "单机配置兼容性测试失败。"
+  TDH_ROLE=direct PORT_B='' state_is_current || die "单机配置兼容性测试失败。"
   CONFIG_SCHEMA=4
   if state_is_current; then die "不兼容配置架构被错误接受。"; fi
   port_is_free_udp() { [[ $1 == 51823 ]]; }
@@ -7405,7 +7569,9 @@ main() {
   case ${1:-} in
     ""|menu|panel|monitor)
       if [[ ${1:-} != monitor || $# == 1 ]]; then
-        [[ -t 1 && -t 2 ]] && { : </dev/tty; } 2>/dev/null || die "请使用交互式 SSH 终端打开面板。"
+        if [[ ! -t 1 || ! -t 2 ]] || ! { : </dev/tty; } 2>/dev/null; then
+          die "请使用交互式 SSH 终端打开面板。"
+        fi
       fi ;;
   esac
   ensure_bootstrap_tools
@@ -7468,7 +7634,7 @@ main() {
     recover) recover_backend "${@:2}" ;;
     watchdog)
       (( $# == 2 )) || die "用法：a watchdog on|off"
-      load_state && [[ $TDH_ROLE == direct ]] || die "仅适用于单机直连。"
+      if ! load_state || [[ $TDH_ROLE != direct ]]; then die "仅适用于单机直连。"; fi
       require_current_state
       case $2 in
         on) enable_direct_watch; ok "已启用单机无响应自动恢复。" ;;
