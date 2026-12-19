@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.5"
+readonly TDH_VERSION="2.2.6"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -572,7 +572,7 @@ manager_transaction() {
   assert_manager_paths
   trusted_local_directory "$TDH_BASE" || die "配置目录异常。"
   python3 -I - "$1" "$TDH_MANAGER" "$TDH_BASE" "$TDH_VERSION" "${2:-}" <<'TDH_UPDATE_PY'
-"""Signed manager-only updates. Run under the manager lock."""
+"""Signed updates and their installed validation. Run under the manager lock."""
 import base64
 import hashlib
 import json
@@ -748,7 +748,7 @@ def main(action, manager, root, running, expected=''):
         if target == running:
             print('已是最新稳定版 v'+running+'。')
             return 0
-        print(f'管理器与内置监控  v{running} → v{target}\n代理、内核和配置保持原样，现有连接继续使用。')
+        print(f'管理器与内置监控  v{running} → v{target}\n入口如需升级连接保护，将校验配置并平滑重载。')
         if action=='check':
             print('v'+target+' '+sha)
             return 0
@@ -793,6 +793,13 @@ def main(action, manager, root, running, expected=''):
 if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3]),*sys.argv[4:]))
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b'').decode('utf-8', 'replace').splitlines()
+        for line in detail:
+            if line.startswith('入口维护失败：'):
+                print(line, file=sys.stderr)
+        print('未能完成更新；请用 a status 查看当前状态。', file=sys.stderr)
+        sys.exit(1)
     except Exception:
         print('未能检查或切换版本。请核对网络、时钟、磁盘和签名。代理未重启。',file=sys.stderr)
         sys.exit(1)
@@ -2564,6 +2571,8 @@ TDH_CORE_UPGRADE_PY
 
 backend_maintenance() {
   local action=$1 value=$2
+  local limit dns
+  local -a arguments=()
   load_state || die "未安装节点。"
   require_current_state
   [[ $TDH_ROLE == entry ]] || die "此命令只能在入口运行。"
@@ -2572,13 +2581,27 @@ backend_maintenance() {
     health-refresh|health-rollback)
       trusted_local_directory "$(dirname "$TDH_HAPROXY_CFG")" || die "入口配置目录权限异常。"
       value=$TDH_HAPROXY_CFG ;;
+    upgrade-protection)
+      [[ $TDH_HAPROXY_CFG == "$TDH_BASE/haproxy.cfg" && $PORT_A == "$TDH_PUBLIC_PORT" ]] || \
+        die "入口配置路径或端口与安装模板不符。"
+      if ! trusted_local_directory "$TDH_BASE" || ! trusted_local_file "$TDH_HAPROXY_CFG"; then
+        die "入口配置权限异常。"
+      fi
+      limit=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+      dns=$(awk '$1=="nameserver" && $2=="local" && $3 ~ /:53$/ {sub(/:53$/,"",$3); print $3}' "$TDH_HAPROXY_CFG")
+      validate_ipv4 "$dns" || die "入口 DNS 配置与安装模板不符。"
+      value=$TDH_HAPROXY_CFG
+      arguments=("$TDH_MANAGER" "$TDH_BASE/manager-update/journal" "$limit" "$dns")
+      exec 3< <(render_haproxy_config "$limit" "$dns") ;;
     *) die "入口维护操作无效。" ;;
   esac
-  python3 - "$action" "$value" <<'TDH_ENTRY_MAINTENANCE_PY'
+  python3 -I - "$action" "$value" "${arguments[@]}" <<'TDH_ENTRY_MAINTENANCE_PY'
 # BEGIN GENERATED ENTRY MAINTENANCE
 """Fixed HAProxy runtime operations; no shell, untrusted commands or peer logins."""
 import csv
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -2772,9 +2795,122 @@ def publish(path, content, info, *, validate=False):
             temp.unlink(missing_ok=True)
 
 
-def reload_entry():
+def reload_entry(timeout=12):
     subprocess.run(('/usr/bin/systemctl', 'reload', 'telemt-dual-hop-haproxy.service'), check=True,
-                   timeout=12, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   timeout=timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def confirm_upgrade(manager, journal):
+    """The legacy updater validates both the staged and installed manager."""
+    def read(path):
+        return checked_config(path)[0]
+
+    tx = json.loads(read(journal))
+    old, installed = read(journal.with_name('before')), read(manager)
+    if (hashlib.sha256(old).hexdigest(), hashlib.sha256(installed).hexdigest()) != (tx['old'], tx['new']):
+        raise MaintenanceError('管理器事务摘要不一致')
+
+    def version(data):
+        match = re.search(rb'^readonly TDH_VERSION="(2\.[0-9]+\.[0-9]+)"$', data, re.M)
+        return tuple(map(int, match[1].split(b'.')))
+
+    return version(installed) > version(old)
+
+
+# SHA-256 of the stock v2.2.4 config after normalizing capacity and resolver.
+LEGACY_ENTRY = 'd22460099a35111486c8810fa63856ea13522f820bc581031b0f86f9ad292275'
+
+
+def legacy_entry_matches(data, limit, dns):
+    normalized = data.replace(f'    maxconn {limit}\n'.encode(), b'    maxconn 1000\n')
+    normalized = normalized.replace(f'    nameserver local {dns}:53\n'.encode(),
+                                    b'    nameserver local 0.0.0.0:53\n')
+    return hashlib.sha256(normalized).hexdigest() == LEGACY_ENTRY
+
+
+def protection_state(request, limit):
+    rows = {}
+    for row in csv.DictReader(io.StringIO(request('show stat').lstrip('# '))):
+        key = row.get('pxname'), row.get('svname')
+        if key in rows:
+            raise MaintenanceError('HAProxy 返回重复的运行状态')
+        rows[key] = row
+    frontend = rows.get(('mtp_tls', 'FRONTEND'), {})
+    fallback = rows.get(('tls_fallback_unknown', 'apple_unknown'), {})
+    cap = fallback.get('slim')
+    guarded = ('tdh_hello', 'BACKEND') in rows
+    if (frontend.get('status') != 'OPEN' or frontend.get('slim') != str(limit)
+            or (guarded and cap != str(limit // 16)) or (not guarded and cap not in ('', '0'))):
+        raise MaintenanceError('无法确认入口监听或回落容量')
+    statuses = {(backend, 'vps'+index): (
+        rows.get((backend, 'vps'+index), {}).get('status'),
+        rows.get((backend, 'vps'+index), {}).get('check_status'))
+        for backend in (*TELEMT_ROUTES, 'telemt_health') for index in ('1', '2')}
+    if any(not state for state, _ in statuses.values()):
+        raise MaintenanceError('无法确认两条线路的主备状态')
+    return guarded, runtime_ready(statuses, True)
+
+
+def wait_protection(request, limit, guarded, *, ready):
+    # The legacy manager allows 45 seconds for its installed validation,
+    # including time to restore the old file and reload if this check fails.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            running, healthy = protection_state(request, limit)
+            if running == guarded and (healthy or not ready):
+                return
+        except (OSError, MaintenanceError):
+            pass
+        time.sleep(.2)
+    raise MaintenanceError('未能确认入口保护和主备状态')
+
+
+def reload_protection():
+    # Only the shipped validation + SIGUSR2 reload is safe for existing TCP.
+    commands = subprocess.check_output(
+        ('/usr/bin/systemctl', 'show', '--property=ExecReload', '--value',
+         'telemt-dual-hop-haproxy.service'), timeout=2, text=True)
+    if re.findall(r'\{ path=(.*?) ; argv\[\]=(.*?) ;', commands) != [
+        ('/usr/sbin/haproxy', '/usr/sbin/haproxy -c -f /etc/telemt-dual-hop/haproxy.cfg'),
+        ('/bin/kill', '/bin/kill -USR2 $MAINPID'),
+    ]:
+        raise MaintenanceError('入口服务重载方式与安装模板不符')
+    reload_entry(timeout=4)
+
+
+def migrate_protection(path, target, limit, dns, request=exchange, reload=reload_protection):
+    current, info = checked_config(path)
+    previous = path.with_name(path.name + '.protection-previous')
+    live_guarded, healthy = protection_state(request, limit)
+    if current == target and live_guarded:
+        return
+    # Keep a durable snapshot before publishing. If a prior update was killed
+    # between writing and reloading, use the same original to resume safely.
+    snapshot = checked_config(previous)[0] if previous.exists() or previous.is_symlink() else current
+    if not legacy_entry_matches(snapshot, limit, dns) or current not in (snapshot, target):
+        raise MaintenanceError('入口配置与已发布模板不符，已保留现有配置')
+    if live_guarded or not healthy:
+        raise MaintenanceError('入口运行状态不适合重载；请先结束后端维护并确认两条线路正常')
+    if snapshot == current and not previous.exists():
+        publish(previous, snapshot, info)
+    attempted_reload = False
+    try:
+        if current != target:
+            publish(path, target, info, validate=True)
+        attempted_reload = True
+        reload()
+        wait_protection(request, limit, True, ready=True)
+    except (Exception, KeyboardInterrupt):
+        try:
+            if checked_config(path)[0] != snapshot:
+                publish(path, snapshot, info)
+            if attempted_reload:
+                reload()
+                wait_protection(request, limit, False, ready=False)
+        except (Exception, KeyboardInterrupt):
+            raise MaintenanceError('未能确认自动恢复，已保留旧配置备份；请运行 a status 核查') from None
+        raise MaintenanceError('入口保护未通过检查，已恢复旧配置与运行状态') from None
 
 
 def wait_runtime(request, tracked, *, require_ready):
@@ -2836,6 +2972,15 @@ def migrate_health(path, rollback, request=exchange, reload=reload_entry):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 7 and sys.argv[1] == 'upgrade-protection':
+            _, _, value, manager, journal, limit, dns = sys.argv
+            if confirm_upgrade(Path(manager), Path(journal)):
+                with os.fdopen(3, 'rb') as source:
+                    target = source.read(1048577)
+                if not 0 < len(target) <= 1048576:
+                    raise MaintenanceError('入口候选配置长度异常')
+                migrate_protection(Path(value), target, int(limit), dns)
+            raise SystemExit(0)
         if len(sys.argv) != 3:
             raise ValueError('exact arguments required')
         action, value = sys.argv[1:]
@@ -4175,19 +4320,15 @@ telemt_binary_is_expected() {
   if [[ ${1:-} == --print-version ]]; then printf '%s\n' "$version"; fi
 }
 
-write_haproxy_config() {
-  local maxconn dns tmp fallback_limit pending_limit source_limit pressure
-  maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+render_haproxy_config() {
+  local maxconn=$1 dns=$2 fallback_limit pending_limit source_limit pressure
   # Limit unfinished handshakes separately from established sessions behind NAT.
   # The broader per-source cap applies only under global pressure.
   fallback_limit=$((maxconn / 16))
   pending_limit=$((maxconn / 16))
   source_limit=$((maxconn / 4))
   pressure=$((maxconn * 3 / 4))
-  dns=$(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null) || dns=''
-  validate_ipv4 "${dns:-}" 2>/dev/null || dns="1.1.1.1"
-  tmp=$(mktemp "${TDH_BASE}/haproxy.cfg.XXXXXX")
-  cat >"$tmp" <<EOF
+  cat <<EOF
 global
     log stdout format raw local0 warning
     zero-warning
@@ -4263,6 +4404,15 @@ backend tls_fallback_unknown
 backend tdh_hello
     stick-table type ip size 64k expire 30s store conn_cur
 EOF
+}
+
+write_haproxy_config() {
+  local maxconn dns tmp
+  maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+  dns=$(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null) || dns=''
+  validate_ipv4 "${dns:-}" 2>/dev/null || dns="1.1.1.1"
+  tmp=$(mktemp "${TDH_BASE}/haproxy.cfg.XXXXXX")
+  render_haproxy_config "$maxconn" "$dns" >"$tmp"
   chmod 0640 "$tmp"
   chown root:haproxy "$tmp"
   if ! haproxy -c -f "$tmp"; then
@@ -5227,6 +5377,7 @@ entry_capacity() {
         fallback=$5
         cap=$7
       }
+      $1=="tdh_hello" && $2=="BACKEND" { parser++ }
       $2=="BACKEND" && ($1=="telemt_a" || $1=="telemt_b" || $1=="tls_fallback_unknown") {
         if (++rows[$1]==1 && $5 ~ /^[0-9]+$/) { routed+=$5; valid++ }
         else invalid=1
@@ -5240,6 +5391,7 @@ entry_capacity() {
         printf "  入口连接    %d/%d%s\n",used,limit,full ? " 已满" : (used*10>=limit*9 ? " 接近上限" : "")
         if (fallback ~ /^[0-9]+$/) {
           printf "  默认回落    %d/%s\n",fallback,cap ~ /^[1-9][0-9]*$/ ? cap : "未设上限"
+          printf "  连接保护    %s\n",parser==1 && cap ~ /^[1-9][0-9]*$/ ? "已启用" : "未核实"
         }
         if (!invalid && valid==3 && used+0>routed)
           printf "  未分流估计  %d\n",used-routed
@@ -7533,6 +7685,12 @@ main() {
     load_state || die "找不到本机配置。"
     require_current_state
     [[ $INSTALL_PHASE == ready ]] || die "本机安装未完成。"
+    # Signed v2.2.4/v2.2.5 managers call this again after replacing the file.
+    # The staging path is read-only; only the installed update can migrate.
+    if [[ $TDH_ROLE == entry && ${BASH_SOURCE[0]} == "$TDH_MANAGER" &&
+          -f $TDH_BASE/manager-update/journal ]]; then
+      backend_maintenance upgrade-protection ''
+    fi
     return
   fi
   if [[ ${1:-} == --monitor-tick ]]; then monitor_command tick; return; fi
