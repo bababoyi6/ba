@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.0"
+readonly TDH_VERSION="2.5.1"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -105,7 +105,7 @@ on_error() {
 trap 'on_error $? $LINENO' ERR
 
 # Guard only unattended stages. Preserve ISIG and the user's complete tty mode.
-TDH_BUSY_TTY='' TDH_TTY_OWNER=''
+TDH_BUSY_TTY='' TDH_TTY_OWNER='' PANEL_TTY_ACTIVE=0
 busy_begin() {
   [[ -t 1 && -z $TDH_BUSY_TTY ]] || return 0
   TDH_BUSY_TTY=$(stty -g 2>/dev/null </dev/tty) || { TDH_BUSY_TTY=''; return 0; }
@@ -121,10 +121,18 @@ busy_end() {
   TDH_BUSY_TTY='' TDH_TTY_OWNER=''
 }
 
+restore_panel_tty() {
+  [[ -t 1 ]] || return 0
+  stty echo echonl icanon </dev/tty 2>/dev/null || true
+}
+
 on_exit() {
   local rc=$1
   trap - EXIT
   busy_end
+  if [[ ${PANEL_TTY_ACTIVE:-0} == 1 ]]; then
+    restore_panel_tty
+  fi
   if transaction_is_owned && declare -F rollback_transaction >/dev/null; then
     # Do not leave a half-installed node on explicit exit or handled signals.
     trap '' HUP INT TERM
@@ -237,7 +245,7 @@ usage() {
   a queue enable 180 200 --experimental --maintenance
                                             开发实验，尚未生产放行；数字仅示例，勿直接照抄
   a queue disable --maintenance              撤销本管理器创建的队列与启动钩子
-  sudo bash telemt-dual-hop.sh entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1]
+  sudo bash telemt-dual-hop.sh entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1] [--stock-kernel]
                                             初始化入口 VPS
   sudo bash telemt-dual-hop.sh direct [--public-ip IPv4] [--stock-kernel] [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT]
                                             单机新装默认准备 BBRv3，支持直接配置自有域名与本地 Nginx 伪装
@@ -912,7 +920,7 @@ assert_fresh_install_paths() {
 
 safe_remove_tree() {
   local target=$1
-  if [[ $target != /* || $target == / || ${target##*/} != telemt-dual-hop ]]; then
+  if [[ $target != /* || $target == / || ( ${target##*/} != telemt-dual-hop && $target != /var/www/telemt-decoy ) ]]; then
     warn "拒绝递归删除不安全路径：$target"
     return 1
   fi
@@ -949,6 +957,32 @@ rollback_transaction() {
     warn "单机防火墙规则尚未确认清理，已保留状态以便重试。"
     set -e
     return 1
+  fi
+  if [[ -f ${TDH_BASE}/decoy.managed ]]; then
+    rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf \
+      /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d 2>/dev/null || true
+    if [[ -f ${TDH_BASE}/decoy.disabled-default && ! -e /etc/nginx/sites-enabled/default && -f /etc/nginx/sites-available/default ]]; then
+      ln -sfT -- /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default || true
+    fi
+    safe_remove_tree /var/www/telemt-decoy
+    if command -v ufw >/dev/null 2>&1; then
+      ufw --force delete allow from 0.0.0.0/0 to any port 80 proto tcp comment 'telemt-dual-hop acme' >/dev/null 2>&1 || true
+    fi
+    if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+      systemctl reload nginx >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -f ${TDH_BASE}/swapfile.managed && -f /swapfile && ! -L /swapfile ]]; then
+    swapoff /swapfile >/dev/null 2>&1 || true
+    if [[ -f /etc/fstab ]]; then
+      local fstab_tmp
+      fstab_tmp=$(mktemp /etc/fstab.XXXXXX)
+      grep -Fvx '/swapfile none swap sw 0 0 # telemt-dual-hop' /etc/fstab >"$fstab_tmp" || true
+      chmod 0644 "$fstab_tmp"
+      mv -fT -- "$fstab_tmp" /etc/fstab
+    fi
+    rm -f -- /swapfile
   fi
   rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/sysctl.d/91-telemt-dual-hop-pmtu.conf /etc/modules-load.d/90-telemt-dual-hop.conf
   if declare -F restore_tuning >/dev/null; then restore_tuning; fi
@@ -1314,6 +1348,7 @@ select_public_ipv4() {
 prompt_secret() {
   local prompt=$1 answer
   read -r -s -p "$prompt: " answer </dev/tty || true
+  restore_panel_tty
   printf '\n' >/dev/tty
   printf '%s\n' "$answer"
 }
@@ -4470,7 +4505,6 @@ def render_nginx_decoy(domain, cert, key, listens, webroot, http_port=None):
         http_block = f'''
 server {{
     listen {int(http_port)};
-    listen [::]:{int(http_port)};
     server_name {domain};
     server_tokens off;
 
@@ -4523,7 +4557,6 @@ def render_nginx_acme_http(domain, webroot, http_port=80):
     return f'''# Managed by Telemt Dual-Hop (temporary ACME HTTP-01)
 server {{
     listen {int(http_port)};
-    listen [::]:{int(http_port)};
     server_name {domain};
     server_tokens off;
 
@@ -5235,7 +5268,7 @@ ufw_inbound_action() {
 }
 
 open_firewall_entry() {
-  local status
+  local status need_port_a=1
   status=$(read_ufw_status) || die "无法读取 UFW 状态，入口部署已停止。"
   [[ -n $status ]] || return 0
   if [[ $UFW_ADDED_A == 1 ]] && awk -v port="$PORT_A/tcp" '
@@ -5246,15 +5279,17 @@ open_firewall_entry() {
       die "无法清理本脚本旧版的 IPv6 TCP $PORT_A 放行规则。"
   fi
   case $(ufw_inbound_action "$status" "$PORT_A/tcp" "Anywhere") in
-    ALLOW) return 0 ;;
+    ALLOW) need_port_a=0 ;;
     '') ;;
     *) die "UFW 已为 TCP $PORT_A 配置其他入站动作，请先确认规则。" ;;
   esac
   # Preserve any existing source restriction. The listener is IPv4-only.
-  if [[ $(ufw_inbound_action "$status" "$PORT_A/tcp") == ALLOW ]]; then return 0; fi
-  ufw allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop A' >/dev/null
-  UFW_ADDED_A=1
-  save_state
+  if (( need_port_a )) && [[ $(ufw_inbound_action "$status" "$PORT_A/tcp") == ALLOW ]]; then need_port_a=0; fi
+  if (( need_port_a )); then
+    ufw allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop A' >/dev/null
+    UFW_ADDED_A=1
+    save_state
+  fi
   local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
   local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
   local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
@@ -6165,7 +6200,9 @@ manage_decoy() {
         printf '托管记录：%s\n' "$(<"${TDH_BASE}/decoy.managed")"
       fi ;;
     remove)
-      rm -f -- "$site_en" "$site_avail" "${TDH_BASE}/decoy.managed"
+      rm -f -- "$site_en" "$site_avail" "${TDH_BASE}/decoy.managed" \
+        /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
+      rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d 2>/dev/null || true
       if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
         ln -sfT -- "$default_avail" "$default_en" || true
       fi
@@ -6177,6 +6214,7 @@ manage_decoy() {
       if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
         systemctl reload nginx >/dev/null 2>&1 || true
       fi
+      systemctl daemon-reload >/dev/null 2>&1 || true
       ok "已移除托管的本地 Nginx 伪装站。" ;;
     setup)
       shift || true
@@ -6194,29 +6232,40 @@ manage_decoy() {
       domain=$(stealth_python sanitize-domain "$domain") || die "域名格式无效。"
       if [[ ! $port =~ ^[0-9]+$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )); then die "伪装端口需为 1024-65535。"; fi
       case $acme_mode in cf-dns|http01) ;; *) die "--acme 仅支持 http01 或 cf-dns。"; ;; esac
-      if ! command -v nginx >/dev/null 2>&1; then
-        info "正在安装轻量 Nginx（nginx-light）……"
+      if ! command -v nginx >/dev/null 2>&1 || ! command -v crontab >/dev/null 2>&1; then
+        info "正在安装轻量 Nginx 与 cron 续期依赖……"
         apt_get_with_lock_wait update -qq
-        apt_get_with_lock_wait install -y --no-install-recommends nginx-light || \
-          apt_get_with_lock_wait install -y --no-install-recommends nginx
+        apt_get_with_lock_wait install -y --no-install-recommends nginx-light cron || \
+          apt_get_with_lock_wait install -y --no-install-recommends nginx cron
       fi
       install -d -m 0755 "$webroot" "$webroot/.well-known/acme-challenge" /etc/nginx/sites-available /etc/nginx/sites-enabled
       install -d -m 0700 "$cert_dir"
       stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
         --key "${cert_dir}/privkey.pem" --listen "127.0.0.1:${port}" --webroot "$webroot" --html >"${webroot}/index.html"
       chmod 0644 "${webroot}/index.html"
+      local has_wg1=0 has_wg2=0
       listen_args=(--listen "127.0.0.1:${port}")
       if [[ $TDH_ROLE == entry ]]; then
-        listen_args+=(--listen "10.77.1.1:${port}" --listen "10.77.2.1:${port}")
+        if ip -4 addr show dev tdh1 2>/dev/null | grep -Fq '10.77.1.1/'; then
+          listen_args+=(--listen "10.77.1.1:${port}")
+          has_wg1=1
+        fi
+        if ip -4 addr show dev tdh2 2>/dev/null | grep -Fq '10.77.2.1/'; then
+          listen_args+=(--listen "10.77.2.1:${port}")
+          has_wg2=1
+        fi
       fi
       local -a extra_http=()
       if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
       if [[ ! -x /root/.acme.sh/acme.sh ]]; then
         info "正在安装 acme.sh 证书工具……"
-        local acme_email_arg=()
-        if [[ -n $email ]]; then acme_email_arg=(-s "email=$email"); fi
-        curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s "${acme_email_arg[@]}" >/dev/null
+        if [[ -n $email ]]; then
+          curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s -- "email=$email" >/dev/null
+        else
+          curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s >/dev/null
+        fi
       fi
+      local issue_rc=0
       if [[ $acme_mode == http01 ]]; then
         # Temporarily bootstrap HTTP-80 challenge endpoint BEFORE calling acme.sh.
         if [[ -L $default_en ]] && [[ $(readlink -f "$default_en" 2>/dev/null || true) == "$default_avail" ]]; then
@@ -6233,7 +6282,9 @@ manage_decoy() {
           ufw allow from 0.0.0.0/0 to any port 80 proto tcp comment 'telemt-dual-hop acme' >/dev/null 2>&1 || true
         fi
         info "正在通过 Let's Encrypt HTTP-01 自动申请 ${domain} 证书……"
-        if ! /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256 --server letsencrypt; then
+        issue_rc=0
+        /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256 --server letsencrypt || issue_rc=$?
+        if (( issue_rc != 0 && issue_rc != 2 )); then
           rm -f -- "$site_en" "$site_avail"
           if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
             ln -sfT -- "$default_avail" "$default_en" || true
@@ -6251,14 +6302,27 @@ manage_decoy() {
           export CF_Token
         fi
         info "正在通过 Cloudflare DNS API（Let's Encrypt）申请 ${domain} 证书……"
-        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256 --server letsencrypt || \
+        issue_rc=0
+        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256 --server letsencrypt || issue_rc=$?
+        if (( issue_rc != 0 && issue_rc != 2 )); then
           die "Cloudflare DNS API 证书申请失败，请检查 Token 权限与域名归属。"
+        fi
       fi
       /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
         --key-file "${cert_dir}/privkey.pem" \
         --fullchain-file "${cert_dir}/fullchain.pem" \
         --reloadcmd "systemctl reload nginx"
       chmod 0600 "${cert_dir}/privkey.pem"
+      if (( has_wg1 && has_wg2 )); then
+        install -d -m 0755 /etc/systemd/system/nginx.service.d
+        cat >/etc/systemd/system/nginx.service.d/90-telemt-wg.conf <<'EOF'
+[Unit]
+After=wg-quick@tdh1.service wg-quick@tdh2.service
+Wants=wg-quick@tdh1.service wg-quick@tdh2.service
+EOF
+        chmod 0644 /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
+        systemctl daemon-reload
+      fi
       stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
         --key "${cert_dir}/privkey.pem" "${listen_args[@]}" --webroot "$webroot" "${extra_http[@]}" >"$site_avail"
       chmod 0644 "$site_avail"
@@ -6923,12 +6987,14 @@ install_direct() {
   TX_ACTIVE=1 TX_KIND=direct TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing
   save_state
   if [[ -n $opt_domain ]]; then
+    busy_end
     manage_decoy setup "$opt_domain" --acme "$opt_acme" --port "$opt_decoy_port"
     local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
     local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
     local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
     local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
     save_stealth_policy
+    busy_begin
   fi
   finish_direct_install "$stock_kernel"
 }
@@ -7253,12 +7319,14 @@ init_entry() {
     save_entry_policy "${opt_route:-failover}" "$opt_pct" 70 30 "${opt_splice:-0}"
   fi
   if [[ -n $opt_domain ]]; then
+    busy_end
     manage_decoy setup "$opt_domain" --acme "$opt_acme" --port "$opt_decoy_port"
     local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
     local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
     local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
     local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
     save_stealth_policy
+    busy_begin
   fi
   finish_entry_identity
 }
@@ -7385,6 +7453,36 @@ wait_haproxy_backends() {
   return 1
 }
 
+sync_entry_decoy_listeners() {
+  local domain port acme_mode webroot=/var/www/telemt-decoy cert_dir="${TDH_BASE}/decoy"
+  local site_avail=/etc/nginx/sites-available/telemt-decoy.conf site_en=/etc/nginx/sites-enabled/telemt-decoy.conf
+  local -a extra_http=()
+  [[ -f ${TDH_BASE}/decoy.managed && -f ${cert_dir}/fullchain.pem && -f ${cert_dir}/privkey.pem ]] || return 0
+  read -r domain port acme_mode <"${TDH_BASE}/decoy.managed" || return 0
+  [[ -n $domain && $port =~ ^[0-9]+$ ]] || return 0
+  if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
+  install -d -m 0755 /etc/systemd/system/nginx.service.d
+  cat >/etc/systemd/system/nginx.service.d/90-telemt-wg.conf <<'EOF'
+[Unit]
+After=wg-quick@tdh1.service wg-quick@tdh2.service
+Wants=wg-quick@tdh1.service wg-quick@tdh2.service
+EOF
+  chmod 0644 /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
+  systemctl daemon-reload
+  stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
+    --key "${cert_dir}/privkey.pem" --listen "127.0.0.1:${port}" \
+    --listen "10.77.1.1:${port}" --listen "10.77.2.1:${port}" \
+    --webroot "$webroot" "${extra_http[@]}" >"$site_avail"
+  chmod 0644 "$site_avail"
+  ln -sfT -- "$site_avail" "$site_en"
+  nginx -t || die "Nginx 伪装站绑定 WireGuard 地址校验失败。"
+  if systemctl is-active --quiet nginx.service 2>/dev/null; then
+    systemctl reload nginx.service || die "Nginx 伪装站重载失败。"
+  else
+    systemctl restart nginx.service || die "Nginx 伪装站启动失败。"
+  fi
+}
+
 complete_entry() {
   local capacity
   load_state || die "状态缺失。"
@@ -7405,6 +7503,7 @@ complete_entry() {
   write_entry_wg 2
   systemctl daemon-reload
   systemctl enable --now wg-quick@tdh1.service wg-quick@tdh2.service
+  sync_entry_decoy_listeners
   info "等待两台后端的 Telemt 与 Telegram Direct-DC 上游全部就绪……"
   wait_all_backend_health || \
     die "至少一个后端实例未就绪。请检查 UDP ${B1_WG_PORT}/${B2_WG_PORT}、后端诊断和 Telegram 出站连通性。"
@@ -7642,7 +7741,15 @@ diagnose() {
     if ! entry_capacity; then warn "入口无法确认有可用连接名额"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "双 SNI 公网端口 $PORT_A 只监听 IPv4"; else warn "入口端口 $PORT_A 的监听范围异常"; ((failures+=1)); fi
   elif [[ $TDH_ROLE == direct ]]; then
-    local link="" readiness_budget=5
+    local link="" readiness_budget=5 expected_domain=$TDH_DOMAIN_A expected_host=$ENTRY_PUBLIC_IP
+    local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+    local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+    if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+    if (( STEALTH_ACTIVE )); then
+      expected_domain=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+      expected_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+    fi
     if [[ ${1:-} == --wait-direct ]]; then readiness_budget=60; fi
     # Use a single successful readiness/link sample, including during recovery.
     # A second immediate read can race the new process's startup transition.
@@ -7657,12 +7764,22 @@ diagnose() {
     fi
     if tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT"; then ok "Telemt API 只监听回环地址"; else warn "Telemt API 监听范围异常"; ((failures+=1)); fi
     if [[ -n $link ]] && \
-       normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null; then
+       normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$expected_domain" "$expected_host" >/dev/null; then
       ok "单机 Telemt API 和 MTP 链接通过"
     else
       warn "单机 Telemt API 或链接异常"; ((failures+=1))
     fi
   else
+    local expected_da=$TDH_DOMAIN_A expected_db=$TDH_DOMAIN_B expected_lh=$ENTRY_PUBLIC_IP
+    local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+    local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+    if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+    if (( STEALTH_ACTIVE )); then
+      expected_da=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+      expected_db=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+      expected_lh=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+    fi
     for unit in "wg-quick@${WG_INTERFACE}.service" telemt-dual-hop-telemt.service telemt-dual-hop-health-agent.service; do
       if systemctl is-active --quiet "$unit"; then ok "$unit"; else warn "$unit"; ((failures+=1)); fi
     done
@@ -7682,14 +7799,14 @@ diagnose() {
        grep -q "^max_connections = ${BACKEND_MAX_CONNECTIONS}$" "$config" && \
        grep -q "^direct_relay_buffer_budget_max_bytes = ${BACKEND_BUFFER_BUDGET_BYTES}$" "$config" && \
        grep -q "$expected_upstream" "$config" && \
-       grep -Fq "tls_domains = [\"${TDH_DOMAIN_B}\"]" "$config" && \
+       grep -Fq "tls_domains = [\"${expected_db}\"]" "$config" && \
        grep -q '^type = "direct"$' "$config"; then
       ok "单实例双 SNI / ${upstream_label} / 连接 ${BACKEND_MAX_CONNECTIONS} / 缓冲 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB"
     else
       warn "Telemt 架构或容量配置不一致"; ((failures+=1))
     fi
-    if [[ -n $RESPONSE_LINK_A ]] && normalize_and_validate_link "$RESPONSE_LINK_A" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null; then ok "线路 A API/链接"; else warn "线路 A API/链接"; ((failures+=1)); fi
-    if [[ -n $RESPONSE_LINK_B ]] && normalize_and_validate_link "$RESPONSE_LINK_B" "$PORT_B" "$SECRET_B" "$TDH_DOMAIN_B" >/dev/null; then ok "线路 B API/链接"; else warn "线路 B API/链接"; ((failures+=1)); fi
+    if [[ -n $RESPONSE_LINK_A ]] && normalize_and_validate_link "$RESPONSE_LINK_A" "$PORT_A" "$SECRET_A" "$expected_da" "$expected_lh" >/dev/null; then ok "线路 A API/链接"; else warn "线路 A API/链接"; ((failures+=1)); fi
+    if [[ -n $RESPONSE_LINK_B ]] && normalize_and_validate_link "$RESPONSE_LINK_B" "$PORT_B" "$SECRET_B" "$expected_db" "$expected_lh" >/dev/null; then ok "线路 B API/链接"; else warn "线路 B API/链接"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to "$LOCAL_WG_IP" "$TDH_TELEMT_PORT"; then ok "Telemt 只监听 WireGuard 地址"; else warn "Telemt 监听范围异常"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ok "健康代理只监听 WireGuard 地址"; else warn "健康代理监听范围异常"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT"; then ok "Telemt API 只监听回环地址"; else warn "Telemt API 监听范围异常"; ((failures+=1)); fi
@@ -7706,11 +7823,26 @@ diagnose() {
 check_entry_tls() {
   local domain failed=0
   local -a domains=("$TDH_DOMAIN_A")
+  local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+  local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+  local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
   load_state || die "尚未安装。"
   require_current_state
+  if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+  if (( STEALTH_ACTIVE )); then
+    domains=("${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}")
+    if [[ $TDH_ROLE == entry && ${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B} != "${domains[0]}" ]]; then
+      domains+=("${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}")
+    fi
+  else
+    case $TDH_ROLE in
+      entry) domains+=("$TDH_DOMAIN_B") ;;
+      direct) ;;
+      *) die "此检查适用于入口或单机直连。" ;;
+    esac
+  fi
   case $TDH_ROLE in
-    entry) domains+=("$TDH_DOMAIN_B") ;;
-    direct) ;;
+    entry|direct) ;;
     *) die "此检查适用于入口或单机直连。" ;;
   esac
   for domain in "${domains[@]}"; do
@@ -8355,6 +8487,15 @@ remove_ufw_rules() {
         ufw --force delete allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop A' >/dev/null || return 1
       fi
     fi
+    local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+    local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+    if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+    if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+      local dp=${STEALTH_DECOY_PORT:-8443}
+      ufw --force delete allow in on tdh1 from 10.77.1.2 to 10.77.1.1 port "$dp" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+      ufw --force delete allow in on tdh2 from 10.77.2.2 to 10.77.2.1 port "$dp" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+    fi
   else
     if [[ $UFW_ADDED_WG == 1 ]]; then
       ufw --force delete allow from "$ENTRY_PUBLIC_IP" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop WG' >/dev/null 2>&1 || true
@@ -8515,17 +8656,19 @@ uninstall_all() {
   panel_relock_if_interactive
   if [[ -e /var/lib/telemt-monitor/settings.json ]]; then monitor_command purge; fi
   if queue_is_configured; then manage_queue disable --maintenance; fi
-  if [[ $TDH_ROLE == direct ]]; then
-    if [[ -f $TDH_BASE/stock-kernel && -e /etc/systemd/system/$TDH_BBR_UNIT ]]; then
-      if [[ -f $TDH_BBR_GUARD ]]; then
-        local entry
-        entry=$(grub_kernel_entry "$TDH_BBR_KERNEL") || die "请先核对待启动的内核。"
-        if grub-editenv list | grep -Fxq "next_entry=$entry"; then grub-editenv - unset next_entry; fi
-        warn "已保留原生内核启动项和已安装的内核包。"
+  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+    if [[ -e $TDH_BBR_GUARD || -L $TDH_BBR_GUARD ||
+          -e $TDH_BBR_GUARD.confirming || -L $TDH_BBR_GUARD.confirming ||
+          -e /etc/systemd/system/$TDH_BBR_UNIT || -L /etc/systemd/system/$TDH_BBR_UNIT ]]; then
+      if command -v grub-editenv >/dev/null 2>&1; then
+        grub-editenv - unset next_entry >/dev/null 2>&1 || true
       fi
-      systemctl disable "$TDH_BBR_UNIT"
-      rm -f -- "/etc/systemd/system/$TDH_BBR_UNIT"
+      systemctl disable "$TDH_BBR_UNIT" >/dev/null 2>&1 || true
+      rm -f -- "$TDH_BBR_GUARD" "$TDH_BBR_GUARD.confirming" "/etc/systemd/system/$TDH_BBR_UNIT"
+      warn "已清理待完成的 BBRv3 试启动并保留原生内核启动项。"
     fi
+  fi
+  if [[ $TDH_ROLE == direct ]]; then
     remove_direct_service || die "单机卸载未完成。"
     remove_ufw_rules || die "单机防火墙规则尚未确认清理，已保留状态以便重试。"
   elif [[ $TDH_ROLE == entry ]]; then
@@ -8562,7 +8705,9 @@ uninstall_all() {
     rm -f -- /swapfile
   fi
   if [[ -f ${TDH_BASE}/decoy.managed ]]; then
-    rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf
+    rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf \
+      /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d 2>/dev/null || true
     if [[ -f ${TDH_BASE}/decoy.disabled-default && ! -e /etc/nginx/sites-enabled/default && -f /etc/nginx/sites-available/default ]]; then
       ln -sfT -- /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default || true
     fi
@@ -9506,32 +9651,75 @@ pause_panel() {
   printf '\n'
 }
 
+read_panel_token() {
+  local prompt=$1 max_echo=${2:-8} ch="" esc="" answer="" saw_esc=0 echoed=0
+  PANEL_TOKEN=""
+  printf '%s' "$prompt"
+  while true; do
+    if ! IFS= read -rsn1 ch </dev/tty; then
+      printf '\n' >&2
+      return 1
+    fi
+    case $ch in
+      ""|$'\r')
+        printf '\n'
+        if [[ -z $answer && $saw_esc == 1 ]]; then
+          PANEL_TOKEN="__ESC__"
+        else
+          PANEL_TOKEN=$answer
+        fi
+        return 0 ;;
+      $'\x04')
+        if [[ -z $answer ]]; then
+          printf '\n' >&2
+          return 1
+        fi ;;
+      $'\x1b')
+        saw_esc=1
+        while IFS= read -rsn1 -t 0.05 esc </dev/tty; do
+          case $esc in [A-Za-z~]) break ;; esac
+        done ;;
+      $'\x7f'|$'\b')
+        if [[ -n $answer ]]; then
+          if (( ${#answer} <= echoed )); then
+            printf '\b \b'
+            echoed=$((echoed - 1))
+          fi
+          answer=${answer%?}
+        fi ;;
+      *)
+        if [[ $ch =~ ^[[:print:]]$ ]] && (( ${#answer} < 64 )); then
+          answer+=$ch
+          if (( echoed < max_echo )); then
+            printf '%s' "$ch"
+            echoed=$((echoed + 1))
+          fi
+        fi ;;
+    esac
+  done
+}
+
 read_panel_choice() {
-  local prompt=$1 default=$2 answer
-  if ! IFS= read -rs -p "$prompt [$default]: " answer </dev/tty; then
-    printf '\n' >&2
+  local prompt=$1 default=$2 PANEL_TOKEN=""
+  if ! read_panel_token "${prompt} [${default}]: " 8; then
     PANEL_EXIT_REQUESTED=1
     return 1
   fi
-  # Do not echo escape sequences or a credential pasted into the wrong field.
-  if [[ $answer =~ ^[0-9yYnNqQ]$ ]]; then
-    printf '%s' "$answer"
-  elif [[ -n $answer ]]; then
-    answer=invalid
+  if [[ -z $PANEL_TOKEN ]]; then
+    PANEL_CHOICE=$default
+  elif [[ $PANEL_TOKEN =~ ^[0-9yYnNqQ]$ ]]; then
+    PANEL_CHOICE=$PANEL_TOKEN
+  else
+    PANEL_CHOICE=invalid
   fi
-  printf '\n'
-  PANEL_CHOICE=${answer:-$default}
 }
 
 confirm_yn() {
-  local prompt=$1 default=$2 answer
-  if ! IFS= read -rs -p "$prompt [y/n]（默认 $default） " answer </dev/tty; then
-    printf '\n'
+  local prompt=$1 default=$2 PANEL_TOKEN=""
+  if ! read_panel_token "${prompt} [y/n]（默认 ${default}） " 4; then
     return 1
   fi
-  if [[ $answer == [yYnN] ]]; then printf '%s' "$answer"; fi
-  printf '\n'
-  [[ ${answer:-$default} == [yY] ]]
+  [[ ${PANEL_TOKEN:-$default} == [yY] ]]
 }
 
 run_panel_action() {
@@ -9587,6 +9775,7 @@ panel_clear() {
 read_panel_line() {
   local prompt=$1 default=${2:-} answer=""
   local suffix=""
+  restore_panel_tty
   if [[ -n $default ]]; then suffix=" [$default]"; fi
   if ! IFS= read -r -p "${prompt}${suffix}: " answer </dev/tty; then
     printf '\n' >&2
@@ -9680,8 +9869,18 @@ wizard_collect_stealth() {
       else
         dns_json=$(stealth_python dns-check "$clean_domain" --json 2>/dev/null || true)
       fi
-      dns_status=$(printf '%s' "$dns_json" | jq -r '.status // "unresolved"' 2>/dev/null || echo unresolved)
-      dns_ips=$(printf '%s' "$dns_json" | jq -r '(.ips // []) | join(", ")' 2>/dev/null || echo '')
+      IFS=$'\t' read -r dns_status dns_ips < <(
+        printf '%s' "$dns_json" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    st = str(d.get("status") or "unresolved")
+    ips = ", ".join(str(x) for x in (d.get("ips") or []))
+except Exception:
+    st, ips = "unresolved", ""
+print(f"{st}\t{ips}")
+' 2>/dev/null || printf 'unresolved\t\n'
+      )
       if [[ $dns_status == ok ]]; then
         ok "DNS 检测通过：${clean_domain} → ${dns_ips:-已解析}（非橙云代理）"
         break 2
@@ -9751,6 +9950,12 @@ apply_stealth_wizard_existing() {
     run_stealth_check --host 127.0.0.1 --port "$PORT_A" --domain "$domain" || \
       warn "部分探测项有提醒，请查看上方说明。"
     show_links
+    if [[ $TDH_ROLE == entry ]]; then
+      printf '\n'
+      info "请分别在两台后端执行以下命令同步新伪装域名（会短暂重启后端 Telemt）："
+      printf '  后端 A：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.1.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
+      printf '  后端 B：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.2.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
+    fi
   fi
 }
 
@@ -10260,7 +10465,10 @@ menu_existing() {
 
 control_panel() {
   local PANEL_EXIT_REQUESTED=0 PANEL_MANAGER='' PANEL_STATE=''
+  PANEL_TTY_ACTIVE=1
+  restore_panel_tty
   while (( PANEL_EXIT_REQUESTED == 0 )); do
+    restore_panel_tty
     panel_snapshot
     (( PANEL_EXIT_REQUESTED == 0 )) || return 0
     if [[ $PANEL_STATE == absent ]]; then
