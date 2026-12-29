@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.3"
+readonly TDH_VERSION="2.5.4"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -235,7 +235,7 @@ usage() {
                                             隐蔽伪装域名、时延归一化与非 TLS 回落管理
   a decoy [status|setup|remove]             轻量本地 Nginx TLS 1.3 静态伪装站与证书管理
   a stealth-check [--host IP] [--port PORT] [--domain SNI] [--json]
-                                            6 向量主动探测与时延一致性自检
+                                            7 向量主动探测与时延一致性自检
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
   a speed                                   查看当前收发速度、连接延迟和重传
   a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
@@ -397,7 +397,7 @@ install_packages() {
   calculate_connection_limit >/dev/null || die "至少需要 1 vCPU 和 768 MiB 内存。"
   local packages=(ca-certificates curl jq python3 openssl iproute2 util-linux procps kmod tar gzip passwd)
   if [[ ${1:-} != direct ]]; then
-    packages+=(wireguard-tools iputils-ping netcat-openbsd socat)
+    packages+=(wireguard-tools iputils-ping netcat-openbsd socat ethtool)
   fi
   if [[ ${1:-} == entry ]]; then
     packages+=(haproxy)
@@ -863,6 +863,9 @@ update_manager() {
   if [[ -n ${PANEL_STATE:-} ]]; then panel_relock_if_interactive; else acquire_lock; load_state; require_current_state; fi
   [[ $INSTALL_PHASE == ready ]] || die "状态已变更，请重新检查。"
   manager_transaction apply "$expected"
+  if [[ -x $TDH_MANAGER ]]; then
+    "$TDH_MANAGER" --post-update-migrate >/dev/null 2>&1 || true
+  fi
 }
 
 rollback_manager() {
@@ -942,6 +945,7 @@ rollback_transaction() {
       "wg-quick@${interface}.service" >/dev/null 2>&1
     rm -f /etc/systemd/system/telemt-dual-hop-telemt.service
     rm -f /etc/systemd/system/telemt-dual-hop-health-agent.service "/etc/wireguard/${interface}.conf"
+    remove_wg_offload_dropin "$interface"
     safe_remove_tree /usr/local/lib/telemt-dual-hop
     safe_remove_tree "$TDH_WORK_ROOT"
     remove_telemt_account
@@ -953,6 +957,8 @@ rollback_transaction() {
   elif [[ $kind == entry ]]; then
     systemctl disable --now telemt-dual-hop-haproxy.service >/dev/null 2>&1
     rm -f /etc/systemd/system/telemt-dual-hop-haproxy.service
+    remove_wg_offload_dropin tdh1
+    remove_wg_offload_dropin tdh2
   fi
   if declare -F remove_ufw_rules >/dev/null && ! remove_ufw_rules && [[ $kind == direct ]]; then
     warn "单机防火墙规则尚未确认清理，已保留状态以便重试。"
@@ -5435,7 +5441,17 @@ EOF
   sysctl -p /etc/sysctl.d/90-telemt-dual-hop.conf >/dev/null || \
     die "无法应用 BBR/fq 或 TCP 调优参数。"
   tuning_is_active || die "BBR/fq 写入后未实际生效；安装已停止。"
+  apply_live_fq_qdisc
   ok "BBR / 默认 qdisc=fq 已写入；实际接口队列和连接拥塞算法请用 a perf 核实。"
+}
+
+apply_live_fq_qdisc() {
+  local dev
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 || return 0
+  dev=$(ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n $dev ]] || return 0
+  tc qdisc replace dev "$dev" root fq >/dev/null 2>&1 || true
 }
 
 restore_tuning() {
@@ -5571,6 +5587,67 @@ apply_wg_nic_offload() {
   if grep -Eq '^rx-udp-gro-forwarding:[[:space:]]+(on|off)$' <<<"$features"; then
     ethtool -K "$dev" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
   fi
+}
+
+install_wg_offload_dropin() {
+  local iface=$1 dir file
+  [[ $iface =~ ^tdh(-b)?[12]$ ]] || return 0
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  [[ -d /etc/systemd/system ]] || return 0
+  dir="/etc/systemd/system/wg-quick@${iface}.service.d"
+  file="${dir}/80-telemt-offload.conf"
+  if [[ -L $file ]]; then return 0; fi
+  install -d -o root -g root -m 0755 "$dir" || return 0
+  cat >"$file" <<'EOF' || return 0
+# Managed by Telemt Dual-Hop
+[Service]
+ExecStartPost=-/bin/sh -c 'd=$(ip -4 route show default 2>/dev/null | awk "NR==1{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1); exit}}"); [ -n "$d" ] && command -v ethtool >/dev/null 2>&1 && ethtool -K "$d" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true'
+EOF
+  chmod 0644 "$file" >/dev/null 2>&1 || true
+}
+
+remove_wg_offload_dropin() {
+  local iface=$1 dir file
+  [[ $iface =~ ^tdh(-b)?[12]$ ]] || return 0
+  dir="/etc/systemd/system/wg-quick@${iface}.service.d"
+  file="${dir}/80-telemt-offload.conf"
+  if [[ -f $file && ! -L $file ]] && grep -Fqx '# Managed by Telemt Dual-Hop' "$file" 2>/dev/null; then
+    rm -f -- "$file"
+  fi
+  rmdir --ignore-fail-on-non-empty "$dir" 2>/dev/null || true
+}
+
+post_update_migrate() {
+  [[ $(id -u) -eq 0 ]] || return 0
+  load_state || return 0
+  [[ ${INSTALL_PHASE:-} == ready ]] || return 0
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  case ${TDH_ROLE:-} in
+    entry)
+      if ! command -v ethtool >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        apt_get_with_lock_wait update -qq >/dev/null 2>&1 || true
+        apt_get_with_lock_wait install -y --no-install-recommends ethtool >/dev/null 2>&1 || true
+      fi
+      install_wg_offload_dropin tdh1
+      install_wg_offload_dropin tdh2
+      command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+      apply_wg_nic_offload
+      apply_live_fq_qdisc ;;
+    backend1|backend2)
+      if ! command -v ethtool >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        apt_get_with_lock_wait update -qq >/dev/null 2>&1 || true
+        apt_get_with_lock_wait install -y --no-install-recommends ethtool >/dev/null 2>&1 || true
+      fi
+      if [[ -n ${WG_INTERFACE:-} ]]; then
+        install_wg_offload_dropin "$WG_INTERFACE"
+      fi
+      command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+      apply_wg_nic_offload
+      apply_live_fq_qdisc ;;
+    direct)
+      apply_live_fq_qdisc ;;
+  esac
+  return 0
 }
 
 manage_upstream() {
@@ -7071,7 +7148,7 @@ finish_direct_install() {
     die "单机服务监听范围或进程归属异常。"
   fi
   if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
-    info "执行本地伪装站与 6 向量防封锁自检……"
+    info "执行本地伪装站与 7 向量防封锁自检……"
     if ! stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "$expected_domain" \
         --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT"; then
       warn "部分探测向量存在提醒或异常，服务已启动，稍后可在面板「5. 故障检查 / 重启服务」复查。"
@@ -7202,6 +7279,7 @@ finish_backend_install() {
   open_firewall_backend
   apply_tuning
   apply_wg_nic_offload
+  install_wg_offload_dropin "$WG_INTERFACE"
   ensure_low_ram_swap
   ensure_pmtu_probing
   configure_journald_limit
@@ -7544,6 +7622,8 @@ complete_entry() {
   save_state
   apply_tuning
   apply_wg_nic_offload
+  install_wg_offload_dropin tdh1
+  install_wg_offload_dropin tdh2
   ensure_low_ram_swap
   ensure_pmtu_probing
   configure_journald_limit
@@ -7567,7 +7647,7 @@ complete_entry() {
   local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
   load_stealth_policy
   if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
-    info "执行入口本地伪装站与 6 向量防封锁自检……"
+    info "执行入口本地伪装站与 7 向量防封锁自检……"
     stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}" \
       --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT" || \
       warn "部分探测向量存在提醒，稍后可在面板「5. 故障检查 / 重启服务」复查。"
@@ -8705,6 +8785,8 @@ uninstall_all() {
     remove_ufw_rules
     systemctl disable --now telemt-dual-hop-haproxy.service wg-quick@tdh1.service wg-quick@tdh2.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/telemt-dual-hop-haproxy.service /etc/wireguard/tdh1.conf /etc/wireguard/tdh2.conf
+    remove_wg_offload_dropin tdh1
+    remove_wg_offload_dropin tdh2
   else
     remove_ufw_rules
     systemctl disable --now telemt-dual-hop-telemt.service telemt-a.service telemt-b.service \
@@ -8712,6 +8794,7 @@ uninstall_all() {
     rm -f /etc/systemd/system/telemt-dual-hop-telemt.service \
       /etc/systemd/system/telemt-a.service /etc/systemd/system/telemt-b.service
     rm -f /etc/systemd/system/telemt-dual-hop-health-agent.service "/etc/wireguard/${WG_INTERFACE}.conf"
+    remove_wg_offload_dropin "$WG_INTERFACE"
     safe_remove_tree /usr/local/lib/telemt-dual-hop
     safe_remove_tree "$TDH_WORK_ROOT"
     rm -f "$TDH_BIN"
@@ -10007,7 +10090,7 @@ wizard_install_direct() {
   panel_header '单机直连 / 确认安装'
   printf '  公网端口    TCP 443    自动恢复    开启\n'
   printf '  伪装方案    %s\n' "$summary_stealth"
-  printf '  自动优化    1 GiB Swap · PMTU · 兼容时自动安排 BBRv3\n\n'
+  printf '  自动优化    低内存(≤1.5G)自动 Swap · PMTU · 兼容时自动安排 BBRv3\n\n'
   printf '  1. %s开始安装（推荐）%s\n' "$C_GREEN" "$C_RESET"
   printf '  2. 保留当前内核安装\n\n'
   printf '  0. 返回\n'
@@ -10566,6 +10649,8 @@ main() {
   case ${1:-} in
     -h|--help) usage; return ;;
     --self-test) self_test; return ;;
+    --post-update-migrate) post_update_migrate; return ;;
+    version|--version|-v) printf 'Telemt Dual-Hop %s\n' "$TDH_VERSION"; return ;;
   esac
   validate_runtime_paths
   require_root
@@ -10692,8 +10777,8 @@ main() {
     wg-offload)
       load_state || die "尚未安装。"
       require_current_state
-      apply_wg_nic_offload
-      ok "已检查并按支持情况启用 rx-udp-gro-forwarding。" ;;
+      post_update_migrate
+      ok "已检查并按支持情况启用 rx-udp-gro-forwarding（含开机持久化）及当前网卡 fq 队列。" ;;
     upstream) manage_upstream "${@:2}" ;;
     stealth) manage_stealth "${@:2}" ;;
     decoy) manage_decoy "${@:2}" ;;
