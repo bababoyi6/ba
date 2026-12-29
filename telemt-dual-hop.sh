@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.1"
+readonly TDH_VERSION="2.5.2"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -277,7 +277,7 @@ apt_get_with_lock_wait() {
   deadline=$((SECONDS + 600))
 
   while true; do
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" "$@" </dev/null 2>"$error_file"; then
+    if (umask 022; LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" "$@") </dev/null 2>"$error_file"; then
       rm -f "$error_file"
       return 0
     else
@@ -931,6 +931,7 @@ rollback_transaction() {
   local kind=${TX_KIND:-unknown} interface=""
   # Once cleanup starts, finish it even if the terminal disconnects again.
   trap '' HUP INT TERM
+  trap - ERR
   TX_ACTIVE=0
   TX_OWNER_PID=""
   set +e
@@ -958,7 +959,7 @@ rollback_transaction() {
     set -e
     return 1
   fi
-  if [[ -f ${TDH_BASE}/decoy.managed ]]; then
+  if [[ -f ${TDH_BASE}/decoy.managed || -f ${TDH_BASE}/decoy.disabled-default || -d /var/www/telemt-decoy ]]; then
     rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf \
       /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
     rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d 2>/dev/null || true
@@ -4532,7 +4533,7 @@ server {{
     ssl_certificate {cert};
     ssl_certificate_key {key};
     ssl_protocols TLSv1.3;
-    ssl_ecdh_curve X25519:prime256v1;
+    ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_session_tickets on;
     ssl_session_timeout 1d;
 
@@ -6238,7 +6239,7 @@ manage_decoy() {
         apt_get_with_lock_wait install -y --no-install-recommends nginx-light cron || \
           apt_get_with_lock_wait install -y --no-install-recommends nginx cron
       fi
-      install -d -m 0755 "$webroot" "$webroot/.well-known/acme-challenge" /etc/nginx/sites-available /etc/nginx/sites-enabled
+      (umask 022; install -d -m 0755 /var/www "$webroot" "$webroot/.well-known" "$webroot/.well-known/acme-challenge" /etc/nginx/sites-available /etc/nginx/sites-enabled)
       install -d -m 0700 "$cert_dir"
       stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
         --key "${cert_dir}/privkey.pem" --listen "127.0.0.1:${port}" --webroot "$webroot" --html >"${webroot}/index.html"
@@ -6259,19 +6260,21 @@ manage_decoy() {
       if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
       if [[ ! -x /root/.acme.sh/acme.sh ]]; then
         info "正在安装 acme.sh 证书工具……"
+        install -d -m 0700 /root/.acme.sh
         if [[ -n $email ]]; then
-          curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s -- "email=$email" >/dev/null
+          (umask 022; curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | HOME=/root sh -s -- "email=$email") >/dev/null
         else
-          curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s >/dev/null
+          (umask 022; curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | HOME=/root sh -s) >/dev/null
         fi
+        chmod 0700 /root/.acme.sh || true
+      fi
+      if [[ -L $default_en ]] && [[ $(readlink -f "$default_en" 2>/dev/null || true) == "$default_avail" ]]; then
+        rm -f -- "$default_en"
+        printf '1\n' | write_private_file "$default_marker" 0600
       fi
       local issue_rc=0
       if [[ $acme_mode == http01 ]]; then
         # Temporarily bootstrap HTTP-80 challenge endpoint BEFORE calling acme.sh.
-        if [[ -L $default_en ]] && [[ $(readlink -f "$default_en" 2>/dev/null || true) == "$default_avail" ]]; then
-          rm -f -- "$default_en"
-          printf '1\n' | write_private_file "$default_marker" 0600
-        fi
         stealth_python render-nginx-acme --domain "$domain" --webroot "$webroot" --http-port 80 >"$site_avail"
         chmod 0644 "$site_avail"
         ln -sfT -- "$site_avail" "$site_en"
@@ -6283,7 +6286,7 @@ manage_decoy() {
         fi
         info "正在通过 Let's Encrypt HTTP-01 自动申请 ${domain} 证书……"
         issue_rc=0
-        /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256 --server letsencrypt || issue_rc=$?
+        (umask 022; HOME=/root /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-384 --server letsencrypt) || issue_rc=$?
         if (( issue_rc != 0 && issue_rc != 2 )); then
           rm -f -- "$site_en" "$site_avail"
           if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
@@ -6303,15 +6306,19 @@ manage_decoy() {
         fi
         info "正在通过 Cloudflare DNS API（Let's Encrypt）申请 ${domain} 证书……"
         issue_rc=0
-        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256 --server letsencrypt || issue_rc=$?
+        HOME=/root /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-384 --server letsencrypt || issue_rc=$?
         if (( issue_rc != 0 && issue_rc != 2 )); then
+          if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
+            ln -sfT -- "$default_avail" "$default_en" || true
+            rm -f -- "$default_marker"
+          fi
           die "Cloudflare DNS API 证书申请失败，请检查 Token 权限与域名归属。"
         fi
       fi
-      /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+      HOME=/root /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
         --key-file "${cert_dir}/privkey.pem" \
         --fullchain-file "${cert_dir}/fullchain.pem" \
-        --reloadcmd "systemctl reload nginx"
+        --reloadcmd "systemctl try-reload-or-restart nginx"
       chmod 0600 "${cert_dir}/privkey.pem"
       if (( has_wg1 && has_wg2 )); then
         install -d -m 0755 /etc/systemd/system/nginx.service.d
@@ -8704,7 +8711,7 @@ uninstall_all() {
     fi
     rm -f -- /swapfile
   fi
-  if [[ -f ${TDH_BASE}/decoy.managed ]]; then
+  if [[ -f ${TDH_BASE}/decoy.managed || -f ${TDH_BASE}/decoy.disabled-default || -d /var/www/telemt-decoy ]]; then
     rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf \
       /etc/systemd/system/nginx.service.d/90-telemt-wg.conf
     rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d 2>/dev/null || true
