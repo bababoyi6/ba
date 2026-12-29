@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.3.0"
+readonly TDH_VERSION="2.4.0"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -74,9 +74,9 @@ readonly TDH_BBR_UNIT=telemt-dual-hop-kernel.service
 
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
   readonly C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
-  readonly C_BLUE=$'\033[34m' C_BOLD=$'\033[1m' C_RESET=$'\033[0m'
+  readonly C_BLUE=$'\033[34m' C_CYAN=$'\033[36m' C_DIM=$'\033[2m' C_BOLD=$'\033[1m' C_RESET=$'\033[0m'
 else
-  readonly C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_BOLD='' C_RESET=''
+  readonly C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_CYAN='' C_DIM='' C_BOLD='' C_RESET=''
 fi
 
 info() { printf '%s[信息]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
@@ -228,8 +228,6 @@ usage() {
   a decoy [status|setup|remove]             轻量本地 Nginx TLS 1.3 静态伪装站与证书管理
   a stealth-check [--host IP] [--port PORT] [--domain SNI] [--json]
                                             6 向量主动探测与时延一致性自检
-  a entry-migrate [export|import|rebind-entry-ip IP]
-                                            加密导出/导入入口配置，免重装迁移保持单链接
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
   a speed                                   查看当前收发速度、连接延迟和重传
   a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
@@ -239,9 +237,10 @@ usage() {
   a queue enable 180 200 --experimental --maintenance
                                             开发实验，尚未生产放行；数字仅示例，勿直接照抄
   a queue disable --maintenance              撤销本管理器创建的队列与启动钩子
-  sudo bash telemt-dual-hop.sh entry        初始化入口 VPS
-  sudo bash telemt-dual-hop.sh direct [--public-ip IPv4] [--stock-kernel]
-                                            单机新装默认准备 BBRv3，可指定保留原生内核
+  sudo bash telemt-dual-hop.sh entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1]
+                                            初始化入口 VPS
+  sudo bash telemt-dual-hop.sh direct [--public-ip IPv4] [--stock-kernel] [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT]
+                                            单机新装默认准备 BBRv3，支持直接配置自有域名与本地 Nginx 伪装
   a bbr-enable                              在入口或单机准备 BBRv3 试启动（保留原生内核回退）
   a bbr-status                              查看当前内核和新连接的 BBR 版本
   a bbr-stock-once                          下次启动一次原生内核
@@ -1471,10 +1470,17 @@ generate_join_code() {
       ;;
     *) die "无效后端角色。" ;;
   esac
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
   TDH_J_ROLE="$backend_role" TDH_J_ENTRY_PUB="$entry_pub" TDH_J_PSK="$psk" TDH_J_TOKEN="$token" \
   TDH_J_LOCAL_IP="$local_ip" TDH_J_ENTRY_IP="$entry_ip" TDH_J_WG_PORT="$wg_port" \
   CLUSTER_ID="$CLUSTER_ID" ENTRY_PUBLIC_IP="$ENTRY_PUBLIC_IP" TDH_J_PUBLIC_PORT="$PORT_A" \
   TDH_J_DOMAIN_A="$TDH_DOMAIN_A" TDH_J_DOMAIN_B="$TDH_DOMAIN_B" \
+  TDH_J_STEALTH_ACTIVE="$STEALTH_ACTIVE" TDH_J_STEALTH_DA="$STEALTH_DOMAIN_A" \
+  TDH_J_STEALTH_DB="$STEALTH_DOMAIN_B" TDH_J_STEALTH_LH="$STEALTH_LINK_HOST" \
+  TDH_J_STEALTH_DM="$STEALTH_DECOY_MODE" TDH_J_STEALTH_DP="$STEALTH_DECOY_PORT" \
   SECRET_A="$SECRET_A" SECRET_B="$SECRET_B" JOIN_CREATED="$JOIN_CREATED" JOIN_EXPIRES="$JOIN_EXPIRES" \
   TDH_CODE_CORE="$TELEMT_VERSION" TDH_CODE_PROTOCOL="$TDH_PROTOCOL_VERSION" \
   TDH_CODE_SCHEMA="$TDH_CONFIG_SCHEMA" python3 - <<'PY'
@@ -1493,6 +1499,12 @@ body = {
     "wg_port": int(os.environ["TDH_J_WG_PORT"]), "enrollment_token": os.environ["TDH_J_TOKEN"],
     "telemt_version": os.environ["TDH_CODE_CORE"],
 }
+if os.environ.get("TDH_J_STEALTH_ACTIVE") == "1" and os.environ.get("TDH_J_STEALTH_DA"):
+    body["stealth_domain_a"] = os.environ["TDH_J_STEALTH_DA"]
+    body["stealth_domain_b"] = os.environ["TDH_J_STEALTH_DB"] or os.environ["TDH_J_STEALTH_DA"]
+    body["stealth_link_host"] = os.environ["TDH_J_STEALTH_LH"]
+    body["stealth_decoy_mode"] = os.environ["TDH_J_STEALTH_DM"] or "none"
+    body["stealth_decoy_port"] = int(os.environ["TDH_J_STEALTH_DP"] or 8443)
 raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 sig = hmac.new(body["enrollment_token"].encode(), raw, hashlib.sha256).hexdigest()
 outer = json.dumps({"body": body, "sig": sig}, sort_keys=True, separators=(",", ":")).encode()
@@ -1533,12 +1545,24 @@ try:
     for key in ("secret_a", "secret_b"):
         if len(body[key]) != 32 or any(c not in "0123456789abcdef" for c in body[key]):
             raise ValueError("Secret 错误")
+    for key in ("stealth_domain_a", "stealth_domain_b", "stealth_link_host"):
+        val = body.get(key, "")
+        if val:
+            if not isinstance(val, str) or len(val) > 253 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in val):
+                raise ValueError("伪装域名格式错误")
+    if "stealth_decoy_mode" in body and body["stealth_decoy_mode"] not in ("none", "local_nginx"):
+        raise ValueError("伪装源站模式无效")
+    if "stealth_decoy_port" in body and not 1 <= int(body["stealth_decoy_port"]) <= 65535:
+        raise ValueError("伪装端口无效")
 except Exception as exc:
     raise SystemExit(f"加入码无效：{exc}")
 keys = ("cluster_id","role","entry_public_ip","public_port","domain_a","domain_b","secret_a","secret_b",
         "entry_wg_public_key","wg_psk","local_wg_ip","entry_wg_ip","wg_port","enrollment_token","telemt_version",
         "script_version","config_schema")
 for key in keys: print(body[key])
+if body.get("stealth_domain_a"):
+    for key in ("stealth_domain_a", "stealth_domain_b", "stealth_link_host", "stealth_decoy_mode", "stealth_decoy_port"):
+        print(body.get(key, ""))
 PY
 }
 
@@ -2654,7 +2678,21 @@ backend_maintenance() {
       if [[ -n $dns2 ]]; then validate_ipv4 "$dns2" || die "入口备用 DNS 配置与安装模板不符。"; fi
       value=$TDH_HAPROXY_CFG
       arguments=("$TDH_MANAGER" "$TDH_BASE/manager-update/journal" "$limit" "$dns")
-      exec 3< <(render_haproxy_config "$limit" "$dns" "$dns2") ;;
+      local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
+      local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+      local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+      local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+      local up_domain_a=$TDH_DOMAIN_A up_domain_b=$TDH_DOMAIN_B up_decoy=""
+      load_entry_policy
+      load_stealth_policy
+      if (( STEALTH_ACTIVE )); then
+        up_domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+        up_domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+        if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then up_decoy="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+      fi
+      exec 3< <(render_haproxy_config "$limit" "$dns" "$dns2" \
+        "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" \
+        "$up_domain_a" "$up_domain_b" "$STEALTH_NON_TLS_FALLBACK" "$up_decoy") ;;
     apply-policy)
       [[ $TDH_HAPROXY_CFG == "$TDH_BASE/haproxy.cfg" && $PORT_A == "$TDH_PUBLIC_PORT" ]] || \
         die "入口配置路径或端口与安装模板不符。"
@@ -3941,13 +3979,11 @@ EOF
 
 stealth_python() {
   python3 -I - "$@" <<'TDH_STEALTH_PY'
-"""Modular stealth, domain vetting, decoy Nginx renderer, 6-vector probe check,
-and authenticated entry-migration bundle helper. Stdlib only; no secrets in argv."""
+"""Modular stealth, domain vetting, DNS/Cloudflare check, decoy Nginx renderer,
+and 6-vector probe check. Stdlib only; no secrets in argv."""
 import argparse
-import base64
 import datetime
 import hashlib
-import hmac
 import ipaddress
 import json
 import os
@@ -3997,6 +4033,75 @@ def validate_domain(domain):
     if len(value) > 253 or not DOMAIN_RE.fullmatch(value):
         raise ValueError(f'域名格式无效：{domain}')
     return value
+
+
+def sanitize_domain(raw):
+    if not isinstance(raw, str):
+        raise ValueError('域名格式无效')
+    value = raw.strip()
+    if '://' in value:
+        value = value.split('://', 1)[1]
+    value = value.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0].strip()
+    if ':' in value:
+        host, sep, port = value.rpartition(':')
+        if sep and port.isdecimal():
+            value = host
+    value = value.strip().rstrip('.').lower()
+    return validate_domain(value)
+
+
+def check_domain_dns(raw_domain, expect_ip=None):
+    domain = sanitize_domain(raw_domain)
+    if expect_ip is not None:
+        validate_ipv4(expect_ip)
+    ips = []
+    try:
+        for _, _, _, _, sockaddr in socket.getaddrinfo(domain, 443, socket.AF_INET):
+            ip = sockaddr[0]
+            if ip not in ips:
+                ips.append(ip)
+    except socket.gaierror:
+        ips = []
+    cf_proxied = any(is_cloudflare_proxy_ip(ip) for ip in ips)
+    if cf_proxied:
+        status = 'cf_proxied'
+        ok = False
+    elif not ips:
+        status = 'unresolved'
+        ok = False
+    elif expect_ip and expect_ip not in ips:
+        status = 'ip_mismatch'
+        ok = False
+    else:
+        status = 'ok'
+        ok = True
+    return {
+        'ok': ok,
+        'domain': domain,
+        'ips': ips,
+        'cloudflare_proxied': cf_proxied,
+        'matches_expect_ip': (expect_ip in ips) if expect_ip else bool(ips),
+        'status': status,
+    }
+
+
+def cert_days_left(cert_path):
+    try:
+        proc = subprocess.run(
+            ['openssl', 'x509', '-enddate', '-noout', '-in', cert_path],
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        line = proc.stdout.strip()
+        if not line.startswith('notAfter='):
+            return -1
+        date_str = line.split('=', 1)[1].strip()
+        dt = datetime.datetime.strptime(date_str, '%b %d %H:%M:%S %Y %Z').replace(
+            tzinfo=datetime.timezone.utc
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return int((dt - now).total_seconds() // 86400)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return -1
 
 
 def validate_ipv4(value):
@@ -4410,6 +4515,29 @@ server {{
 {http_block}'''
 
 
+def render_nginx_acme_http(domain, webroot, http_port=80):
+    domain = validate_domain(domain)
+    webroot = validate_safe_path(webroot, '静态站点目录')
+    if not 1 <= int(http_port) <= 65535:
+        raise ValueError('HTTP 端口无效')
+    return f'''# Managed by Telemt Dual-Hop (temporary ACME HTTP-01)
+server {{
+    listen {int(http_port)};
+    listen [::]:{int(http_port)};
+    server_name {domain};
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {{
+        root {webroot};
+    }}
+
+    location / {{
+        return 444;
+    }}
+}}
+'''
+
+
 def default_decoy_html(domain):
     domain = validate_domain(domain)
     return f'''<!DOCTYPE html>
@@ -4432,119 +4560,6 @@ def default_decoy_html(domain):
 </body>
 </html>
 '''
-
-
-def _derive_keys(passphrase, salt):
-    enc_pass = hashlib.pbkdf2_hmac(
-        'sha256', passphrase.encode('utf-8'), b'tdh-migrate-enc-v1:' + salt, 200000, dklen=32
-    ).hex()
-    mac_key = hashlib.pbkdf2_hmac(
-        'sha256', passphrase.encode('utf-8'), b'tdh-migrate-mac-v1:' + salt, 200000, dklen=32
-    )
-    return enc_pass, mac_key
-
-
-def _openssl_crypt(mode, data, enc_pass):
-    read_fd, write_fd = os.pipe()
-    try:
-        os.write(write_fd, (enc_pass + '\n').encode('ascii'))
-        os.close(write_fd)
-        write_fd = -1
-        flag = '-e' if mode == 'enc' else '-d'
-        proc = subprocess.run(
-            ['openssl', 'enc', '-aes-256-cbc', flag, '-pbkdf2', '-iter', '200000', '-salt', '-md', 'sha256', '-pass', f'fd:{read_fd}'],
-            input=data,
-            capture_output=True,
-            timeout=15,
-            pass_fds=(read_fd,),
-            check=True,
-        )
-        return proc.stdout
-    finally:
-        if write_fd >= 0:
-            os.close(write_fd)
-        os.close(read_fd)
-
-
-def _validate_migration_payload(payload):
-    if not isinstance(payload, dict):
-        raise ValueError('迁移包内容格式无效')
-    required = ('cluster_id', 'public_port', 'domain_a', 'domain_b', 'secret_a', 'secret_b',
-                'entry_b1_key', 'entry_b1_psk', 'entry_b2_key', 'entry_b2_psk',
-                'b1_public_ip', 'b1_wg_pub', 'b1_wg_port', 'b1_max_connections',
-                'b2_public_ip', 'b2_wg_pub', 'b2_wg_port', 'b2_max_connections',
-                'entry_max_connections')
-    for key in required:
-        if key not in payload:
-            raise ValueError(f'迁移包缺少字段：{key}')
-    if not HEX24_RE.fullmatch(str(payload['cluster_id'])):
-        raise ValueError('cluster_id 无效')
-    if not HEX32_RE.fullmatch(str(payload['secret_a'])) or not HEX32_RE.fullmatch(str(payload['secret_b'])):
-        raise ValueError('Secret 无效')
-    validate_domain(payload['domain_a'])
-    validate_domain(payload['domain_b'])
-    if not 1 <= int(payload['public_port']) <= 65535:
-        raise ValueError('public_port 无效')
-    for idx in ('1', '2'):
-        validate_ipv4(payload[f'b{idx}_public_ip'])
-        if not WG_KEY_RE.fullmatch(payload[f'b{idx}_wg_pub']):
-            raise ValueError(f'b{idx}_wg_pub 无效')
-        if not WG_KEY_RE.fullmatch(payload[f'entry_b{idx}_key']):
-            raise ValueError(f'entry_b{idx}_key 无效')
-        if not WG_KEY_RE.fullmatch(payload[f'entry_b{idx}_psk']):
-            raise ValueError(f'entry_b{idx}_psk 无效')
-        if not 1 <= int(payload[f'b{idx}_wg_port']) <= 65535:
-            raise ValueError(f'b{idx}_wg_port 无效')
-        if not 1000 <= int(payload[f'b{idx}_max_connections']) <= 30000:
-            raise ValueError(f'b{idx}_max_connections 无效')
-    if not 1000 <= int(payload['entry_max_connections']) <= 30000:
-        raise ValueError('entry_max_connections 无效')
-    return payload
-
-
-def migrate_pack(payload, passphrase):
-    if not passphrase or len(passphrase) < 8:
-        raise ValueError('迁移口令长度至少 8 位')
-    _validate_migration_payload(payload)
-    salt = os.urandom(16)
-    enc_pass, mac_key = _derive_keys(passphrase, salt)
-    plaintext = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    ciphertext = _openssl_crypt('enc', plaintext, enc_pass)
-    salt_b64 = base64.b64encode(salt).decode('ascii')
-    ct_b64 = base64.b64encode(ciphertext).decode('ascii')
-    mac_input = json.dumps({'v': 1, 'salt': salt_b64, 'ct': ct_b64}, sort_keys=True, separators=(',', ':')).encode('ascii')
-    mac = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
-    envelope = json.dumps({'v': 1, 'salt': salt_b64, 'ct': ct_b64, 'mac': mac}, sort_keys=True, separators=(',', ':')).encode('ascii')
-    return 'TDHM1.' + base64.urlsafe_b64encode(envelope).decode('ascii').rstrip('=')
-
-
-def migrate_unpack(token, passphrase):
-    if not isinstance(token, str) or not token.startswith('TDHM1.') or len(token) > 65536:
-        raise ValueError('迁移包前缀或长度无效')
-    if not passphrase:
-        raise ValueError('迁移口令不能为空')
-    encoded = token[6:]
-    try:
-        envelope = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
-        if set(envelope) != {'v', 'salt', 'ct', 'mac'} or envelope['v'] != 1:
-            raise ValueError('迁移包信封格式无效')
-        salt = base64.b64decode(envelope['salt'], validate=True)
-        ciphertext = base64.b64decode(envelope['ct'], validate=True)
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise ValueError('迁移包解码失败') from exc
-    if len(salt) != 16 or not ciphertext:
-        raise ValueError('迁移包内容长度无效')
-    enc_pass, mac_key = _derive_keys(passphrase, salt)
-    mac_input = json.dumps({'v': 1, 'salt': envelope['salt'], 'ct': envelope['ct']}, sort_keys=True, separators=(',', ':')).encode('ascii')
-    expected_mac = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(str(envelope['mac']), expected_mac):
-        raise ValueError('迁移包口令错误或数据已被篡改')
-    try:
-        plaintext = _openssl_crypt('dec', ciphertext, enc_pass)
-        payload = json.loads(plaintext.decode('utf-8'))
-    except (subprocess.SubprocessError, ValueError, UnicodeDecodeError) as exc:
-        raise ValueError('迁移包解密失败') from exc
-    return _validate_migration_payload(payload)
 
 
 def _print_vet(res, as_json):
@@ -4618,8 +4633,21 @@ def main(argv=None):
     p_ngx.add_argument('--http-port', type=int)
     p_ngx.add_argument('--html', action='store_true')
 
-    sub.add_parser('migrate-pack')
-    sub.add_parser('migrate-unpack')
+    p_san = sub.add_parser('sanitize-domain')
+    p_san.add_argument('domain')
+
+    p_dns = sub.add_parser('dns-check')
+    p_dns.add_argument('domain')
+    p_dns.add_argument('--expect-ip')
+    p_dns.add_argument('--json', action='store_true')
+
+    p_acme = sub.add_parser('render-nginx-acme')
+    p_acme.add_argument('--domain', required=True)
+    p_acme.add_argument('--webroot', required=True)
+    p_acme.add_argument('--http-port', type=int, default=80)
+
+    p_cert = sub.add_parser('cert-days')
+    p_cert.add_argument('cert_path')
 
     args = parser.parse_args(argv)
     try:
@@ -4641,17 +4669,22 @@ def main(argv=None):
             else:
                 sys.stdout.write(render_nginx_decoy(args.domain, args.cert, args.key, args.listen, args.webroot, args.http_port))
             return 0
-        if args.cmd == 'migrate-pack':
-            with os.fdopen(3, encoding='utf-8') as s_in, os.fdopen(4, encoding='utf-8') as p_in:
-                payload = json.load(s_in)
-                passphrase = p_in.read().rstrip('\r\n')
-            print(migrate_pack(payload, passphrase))
+        if args.cmd == 'sanitize-domain':
+            print(sanitize_domain(args.domain))
             return 0
-        if args.cmd == 'migrate-unpack':
-            with os.fdopen(3, encoding='utf-8') as s_in, os.fdopen(4, encoding='utf-8') as p_in:
-                token = s_in.read().strip()
-                passphrase = p_in.read().rstrip('\r\n')
-            print(json.dumps(migrate_unpack(token, passphrase), ensure_ascii=False))
+        if args.cmd == 'dns-check':
+            res = check_domain_dns(args.domain, expect_ip=args.expect_ip)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                ips_str = ', '.join(res['ips']) or '无'
+                print(f"域名 {res['domain']} -> A 记录: {ips_str} ({res['status']})")
+            return 0 if res['ok'] else 1
+        if args.cmd == 'render-nginx-acme':
+            sys.stdout.write(render_nginx_acme_http(args.domain, args.webroot, args.http_port))
+            return 0
+        if args.cmd == 'cert-days':
+            print(cert_days_left(args.cert_path))
             return 0
     except ValueError as exc:
         print(f'错误：{exc}', file=sys.stderr)
@@ -5222,6 +5255,14 @@ open_firewall_entry() {
   ufw allow from 0.0.0.0/0 to any port "$PORT_A" proto tcp comment 'telemt-dual-hop A' >/dev/null
   UFW_ADDED_A=1
   save_state
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+    ufw allow in on tdh1 from 10.77.1.2 to 10.77.1.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+    ufw allow in on tdh2 from 10.77.2.2 to 10.77.2.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+  fi
 }
 
 open_firewall_direct() {
@@ -6026,11 +6067,6 @@ manage_stealth() {
         ok "入口已平滑切换隐蔽配置（${STEALTH_DOMAIN_A}），现有连接保持不断开。"
       else
         (( maint )) || die "在单机或后端启用隐蔽配置会重启 Telemt，请加 --maintenance 确认（中转后端请先在入口排空）。"
-        local core_ver
-        core_ver=$(telemt_binary_is_expected --print-version 2>/dev/null || true)
-        if [[ $core_ver == "telemt 3.5.5"* ]]; then
-          die "当前核心 ${core_ver} 为旧版 3.5.5；请先运行 a core-upgrade --maintenance 升级到 3.5.17+。"
-        fi
         local unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A backup_conf="" had_conf=0 backup_toml="" ready=0 attempt
         if [[ $TDH_ROLE != direct ]]; then unit=telemt-dual-hop-telemt.service bind_ip=$LOCAL_WG_IP bind_port=$TDH_TELEMT_PORT; fi
         if [[ -f ${TDH_BASE}/stealth.conf ]]; then
@@ -6087,9 +6123,11 @@ manage_stealth() {
 }
 
 manage_decoy() {
-  local action=${1:-status} domain="" acme_mode=cf-dns port=8443 email=""
+  local action=${1:-status} domain="" acme_mode=http01 port=8443 email=""
   local webroot=/var/www/telemt-decoy cert_dir="${TDH_BASE}/decoy"
   local site_avail=/etc/nginx/sites-available/telemt-decoy.conf site_en=/etc/nginx/sites-enabled/telemt-decoy.conf
+  local default_en=/etc/nginx/sites-enabled/default default_avail=/etc/nginx/sites-available/default
+  local default_marker="${TDH_BASE}/decoy.disabled-default"
   local -a listen_args=()
   load_state || die "尚未安装。"
   require_current_state
@@ -6101,6 +6139,9 @@ manage_decoy() {
         warn "Nginx 伪装站服务未运行。"
       fi
       if [[ -f ${cert_dir}/fullchain.pem ]]; then
+        local days
+        days=$(stealth_python cert-days "${cert_dir}/fullchain.pem" 2>/dev/null || echo -1)
+        printf '证书有效期剩余：%s 天\n' "$days"
         openssl x509 -enddate -noout -in "${cert_dir}/fullchain.pem" 2>/dev/null || true
       fi
       if [[ -f ${TDH_BASE}/decoy.managed ]]; then
@@ -6108,7 +6149,14 @@ manage_decoy() {
       fi ;;
     remove)
       rm -f -- "$site_en" "$site_avail" "${TDH_BASE}/decoy.managed"
+      if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
+        ln -sfT -- "$default_avail" "$default_en" || true
+      fi
+      rm -f -- "$default_marker"
       safe_remove_tree "$webroot"
+      if command -v ufw >/dev/null 2>&1; then
+        ufw --force delete allow from 0.0.0.0/0 to any port 80 proto tcp comment 'telemt-dual-hop acme' >/dev/null 2>&1 || true
+      fi
       if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
         systemctl reload nginx >/dev/null 2>&1 || true
       fi
@@ -6116,7 +6164,7 @@ manage_decoy() {
     setup)
       shift || true
       domain=${1:-}
-      [[ -n $domain ]] || die "用法：a decoy setup <域名> [--acme cf-dns|http01] [--port 8443] [--email EMAIL]"
+      [[ -n $domain ]] || die "用法：a decoy setup <域名> [--acme http01|cf-dns] [--port 8443] [--email EMAIL]"
       shift || true
       while (( $# )); do
         case $1 in
@@ -6126,14 +6174,16 @@ manage_decoy() {
           *) die "未知参数：$1" ;;
         esac
       done
+      domain=$(stealth_python sanitize-domain "$domain") || die "域名格式无效。"
       if [[ ! $port =~ ^[0-9]+$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )); then die "伪装端口需为 1024-65535。"; fi
-      case $acme_mode in cf-dns|http01) ;; *) die "--acme 仅支持 cf-dns 或 http01。"; ;; esac
+      case $acme_mode in cf-dns|http01) ;; *) die "--acme 仅支持 http01 或 cf-dns。"; ;; esac
       if ! command -v nginx >/dev/null 2>&1; then
+        info "正在安装轻量 Nginx（nginx-light）……"
         apt_get_with_lock_wait update -qq
         apt_get_with_lock_wait install -y --no-install-recommends nginx-light || \
           apt_get_with_lock_wait install -y --no-install-recommends nginx
       fi
-      install -d -m 0755 "$webroot" "$webroot/.well-known/acme-challenge"
+      install -d -m 0755 "$webroot" "$webroot/.well-known/acme-challenge" /etc/nginx/sites-available /etc/nginx/sites-enabled
       install -d -m 0700 "$cert_dir"
       stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
         --key "${cert_dir}/privkey.pem" --listen "127.0.0.1:${port}" --webroot "$webroot" --html >"${webroot}/index.html"
@@ -6145,25 +6195,53 @@ manage_decoy() {
       local -a extra_http=()
       if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
       if [[ ! -x /root/.acme.sh/acme.sh ]]; then
+        info "正在安装 acme.sh 证书工具……"
         local acme_email_arg=()
         if [[ -n $email ]]; then acme_email_arg=(-s "email=$email"); fi
         curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s "${acme_email_arg[@]}" >/dev/null
       fi
-      if [[ $acme_mode == cf-dns ]]; then
+      if [[ $acme_mode == http01 ]]; then
+        # Temporarily bootstrap HTTP-80 challenge endpoint BEFORE calling acme.sh.
+        if [[ -L $default_en ]] && [[ $(readlink -f "$default_en" 2>/dev/null || true) == "$default_avail" ]]; then
+          rm -f -- "$default_en"
+          printf '1\n' | write_private_file "$default_marker" 0600
+        fi
+        stealth_python render-nginx-acme --domain "$domain" --webroot "$webroot" --http-port 80 >"$site_avail"
+        chmod 0644 "$site_avail"
+        ln -sfT -- "$site_avail" "$site_en"
+        nginx -t || die "临时 HTTP-01 Nginx 配置校验失败（请检查是否已有其他程序占用 80 端口）。"
+        systemctl enable --now nginx.service
+        systemctl reload nginx.service
+        if [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
+          ufw allow from 0.0.0.0/0 to any port 80 proto tcp comment 'telemt-dual-hop acme' >/dev/null 2>&1 || true
+        fi
+        info "正在通过 Let's Encrypt HTTP-01 自动申请 ${domain} 证书……"
+        if ! /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256 --server letsencrypt; then
+          rm -f -- "$site_en" "$site_avail"
+          if [[ -f $default_marker && ! -e $default_en && -f $default_avail ]]; then
+            ln -sfT -- "$default_avail" "$default_en" || true
+            rm -f -- "$default_marker"
+          fi
+          if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx >/dev/null 2>&1 || true
+          fi
+          die "HTTP-01 证书申请失败。请确认 DNS 已解析到本机（灰色仅 DNS）、云厂商安全组放行 TCP 80，或改用 Cloudflare DNS API。"
+        fi
+      else
         if [[ -z ${CF_Token:-} ]]; then
-          CF_Token=$(prompt_secret "请输入 Cloudflare DNS-Edit API Token（不会写入脚本日志）")
+          info "获取方式：Cloudflare → 我的个人资料 → API 令牌 → 创建令牌（编辑区域 DNS）"
+          CF_Token=$(prompt_secret "请粘贴 Cloudflare API Token（输入隐藏）")
           export CF_Token
         fi
-        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256
-      else
-        /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256
+        info "正在通过 Cloudflare DNS API（Let's Encrypt）申请 ${domain} 证书……"
+        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256 --server letsencrypt || \
+          die "Cloudflare DNS API 证书申请失败，请检查 Token 权限与域名归属。"
       fi
       /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
         --key-file "${cert_dir}/privkey.pem" \
         --fullchain-file "${cert_dir}/fullchain.pem" \
         --reloadcmd "systemctl reload nginx"
       chmod 0600 "${cert_dir}/privkey.pem"
-      install -d -m 0755 /etc/nginx/sites-available /etc/nginx/sites-enabled
       stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
         --key "${cert_dir}/privkey.pem" "${listen_args[@]}" --webroot "$webroot" "${extra_http[@]}" >"$site_avail"
       chmod 0644 "$site_avail"
@@ -6171,10 +6249,10 @@ manage_decoy() {
       nginx -t || die "Nginx 伪装配置校验失败。"
       systemctl enable --now nginx.service
       systemctl reload nginx.service
-      printf '%s %s\n' "$domain" "$port" | write_private_file "${TDH_BASE}/decoy.managed" 0600
-      ok "本地 Nginx TLS 1.3 伪装站已就绪（${domain} -> 仅回环/WG:${port}）。" ;;
+      printf '%s %s %s\n' "$domain" "$port" "$acme_mode" | write_private_file "${TDH_BASE}/decoy.managed" 0600
+      ok "本地 Nginx TLS 1.3 伪装站已就绪（${domain} -> 仅回环/WG:${port}，证书方式：${acme_mode}）。" ;;
     *)
-      die "用法：a decoy [status|setup <域名> [--acme cf-dns|http01] [--port 8443]|remove]" ;;
+      die "用法：a decoy [status|setup <域名> [--acme http01|cf-dns] [--port 8443]|remove]" ;;
   esac
 }
 
@@ -6203,108 +6281,6 @@ run_stealth_check() {
   fi
   if (( as_json )); then args+=(--json); fi
   stealth_python "${args[@]}"
-}
-
-manage_entry_migrate() {
-  local action=${1:-}
-  case $action in
-    export)
-      load_state || die "尚未安装。"
-      require_current_state
-      [[ $TDH_ROLE == entry ]] || die "entry-migrate export 只能在入口运行。"
-      local pass1 pass2 payload entry_policy="" stealth_conf=""
-      pass1=$(prompt_secret "请设置迁移包加密口令（至少 8 位）")
-      pass2=$(prompt_secret "请再次输入迁移包加密口令")
-      [[ $pass1 == "$pass2" && ${#pass1} -ge 8 ]] || die "两次口令不一致或长度不足 8 位。"
-      if [[ -f ${TDH_BASE}/entry-policy.conf ]]; then entry_policy=$(<"${TDH_BASE}/entry-policy.conf"); fi
-      if [[ -f ${TDH_BASE}/stealth.conf ]]; then stealth_conf=$(<"${TDH_BASE}/stealth.conf"); fi
-      payload=$(CLUSTER_ID="$CLUSTER_ID" PORT_A="$PORT_A" TDH_DOMAIN_A="$TDH_DOMAIN_A" TDH_DOMAIN_B="$TDH_DOMAIN_B" \
-        SECRET_A="$SECRET_A" SECRET_B="$SECRET_B" ENTRY_MAX_CONNECTIONS="$ENTRY_MAX_CONNECTIONS" \
-        B1_PUBLIC_IP="$B1_PUBLIC_IP" B1_WG_PUB="$B1_WG_PUB" B1_WG_PORT="$B1_WG_PORT" B1_MAX_CONNECTIONS="$B1_MAX_CONNECTIONS" \
-        B2_PUBLIC_IP="$B2_PUBLIC_IP" B2_WG_PUB="$B2_WG_PUB" B2_WG_PORT="$B2_WG_PORT" B2_MAX_CONNECTIONS="$B2_MAX_CONNECTIONS" \
-        TDH_M_B1_KEY="$(<"${TDH_KEY_DIR}/entry-b1.key")" TDH_M_B1_PSK="$(<"${TDH_KEY_DIR}/entry-b1.psk")" \
-        TDH_M_B2_KEY="$(<"${TDH_KEY_DIR}/entry-b2.key")" TDH_M_B2_PSK="$(<"${TDH_KEY_DIR}/entry-b2.psk")" \
-        TDH_M_ENTRY_POLICY="$entry_policy" TDH_M_STEALTH_CONF="$stealth_conf" \
-        python3 -I -c 'import json,os; print(json.dumps({
-          "cluster_id": os.environ["CLUSTER_ID"], "public_port": int(os.environ["PORT_A"]),
-          "domain_a": os.environ["TDH_DOMAIN_A"], "domain_b": os.environ["TDH_DOMAIN_B"],
-          "secret_a": os.environ["SECRET_A"], "secret_b": os.environ["SECRET_B"],
-          "entry_max_connections": int(os.environ["ENTRY_MAX_CONNECTIONS"]),
-          "entry_b1_key": os.environ["TDH_M_B1_KEY"].strip(), "entry_b1_psk": os.environ["TDH_M_B1_PSK"].strip(),
-          "entry_b2_key": os.environ["TDH_M_B2_KEY"].strip(), "entry_b2_psk": os.environ["TDH_M_B2_PSK"].strip(),
-          "b1_public_ip": os.environ["B1_PUBLIC_IP"], "b1_wg_pub": os.environ["B1_WG_PUB"],
-          "b1_wg_port": int(os.environ["B1_WG_PORT"]), "b1_max_connections": int(os.environ["B1_MAX_CONNECTIONS"]),
-          "b2_public_ip": os.environ["B2_PUBLIC_IP"], "b2_wg_pub": os.environ["B2_WG_PUB"],
-          "b2_wg_port": int(os.environ["B2_WG_PORT"]), "b2_max_connections": int(os.environ["B2_MAX_CONNECTIONS"]),
-          "entry_policy": os.environ["TDH_M_ENTRY_POLICY"], "stealth_conf": os.environ["TDH_M_STEALTH_CONF"],
-        }))')
-      title "加密入口迁移包（请妥善保管，切勿上传公开仓库）"
-      stealth_python migrate-pack 3<<<"$payload" 4<<<"$pass1" ;;
-    import)
-      [[ ! -f $TDH_STATE ]] || die "本机已初始化，无法执行入口导入。"
-      assert_fresh_install_paths
-      check_os
-      local token pass unpacked
-      token=$(prompt_secret "请粘贴 TDHM1 入口迁移包")
-      pass=$(prompt_secret "请输入迁移包解密口令")
-      unpacked=$(stealth_python migrate-unpack 3<<<"$token" 4<<<"$pass") || die "迁移包解密或校验失败。"
-      install_packages entry
-      select_public_ipv4 ENTRY_PUBLIC_IP "新入口 VPS 公网 IPv4"
-      validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "新入口必须是可路由的公网 IPv4。"
-      install -d -m 0700 "$TDH_BASE" "$TDH_KEY_DIR"
-      CLUSTER_ID=$(jq -r '.cluster_id' <<<"$unpacked")
-      PORT_A=$(jq -r '.public_port' <<<"$unpacked"); PORT_B=$PORT_A
-      SECRET_A=$(jq -r '.secret_a' <<<"$unpacked"); SECRET_B=$(jq -r '.secret_b' <<<"$unpacked")
-      ENTRY_MAX_CONNECTIONS=$(jq -r '.entry_max_connections' <<<"$unpacked")
-      B1_PUBLIC_IP=$(jq -r '.b1_public_ip' <<<"$unpacked"); B1_WG_PUB=$(jq -r '.b1_wg_pub' <<<"$unpacked")
-      B1_WG_PORT=$(jq -r '.b1_wg_port' <<<"$unpacked"); B1_MAX_CONNECTIONS=$(jq -r '.b1_max_connections' <<<"$unpacked")
-      B2_PUBLIC_IP=$(jq -r '.b2_public_ip' <<<"$unpacked"); B2_WG_PUB=$(jq -r '.b2_wg_pub' <<<"$unpacked")
-      B2_WG_PORT=$(jq -r '.b2_wg_port' <<<"$unpacked"); B2_MAX_CONNECTIONS=$(jq -r '.b2_max_connections' <<<"$unpacked")
-      jq -r '.entry_b1_key' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b1.key" 0600
-      jq -r '.entry_b1_psk' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b1.psk" 0600
-      jq -r '.entry_b2_key' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b2.key" 0600
-      jq -r '.entry_b2_psk' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b2.psk" 0600
-      local ep sc
-      ep=$(jq -r '.entry_policy // ""' <<<"$unpacked")
-      sc=$(jq -r '.stealth_conf // ""' <<<"$unpacked")
-      if [[ -n $ep ]]; then printf '%s\n' "$ep" | write_private_file "${TDH_BASE}/entry-policy.conf" 0600; fi
-      if [[ -n $sc ]]; then printf '%s\n' "$sc" | write_private_file "${TDH_BASE}/stealth.conf" 0600; fi
-      TDH_ROLE=entry CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION
-      B1_REGISTERED=1 B2_REGISTERED=1 INSTALL_PHASE=activating
-      LINK_A=$(printf '%s' "$TDH_DOMAIN_A" | od -An -tx1 | tr -d ' \n' | { read -r hx; printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s' "$ENTRY_PUBLIC_IP" "$PORT_A" "$SECRET_A" "$hx"; })
-      LINK_B=$(printf '%s' "$TDH_DOMAIN_B" | od -An -tx1 | tr -d ' \n' | { read -r hx; printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s' "$ENTRY_PUBLIC_IP" "$PORT_B" "$SECRET_B" "$hx"; })
-      save_state
-      complete_entry
-      title "请在两台后端各执行一次以下放行更新命令（后端无需重装）："
-      printf '  sudo a entry-migrate rebind-entry-ip %s\n' "$ENTRY_PUBLIC_IP"
-      printf '若使用 Cloudflare 灰云域名，只需把 A 记录改为 %s（TTL 60s），社区链接完全不变！\n' "$ENTRY_PUBLIC_IP" ;;
-    rebind-entry-ip)
-      local new_ip=${2:-} old_ip
-      load_state || die "尚未安装。"
-      require_current_state
-      [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "rebind-entry-ip 仅适用于后端节点。"
-      validate_public_ipv4 "$new_ip" || die "请指定有效的新入口公网 IPv4。"
-      [[ $new_ip != "$BACKEND_PUBLIC_IP" ]] || die "入口与后端不能使用相同 IPv4。"
-      old_ip=$ENTRY_PUBLIC_IP
-      if [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
-        ufw allow from "$new_ip" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop wg' >/dev/null || die "无法添加新入口 UFW 放行。"
-        if [[ -n $old_ip && $old_ip != "$new_ip" ]]; then
-          ufw --force delete allow from "$old_ip" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop wg' >/dev/null 2>&1 || true
-        fi
-      fi
-      ENTRY_PUBLIC_IP=$new_ip
-      save_state
-      local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
-      local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
-      local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
-      load_stealth_policy
-      if [[ -z ${STEALTH_LINK_HOST:-} ]]; then
-        write_telemt_config "$LOCAL_WG_IP" "$TDH_TELEMT_PORT" "$TDH_API_PORT" "$PORT_A"
-      fi
-      ok "已更新受信任入口 IP：${old_ip} -> ${new_ip}（无需重装后端，WireGuard 自动切换）。" ;;
-    *)
-      die "用法：a entry-migrate [export|import|rebind-entry-ip <NEW_IP>]" ;;
-  esac
 }
 
 write_haproxy_unit() {
@@ -6590,14 +6566,19 @@ direct_api_is_ready() {
 }
 
 wait_for_direct_ready() {
-  local deadline=$((SECONDS + ${1:-60})) remaining link
+  local deadline=$((SECONDS + ${1:-60})) remaining link target_domain=$TDH_DOMAIN_A
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_DOMAIN_A ]]; then target_domain=$STEALTH_DOMAIN_A; fi
   while (( (remaining = deadline - SECONDS) > 0 )); do
     if (( remaining > 5 )); then remaining=5; fi
     if direct_api_is_ready "$remaining" 2>/dev/null; then
       remaining=$((deadline - SECONDS))
       (( remaining > 0 )) || break
       if (( remaining > 5 )); then remaining=5; fi
-      if link=$(query_telemt_link "$TDH_API_PORT" line_a "$TDH_DOMAIN_A" "$remaining" 2>/dev/null) &&
+      if link=$(query_telemt_link "$TDH_API_PORT" line_a "$target_domain" "$remaining" 2>/dev/null) &&
          [[ -n $link ]]; then
         printf '%s\n' "$link"
         return 0
@@ -6615,9 +6596,18 @@ join_core_version_is_compatible() {
 # The two relay links must come from the same authenticated /v1/users snapshot.
 wait_backend_links() {
   local deadline=$((SECONDS+${1:-60})) remaining suffix_a suffix_b pair
+  local domain_a=$TDH_DOMAIN_A domain_b=$TDH_DOMAIN_B
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+  fi
   RESPONSE_LINK_A='' RESPONSE_LINK_B=''
-  suffix_a=$(printf '%s' "$TDH_DOMAIN_A" | od -An -tx1 | tr -d ' \n')
-  suffix_b=$(printf '%s' "$TDH_DOMAIN_B" | od -An -tx1 | tr -d ' \n')
+  suffix_a=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
+  suffix_b=$(printf '%s' "$domain_b" | od -An -tx1 | tr -d ' \n')
   while (( (remaining=deadline-SECONDS) > 0 )); do
     if (( remaining > 5 )); then remaining=5; fi
     if pair=$(query_telemt_api "$TDH_API_PORT" /v1/users "$remaining" 2>/dev/null |
@@ -6796,7 +6786,7 @@ prepare_bbr_kernel() (
   env=$(grub-editenv list) || return 1
   if grep -Eq '^(next_entry|saved_entry)=.' <<<"$env"; then warn "已有 GRUB 启动选择，保留当前设置。"; return 0; fi
   boot_entry=$(grub_kernel_entry "$release") || return 1
-  info "BBRv3  1/3  正在下载内核，原内核会保留。"
+  info "BBRv3  1/3  正在下载内核（约 100 MB），原内核会保留。"
   tmp=$(mktemp -d) || return 1
   trap 'rm -f -- "$tmp/$TDH_BBR_DEB"; rmdir -- "$tmp"' EXIT
   for source in "https://downloads.sourceforge.net/project/xanmod/releases/lts/6.18.67-xanmod1/$TDH_BBR_KERNEL" \
@@ -6808,7 +6798,7 @@ prepare_bbr_kernel() (
     fi
   done
   (( downloaded )) || return 1
-  info "BBRv3  2/3  正在校验并安装，可能需要几分钟。"
+  info "BBRv3  2/3  正在校验并安装内核、生成启动镜像 initramfs（单核约需 1-3 分钟，请勿中断）。"
   printf '%s  %s\n' "$TDH_BBR_SHA256" "$tmp/$TDH_BBR_DEB" | sha256sum -c - >/dev/null || return 1
   mkdir -p /etc/default/grub.d || return 1
   trusted_local_directory /etc/default/grub.d || return 1
@@ -6852,7 +6842,7 @@ prepare_direct_kernel() {
 }
 
 install_direct() {
-  local public_ip="" stock_kernel=0
+  local public_ip="" stock_kernel=0 opt_domain="" opt_acme=http01 opt_decoy_port=8443
   while (( $# )); do
     case $1 in
       --public-ip)
@@ -6861,8 +6851,19 @@ install_direct() {
         fi
         public_ip=$2
         shift 2 ;;
+      --domain)
+        [[ $# -ge 2 ]] || die "--domain 需要指定域名。"
+        opt_domain=$(stealth_python sanitize-domain "$2") || die "域名格式无效。"
+        shift 2 ;;
+      --acme)
+        case ${2:-} in http01|cf-dns) opt_acme=$2 ;; *) die "--acme 仅支持 http01 或 cf-dns。" ;; esac
+        shift 2 ;;
+      --decoy-port)
+        if [[ ! ${2:-} =~ ^[0-9]+$ ]] || (( 10#$2 < 1024 || 10#$2 > 65535 )); then die "--decoy-port 需为 1024-65535。"; fi
+        opt_decoy_port=$(( 10#$2 ))
+        shift 2 ;;
       --stock-kernel) stock_kernel=1; shift ;;
-      *) die "用法：a direct [--public-ip IPv4] [--stock-kernel]" ;;
+      *) die "用法：a direct [--public-ip IPv4] [--stock-kernel] [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT]" ;;
     esac
   done
   if [[ -f $TDH_STATE ]]; then
@@ -6894,7 +6895,9 @@ install_direct() {
   ENTRY_PUBLIC_IP=$public_ip
   if [[ -z $ENTRY_PUBLIC_IP ]]; then select_public_ipv4 ENTRY_PUBLIC_IP "单机 VPS 公网 IPv4"; fi
   validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "单机 VPS 必须有可路由的公网 IPv4。"
-  check_front_domain "$TDH_DOMAIN_A"
+  if [[ -z $opt_domain ]]; then
+    check_front_domain "$TDH_DOMAIN_A"
+  fi
   BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
   BACKEND_BUFFER_BUDGET_BYTES=$(calculate_direct_buffer_budget) || die "无法计算 Direct-DC 缓冲预算。"
   TDH_ROLE=direct CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION PORT_A=$TDH_PUBLIC_PORT
@@ -6902,11 +6905,27 @@ install_direct() {
   API_TOKEN=$(rand_hex 32)
   TX_ACTIVE=1 TX_KIND=direct TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing
   save_state
+  if [[ -n $opt_domain ]]; then
+    manage_decoy setup "$opt_domain" --acme "$opt_acme" --port "$opt_decoy_port"
+    local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
+    local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
+    local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
+    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    save_stealth_policy
+  fi
   finish_direct_install "$stock_kernel"
 }
 
 finish_direct_install() {
-  local stock_kernel=$1
+  local stock_kernel=$1 expected_domain=$TDH_DOMAIN_A expected_host=$ENTRY_PUBLIC_IP
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    expected_domain=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    expected_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+  fi
   busy_begin
   ensure_telemt_user
   if [[ -e $TDH_BIN ]]; then
@@ -6933,12 +6952,20 @@ finish_direct_install() {
   systemctl --quiet enable --now "$TDH_DIRECT_UNIT"
   local link
   link=$(wait_for_direct_ready) || die "单机 Telemt 在 60 秒内未就绪。"
-  LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || \
+  LINK_A=$(normalize_and_validate_link "$link" "$PORT_A" "$SECRET_A" "$expected_domain" "$expected_host") || \
     die "单机链接校验失败。"
   if ! telemt_listener_is_owned 0.0.0.0 "$PORT_A" || ! telemt_api_is_owned; then
     die "单机服务监听范围或进程归属异常。"
   fi
-  verify_front_tls 127.0.0.1 "$PORT_A" "$TDH_DOMAIN_A" || die "单机普通 TLS 回落验证失败。"
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+    info "执行本地伪装站与 6 向量防封锁自检……"
+    if ! stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "$expected_domain" \
+        --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT"; then
+      warn "部分探测向量存在提醒或异常，服务已启动，稍后可在面板「2. 域名伪装与防封锁中心」复查。"
+    fi
+  else
+    verify_front_tls 127.0.0.1 "$PORT_A" "$expected_domain" || die "单机普通 TLS 回落验证失败。"
+  fi
   open_firewall_direct
   save_state
   install_self
@@ -6953,8 +6980,8 @@ finish_direct_install() {
     fi
   fi
   busy_end
-  info "安装完成。输入 a 管理，a links 可再次查看链接。请妥善保管以下链接。"
-  printf '%s\n' "$LINK_A"
+  info "安装完成。输入 a 打开控制面板，a links 可再次查看链接。请妥善保管以下链接。"
+  show_links
 }
 
 install_backend() {
@@ -6971,7 +6998,7 @@ install_backend() {
   code=$(prompt_secret "请粘贴$label 加入码（输入隐藏）")
   decoded=$(decode_join_code "$code") || die "无法解析 Join Code。"
   mapfile -t fields <<<"$decoded"
-  (( ${#fields[@]} == 17 )) || die "Join Code 字段数量异常。"
+  (( ${#fields[@]} == 17 || ${#fields[@]} == 22 )) || die "Join Code 字段数量异常。"
   CLUSTER_ID=${fields[0]} TDH_ROLE=${fields[1]} ENTRY_PUBLIC_IP=${fields[2]}
   CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION PORT_A=${fields[3]} PORT_B=${fields[3]}
   [[ ${fields[4]} == "$TDH_DOMAIN_A" ]] || die "线路 A 伪装域名不是 ${TDH_DOMAIN_A}。"
@@ -7019,8 +7046,22 @@ install_backend() {
   [[ ! -e "/etc/wireguard/tdh-b1.conf" && ! -e "/etc/wireguard/tdh-b2.conf" ]] || \
     die "检测到残留的 tdh-b1/tdh-b2 WireGuard 配置。"
 
-  check_front_domain "$TDH_DOMAIN_A"
-  check_front_domain "$TDH_DOMAIN_B"
+  if [[ -n ${fields[17]:-} ]]; then
+    local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A="${fields[17]}"
+    local STEALTH_DOMAIN_B="${fields[18]:-${fields[17]}}"
+    local STEALTH_LINK_HOST="${fields[19]:-}"
+    local STEALTH_DECOY_MODE="${fields[20]:-none}"
+    local STEALTH_DECOY_PORT="${fields[21]:-8443}"
+    local STEALTH_DECOY_HOST="$ENTRY_WG_IP"
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=1
+    local STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    if [[ $STEALTH_DECOY_MODE != local_nginx ]]; then STEALTH_DECOY_HOST=127.0.0.1; fi
+    info "已从加入码自动同步伪装域名：${STEALTH_DOMAIN_A}（源站模式：${STEALTH_DECOY_MODE}）"
+    save_stealth_policy
+  else
+    check_front_domain "$TDH_DOMAIN_A"
+    check_front_domain "$TDH_DOMAIN_B"
+  fi
   TX_ACTIVE=1 TX_KIND=$requested_role TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing PENDING_PSK=$wg_psk
   API_TOKEN=$(rand_hex 32)
   BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
@@ -7060,8 +7101,18 @@ finish_backend_install() {
   systemctl --quiet enable --now telemt-dual-hop-health-agent.service
 
   wait_backend_links || die "60 秒内未取得完整双线路链接，请检查服务状态和本地管理接口。"
-  normalize_and_validate_link "$RESPONSE_LINK_A" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A" >/dev/null || die "线路 A 链接校验失败。"
-  normalize_and_validate_link "$RESPONSE_LINK_B" "$PORT_B" "$SECRET_B" "$TDH_DOMAIN_B" >/dev/null || die "线路 B 链接校验失败。"
+  local expected_da=$TDH_DOMAIN_A expected_db=$TDH_DOMAIN_B expected_lh=$ENTRY_PUBLIC_IP
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    expected_da=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    expected_db=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+    expected_lh=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+  fi
+  normalize_and_validate_link "$RESPONSE_LINK_A" "$PORT_A" "$SECRET_A" "$expected_da" "$expected_lh" >/dev/null || die "线路 A 链接校验失败。"
+  normalize_and_validate_link "$RESPONSE_LINK_B" "$PORT_B" "$SECRET_B" "$expected_db" "$expected_lh" >/dev/null || die "线路 B 链接校验失败。"
 
   backend_priv="${TDH_KEY_DIR}/backend.key"
   backend_pub=$(wg pubkey <"$backend_priv")
@@ -7105,6 +7156,33 @@ show_join_codes() {
 }
 
 init_entry() {
+  local opt_domain="" opt_acme=http01 opt_decoy_port=8443 opt_route="" opt_pct=70 opt_splice=""
+  while (( $# )); do
+    case $1 in
+      --domain)
+        [[ $# -ge 2 ]] || die "--domain 需要指定域名。"
+        opt_domain=$(stealth_python sanitize-domain "$2") || die "域名格式无效。"
+        shift 2 ;;
+      --acme)
+        case ${2:-} in http01|cf-dns) opt_acme=$2 ;; *) die "--acme 仅支持 http01 或 cf-dns。" ;; esac
+        shift 2 ;;
+      --decoy-port)
+        if [[ ! ${2:-} =~ ^[0-9]+$ ]] || (( 10#$2 < 1024 || 10#$2 > 65535 )); then die "--decoy-port 需为 1024-65535。"; fi
+        opt_decoy_port=$(( 10#$2 ))
+        shift 2 ;;
+      --route)
+        case ${2:-} in spillover|failover) opt_route=$2 ;; *) die "--route 仅支持 spillover 或 failover。" ;; esac
+        shift 2 ;;
+      --spillover-pct)
+        if [[ ! ${2:-} =~ ^[0-9]+$ ]] || (( 10#$2 < 30 || 10#$2 > 95 )); then die "--spillover-pct 需为 30-95。"; fi
+        opt_pct=$(( 10#$2 ))
+        shift 2 ;;
+      --splice)
+        case ${2:-} in 0|1) opt_splice=$2 ;; *) die "--splice 仅支持 0 或 1。" ;; esac
+        shift 2 ;;
+      *) die "用法：a entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1]" ;;
+    esac
+  done
   [[ ! -f $TDH_STATE ]] || die "本机已经初始化；请运行管理菜单。"
   assert_fresh_install_paths
   check_os
@@ -7123,10 +7201,12 @@ init_entry() {
   port_is_free_tcp "$TDH_PUBLIC_PORT" || die "TCP ${TDH_PUBLIC_PORT} 已被占用；双 SNI 模式必须独占该端口。"
   [[ ! -e /etc/systemd/system/telemt-dual-hop-haproxy.service ]] || die "检测到残留入口服务。"
   [[ ! -e /etc/wireguard/tdh1.conf && ! -e /etc/wireguard/tdh2.conf ]] || die "检测到残留入口 WireGuard 配置。"
-  check_front_domain "$TDH_DOMAIN_A"
-  check_front_domain "$TDH_DOMAIN_B"
-  check_china_dns_apple_owned "$TDH_DOMAIN_A"
-  check_china_dns_apple_owned "$TDH_DOMAIN_B"
+  if [[ -z $opt_domain ]]; then
+    check_front_domain "$TDH_DOMAIN_A"
+    check_front_domain "$TDH_DOMAIN_B"
+    check_china_dns_apple_owned "$TDH_DOMAIN_A"
+    check_china_dns_apple_owned "$TDH_DOMAIN_B"
+  fi
 
   TX_ACTIVE=1 TX_KIND=entry TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing
   TDH_ROLE="entry"
@@ -7144,6 +7224,17 @@ init_entry() {
   ENROLL_TOKEN_B2=$(rand_hex 32)
   B1_REGISTERED=0 B2_REGISTERED=0
   save_state
+  if [[ -n $opt_route || -n $opt_splice ]]; then
+    save_entry_policy "${opt_route:-failover}" "$opt_pct" 70 30 "${opt_splice:-0}"
+  fi
+  if [[ -n $opt_domain ]]; then
+    manage_decoy setup "$opt_domain" --acme "$opt_acme" --port "$opt_decoy_port"
+    local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
+    local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
+    local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
+    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    save_stealth_policy
+  fi
   finish_entry_identity
 }
 
@@ -7186,8 +7277,18 @@ register_response() {
   validate_wg_key "$wg_pub" || die "后端 WireGuard 公钥无效。"
   validate_port "$wg_port" || die "后端 WireGuard 端口无效。"
   validate_connection_limit "$max_connections" || die "后端容量上限无效。"
-  normalized_a=$(normalize_and_validate_link "$response_a" "$PORT_A" "$SECRET_A" "$TDH_DOMAIN_A") || die "线路 A 链接校验失败。"
-  normalized_b=$(normalize_and_validate_link "$response_b" "$PORT_B" "$SECRET_B" "$TDH_DOMAIN_B") || die "线路 B 链接校验失败。"
+  local expected_da=$TDH_DOMAIN_A expected_db=$TDH_DOMAIN_B expected_lh=$ENTRY_PUBLIC_IP
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    expected_da=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    expected_db=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+    expected_lh=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+  fi
+  normalized_a=$(normalize_and_validate_link "$response_a" "$PORT_A" "$SECRET_A" "$expected_da" "$expected_lh") || die "线路 A 链接校验失败。"
+  normalized_b=$(normalize_and_validate_link "$response_b" "$PORT_B" "$SECRET_B" "$expected_db" "$expected_lh") || die "线路 B 链接校验失败。"
 
   if [[ -n $LINK_A && $LINK_A != "$normalized_a" ]] || [[ -n $LINK_B && $LINK_B != "$normalized_b" ]]; then
     die "两个后端生成的链接不一致，拒绝启用。"
@@ -7306,6 +7407,16 @@ complete_entry() {
   INSTALL_PHASE=ready
   save_state
   ok "三机集群启用成功。"
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_stealth_policy
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+    info "执行入口本地伪装站与 6 向量防封锁自检……"
+    stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}" \
+      --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT" || \
+      warn "部分探测向量存在提醒，稍后可在面板「2. 域名伪装与防封锁中心」复查。"
+  fi
   show_links
 }
 
@@ -7327,8 +7438,8 @@ show_links() {
       title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
       printf '%s\n' "$custom_link"
       if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
-        title "备用直连 IP 链接（TCP $PORT_A）"
-        printf '%s\n' "$LINK_A"
+        title "备用直连 IP 链接（TCP $PORT_A，相同伪装域名）"
+        printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s\n' "$ENTRY_PUBLIC_IP" "$PORT_A" "$SECRET_A" "$domain_hex"
       fi
       return
     fi
@@ -7338,19 +7449,19 @@ show_links() {
   fi
   [[ $TDH_ROLE == entry ]] || die "连接链接只在入口显示。"
   [[ $INSTALL_PHASE == ready && -n $LINK_A && -n $LINK_B ]] || die "入口尚未启用，请先完成配对和安装。"
-  if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_LINK_HOST || -n $STEALTH_DOMAIN_A ]]; then
-    domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
-    link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
-    domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
-    custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
-    title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
-    printf '%s\n' "$custom_link"
-    if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
-      title "备用入口 IP 链接 A（${TDH_DOMAIN_A}）"
-      printf '%s\n' "$LINK_A"
+    if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_LINK_HOST || -n $STEALTH_DOMAIN_A ]]; then
+      domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+      link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+      domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
+      custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
+      title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
+      printf '%s\n' "$custom_link"
+      if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
+        title "备用入口 IP 链接（TCP $PORT_A，相同伪装域名）"
+        printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s\n' "$ENTRY_PUBLIC_IP" "$PORT_A" "$SECRET_A" "$domain_hex"
+      fi
+      return
     fi
-    return
-  fi
   if state_is_current; then
     title "线路 A（${TDH_DOMAIN_A}，入口 $PORT_A，主 VPS1 / 备 VPS2）"
   else
@@ -8421,7 +8532,13 @@ uninstall_all() {
   fi
   if [[ -f ${TDH_BASE}/decoy.managed ]]; then
     rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf
+    if [[ -f ${TDH_BASE}/decoy.disabled-default && ! -e /etc/nginx/sites-enabled/default && -f /etc/nginx/sites-available/default ]]; then
+      ln -sfT -- /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default || true
+    fi
     safe_remove_tree /var/www/telemt-decoy
+    if command -v ufw >/dev/null 2>&1; then
+      ufw --force delete allow from 0.0.0.0/0 to any port 80 proto tcp comment 'telemt-dual-hop acme' >/dev/null 2>&1 || true
+    fi
     if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
       systemctl reload nginx >/dev/null 2>&1 || true
     fi
@@ -9436,16 +9553,244 @@ panel_clear() {
   fi
 }
 
+read_panel_line() {
+  local prompt=$1 default=${2:-} answer=""
+  local suffix=""
+  if [[ -n $default ]]; then suffix=" [$default]"; fi
+  if ! IFS= read -r -p "${prompt}${suffix}: " answer </dev/tty; then
+    printf '\n' >&2
+    PANEL_EXIT_REQUESTED=1
+    return 1
+  fi
+  PANEL_LINE=${answer:-$default}
+}
+
+panel_host_brief() {
+  local cpus mem_mb swap_mb mem_g swap_txt
+  cpus=$(nproc 2>/dev/null || echo '?')
+  mem_mb=$(awk '/MemTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0)
+  swap_mb=$(awk '/SwapTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ $mem_mb =~ ^[0-9]+$ ]] && (( 10#$mem_mb > 0 )); then
+    mem_g=$(awk -v m="$mem_mb" 'BEGIN{printf "%.1fG", m/1024}')
+  else
+    mem_g='?'
+  fi
+  if [[ $swap_mb =~ ^[0-9]+$ ]] && (( 10#$swap_mb > 0 )); then
+    swap_txt=$(awk -v s="$swap_mb" 'BEGIN{if (s>=1024) printf "%.1fG", s/1024; else printf "%dM", s}')
+  else
+    swap_txt='0'
+  fi
+  printf '%sC/%s (Swap %s)' "$cpus" "$mem_g" "$swap_txt"
+}
+
+wizard_detect_ipv4() {
+  local ip=""
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+  if [[ -n $ip ]] && validate_public_ipv4 "$ip" 2>/dev/null; then
+    printf '%s' "$ip"
+    return 0
+  fi
+  return 1
+}
+
+# Shared 4-step beginner-friendly Domain + Local Nginx Decoy wizard.
+# Sets: WIZ_STEALTH_MODE (custom|default|cancel), WIZ_DOMAIN, WIZ_ACME (http01|cf-dns), WIZ_DECOY_PORT
+wizard_collect_stealth() {
+  local role_label=$1 expect_ip=${2:-} allow_skip=${3:-1}
+  local PANEL_CHOICE PANEL_LINE raw_domain clean_domain dns_json dns_status dns_ips retry_choice
+  WIZ_STEALTH_MODE=cancel WIZ_DOMAIN="" WIZ_ACME=http01 WIZ_DECOY_PORT=8443
+
+  if (( allow_skip )); then
+    panel_header "${role_label} / 1. 选择伪装方式"
+    printf '  %s推荐使用自有域名 + 本地 Nginx 真实伪装站：%s\n' "$C_CYAN" "$C_RESET"
+    printf '  - 告别公共 apple.com 特征，抗主动探测能力大幅提升\n'
+    printf '  - 社区只发一条固定域名链接，后续维护/换 IP 不必让用户重加\n\n'
+    printf '  1. %s自有域名 + 本地 Nginx 伪装站%s（强烈推荐）\n' "$C_GREEN" "$C_RESET"
+    printf '  2. 先用默认 apple.com 快速安装（以后随时可在面板一键切换）\n\n'
+    printf '  0. 返回\n'
+    while read_panel_choice '请选择' 0; do
+      case $PANEL_CHOICE in
+        1) break ;;
+        2) WIZ_STEALTH_MODE=default; return 0 ;;
+        0|q|Q) WIZ_STEALTH_MODE=cancel; return 0 ;;
+        *) panel_invalid; continue ;;
+      esac
+    done
+    (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  fi
+
+  # Step 2: Domain input + auto sanitization + live DNS / Cloudflare grey-cloud check
+  while true; do
+    panel_header "${role_label} / 2. 填写伪装域名"
+    printf '  请输入指向本机 IPv4 的域名（例：proxy.example.com）。\n'
+    printf '  %s直接粘贴带 https:// 或多余空格也可以，脚本会自动清理。%s\n\n' "$C_DIM" "$C_RESET"
+    if [[ -n $expect_ip ]]; then
+      printf '  Cloudflare DNS 请填写：类型 %sA%s | 目标 %s%s%s | %s仅 DNS（灰云）%s | TTL %s60s%s\n\n' \
+        "$C_BOLD" "$C_RESET" "$C_CYAN" "$expect_ip" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+    fi
+    printf '  （输入 0 返回）\n'
+    read_panel_line '伪装域名' '' || return 0
+    raw_domain=$PANEL_LINE
+    if [[ $raw_domain == 0 || $raw_domain == q || $raw_domain == Q ]]; then
+      WIZ_STEALTH_MODE=cancel
+      return 0
+    fi
+    if ! clean_domain=$(stealth_python sanitize-domain "$raw_domain" 2>/dev/null); then
+      warn "域名格式无效，请输入像 proxy.example.com 这样的完整域名。"
+      pause_panel
+      continue
+    fi
+    # Step 2b: DNS & Cloudflare proxy check loop
+    while true; do
+      printf '\n'
+      info "正在检测 ${clean_domain} 的 DNS 解析与 Cloudflare 代理状态……"
+      if [[ -n $expect_ip ]]; then
+        dns_json=$(stealth_python dns-check "$clean_domain" --expect-ip "$expect_ip" --json 2>/dev/null || true)
+      else
+        dns_json=$(stealth_python dns-check "$clean_domain" --json 2>/dev/null || true)
+      fi
+      dns_status=$(printf '%s' "$dns_json" | jq -r '.status // "unresolved"' 2>/dev/null || echo unresolved)
+      dns_ips=$(printf '%s' "$dns_json" | jq -r '(.ips // []) | join(", ")' 2>/dev/null || echo '')
+      if [[ $dns_status == ok ]]; then
+        ok "DNS 检测通过：${clean_domain} → ${dns_ips:-已解析}（非橙云代理）"
+        break 2
+      elif [[ $dns_status == cf_proxied ]]; then
+        printf '\n  %s[拦截] 检测到 Cloudflare 小黄云（橙云代理）已开启！%s\n' "$C_RED" "$C_RESET"
+        printf '  当前解析 IP：%s\n' "$dns_ips"
+        printf '  Telegram MTProto 无法通过 Cloudflare 橙云，且 60 TB 流量会触发风控。\n'
+        printf '  请到 Cloudflare → DNS → 将代理状态改为 %s灰色「仅 DNS」%s，TTL 设为 60s。\n\n' "$C_BOLD" "$C_RESET"
+      elif [[ $dns_status == ip_mismatch ]]; then
+        printf '\n  %s[注意] 域名当前解析到：%s%s\n' "$C_YELLOW" "${dns_ips:-未知}" "$C_RESET"
+        printf '  本机检测到的公网 IPv4 为：%s%s%s\n' "$C_CYAN" "$expect_ip" "$C_RESET"
+        printf '  请先在 DNS 里将 A 记录指向本机 IP（灰色仅 DNS，TTL 60s）。\n\n'
+      else
+        printf '\n  %s[注意] 暂未解析到 %s 的 IPv4 A 记录。%s\n' "$C_YELLOW" "$clean_domain" "$C_RESET"
+        if [[ -n $expect_ip ]]; then
+          printf '  请添加记录：类型 A | 名称 %s | 内容 %s | 仅 DNS（灰云） | TTL 60s\n\n' "$clean_domain" "$expect_ip"
+        fi
+      fi
+      printf '  1. 改好了，重新检测（默认）\n'
+      printf '  2. 重新输入其他域名\n'
+      printf '  3. 跳过检测，强制继续\n'
+      printf '  0. 取消返回\n'
+      read_panel_choice '请选择' 1 || return 0
+      retry_choice=$PANEL_CHOICE
+      case $retry_choice in
+        1) continue ;;
+        2) break ;;
+        3) break 2 ;;
+        0|q|Q) WIZ_STEALTH_MODE=cancel; return 0 ;;
+        *) panel_invalid; continue ;;
+      esac
+    done
+  done
+
+  # Step 3: SSL certificate issuance method
+  panel_header "${role_label} / 3. 选择 SSL 证书申请方式"
+  printf '  域名  %s%s%s    伪装端口  127.0.0.1:8443（仅本机/内网可见）\n\n' "$C_CYAN" "$clean_domain" "$C_RESET"
+  printf '  1. %sLet'\''s Encrypt HTTP-01 自动申请%s（推荐 · 免填 API Token，需 80 端口可达）\n' "$C_GREEN" "$C_RESET"
+  printf '  2. Cloudflare DNS API 申请（无需 80 端口，需粘贴一次 API Token）\n\n'
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 1; do
+    case $PANEL_CHOICE in
+      1) WIZ_ACME=http01; break ;;
+      2) WIZ_ACME=cf-dns; break ;;
+      0|q|Q) WIZ_STEALTH_MODE=cancel; return 0 ;;
+      *) panel_invalid; continue ;;
+    esac
+  done
+  (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  WIZ_STEALTH_MODE=custom
+  WIZ_DOMAIN=$clean_domain
+  WIZ_DECOY_PORT=8443
+}
+
+apply_stealth_wizard_existing() {
+  local domain=$1 acme=$2 port=${3:-8443}
+  local link_host=$domain decoy_host=127.0.0.1
+  if [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]]; then
+    decoy_host=$ENTRY_WG_IP
+    manage_stealth enable "$domain" --link-host "$link_host" --decoy local --decoy-host "$decoy_host" --decoy-port "$port" --maintenance
+  else
+    manage_decoy setup "$domain" --acme "$acme" --port "$port"
+    manage_stealth enable "$domain" --link-host "$link_host" --decoy local --decoy-host 127.0.0.1 --decoy-port "$port" --maintenance
+  fi
+  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+    printf '\n'
+    run_stealth_check --host 127.0.0.1 --port "$PORT_A" --domain "$domain" || \
+      warn "部分探测项有提醒，请查看上方说明。"
+    show_links
+  fi
+}
+
+wizard_install_direct() {
+  local PANEL_CHOICE detected_ip="" kernel_args=() extra_args=() summary_stealth='默认 apple.com'
+  detected_ip=$(wizard_detect_ipv4 2>/dev/null || true)
+  wizard_collect_stealth '单机直连' "$detected_ip" 1
+  (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  [[ $WIZ_STEALTH_MODE != cancel ]] || return 0
+  if [[ $WIZ_STEALTH_MODE == custom ]]; then
+    summary_stealth="${WIZ_DOMAIN} + 本地 Nginx (${WIZ_ACME})"
+    extra_args=(--domain "$WIZ_DOMAIN" --acme "$WIZ_ACME" --decoy-port "$WIZ_DECOY_PORT")
+  fi
+  panel_header '单机直连 / 确认安装'
+  printf '  公网端口    TCP 443    自动恢复    开启\n'
+  printf '  伪装方案    %s\n' "$summary_stealth"
+  printf '  内存优化    低内存自动补 1 GiB Swap + 分级缓冲预算\n\n'
+  printf '  1. %s按推荐配置安装%s（兼容时安排 BBRv3 安全试启动）\n' "$C_GREEN" "$C_RESET"
+  printf '  2. 保留当前内核安装\n\n'
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
+    case $PANEL_CHOICE in
+      1) kernel_args=(); break ;;
+      2) kernel_args=(--stock-kernel); break ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid; continue ;;
+    esac
+  done
+  (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  run_panel_action install_direct "${kernel_args[@]}" "${extra_args[@]}"
+}
+
+wizard_install_entry() {
+  local PANEL_CHOICE detected_ip="" route_args=() summary_stealth='默认 apple.com'
+  detected_ip=$(wizard_detect_ipv4 2>/dev/null || true)
+  wizard_collect_stealth '中转入口' "$detected_ip" 1
+  (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  [[ $WIZ_STEALTH_MODE != cancel ]] || return 0
+  local -a extra_args=()
+  if [[ $WIZ_STEALTH_MODE == custom ]]; then
+    summary_stealth="${WIZ_DOMAIN} + 本地 Nginx (${WIZ_ACME})"
+    extra_args=(--domain "$WIZ_DOMAIN" --acme "$WIZ_ACME" --decoy-port "$WIZ_DECOY_PORT")
+  fi
+  panel_header '中转入口 / 调度策略确认'
+  printf '  伪装方案    %s\n' "$summary_stealth"
+  printf '  后端同步    生成的加入码将自动同步域名伪装配置\n\n'
+  printf '  1. %s智能溢流 spillover 70%% + 开启 splice%s（推荐：LA 主扛、NY 自动溢流、单一链接）\n' "$C_GREEN" "$C_RESET"
+  printf '  2. 传统主备 failover 模式\n\n'
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
+    case $PANEL_CHOICE in
+      1) route_args=(--route spillover --spillover-pct 70 --splice 1); break ;;
+      2) route_args=(--route failover --splice 0); break ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid; continue ;;
+    esac
+  done
+  (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+  run_panel_action init_entry "${extra_args[@]}" "${route_args[@]}"
+}
+
 panel_header() {
   local width bar
   panel_clear
   width=$(stty size </dev/tty 2>/dev/null) || width=""
   width=${width##* }
   [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=40
-  (( width <= 52 )) || width=52
+  (( width <= 56 )) || width=56
   printf -v bar '%*s' "$((width-1))" ''
-  printf '\n  %s%sTelemt%s  v%s%s\n' "$C_BOLD" "$C_BLUE" "$C_RESET" "$TDH_VERSION" "${1:+ / $1}"
-  printf '%s\n' "${bar// /─}"
+  printf '\n  %s%sTelemt%s  %sv%s%s%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TDH_VERSION" "$C_RESET" "${1:+ / $1}"
+  printf '%s%s%s\n' "$C_DIM" "${bar// /─}" "$C_RESET"
 }
 
 panel_file_id() {
@@ -9553,44 +9898,34 @@ reinstall_panel() {
 }
 
 menu_fresh() {
-  local PANEL_CHOICE arch
+  local PANEL_CHOICE arch host_brief
   arch=$(uname -m)
-  panel_header '开始安装'
-  printf '  系统        Debian 13 · %s\n\n' "$arch"
-  printf '  你有几台服务器？\n\n'
+  host_brief=$(panel_host_brief)
+  panel_header '安装向导'
+  printf '  系统        Debian 13 · %s    配置  %s\n\n' "$arch" "$host_brief"
+  printf '  请选择要部署的模式：\n\n'
   if [[ $arch == x86_64 ]]; then
-    printf '  1. 一台服务器     单机直连\n'
+    printf '  1. 一台服务器       %s单机直连%s（推荐自有域名伪装）\n' "$C_GREEN" "$C_RESET"
   else
     printf '  单机直连仅支持 x86_64\n'
   fi
-  printf '  2. 三台服务器     一台入口，两台后端\n\n  5. 重装 Debian 13（清空系统盘）\n  0. 退出\n\n'
+  printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，社区单链接）\n\n' "$C_CYAN" "$C_RESET"
+  printf '  9. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
   while read_panel_choice '请选择' "$default"; do
     case $PANEL_CHOICE in
       1)
         [[ $arch == x86_64 ]] || { panel_invalid; continue; }
-        panel_header '单机直连'
-        printf '%s\n' '  公网端口    TCP 443' '  自动恢复    开启' '' \
-          '  1. 按推荐配置安装' '     兼容时安排 BBRv3，重启前也能使用代理。' \
-          '  2. 保留当前内核安装' '' '  0. 返回'
-        while read_panel_choice '请选择' 0; do
-          case $PANEL_CHOICE in
-            1) run_panel_action install_direct ;;
-            2) run_panel_action install_direct --stock-kernel ;;
-            0|q|Q) return 0 ;;
-            *) panel_invalid; continue ;;
-          esac
-          return 0
-        done ;;
+        wizard_install_direct ;;
       2)
         panel_header '三机中转'
         printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
-          '  1. 安装入口       生成两份加入码' '  2. 安装后端 A     使用 A 加入码' \
-          '  3. 安装后端 B     使用 B 加入码' '' '  0. 返回'
+          '  1. 安装入口       域名伪装向导 + 生成加入码' '  2. 安装后端 A     粘贴 A 加入码（自动同步伪装）' \
+          '  3. 安装后端 B     粘贴 B 加入码（自动同步伪装）' '' '  0. 返回'
         while read_panel_choice '请选择' 0; do
           case $PANEL_CHOICE in
-            1) run_panel_action init_entry ;;
+            1) wizard_install_entry ;;
             2) run_panel_action install_backend backend1 ;;
             3) run_panel_action install_backend backend2 ;;
             0|q|Q) return 0 ;;
@@ -9598,7 +9933,7 @@ menu_fresh() {
           esac
           return 0
         done ;;
-      5) run_panel_action reinstall_panel ;;
+      9) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
     esac
@@ -9628,7 +9963,11 @@ panel_entry_health() {
 }
 
 panel_summary() {
-  local unit role active monitor=未绑定 server=''
+  local unit role active monitor=未绑定 server='' host_brief decoy_desc="" domain_desc="" policy_desc=""
+  local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+  local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+  local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+  local POLICY_ROUTE_MODE=failover POLICY_SPILLOVER_PCT=70 POLICY_WEIGHT_B1=70 POLICY_WEIGHT_B2=30 POLICY_SPLICE_AUTO=0
   case $TDH_ROLE in
     entry) unit=telemt-dual-hop-haproxy.service role=中转入口 ;;
     direct) unit=$TDH_DIRECT_UNIT role=单机直连 ;;
@@ -9641,7 +9980,14 @@ panel_summary() {
     if timeout 2 systemctl is-active --quiet telemt-monitor.timer 2>/dev/null; then monitor=采集中; fi
     server=$(monitor_command name 2>/dev/null) || server=''
   fi
-  printf '  节点        %s%s\n' "$role" "${server:+ · $server}"
+  if [[ -f ${TDH_BASE}/stealth.conf ]]; then
+    load_stealth_policy 2>/dev/null || true
+  fi
+  if [[ $TDH_ROLE == entry && -f ${TDH_BASE}/entry-policy.conf ]]; then
+    load_entry_policy 2>/dev/null || true
+  fi
+  host_brief=$(panel_host_brief)
+  printf '  节点        %s%s    %s%s%s\n' "$role" "${server:+ · $server}" "$C_DIM" "$host_brief" "$C_RESET"
   active=$(timeout 2 systemctl show -p ActiveState --value "$unit" 2>/dev/null) || active=unknown
   case $active in
     active) printf '  代理        %s● 运行中%s\n' "$C_GREEN" "$C_RESET" ;;
@@ -9649,18 +9995,271 @@ panel_summary() {
     failed|inactive) printf '  代理        %s● 未运行%s\n' "$C_RED" "$C_RESET" ;;
     *) printf '  代理        %s● 状态未核实%s\n' "$C_YELLOW" "$C_RESET" ;;
   esac
+  if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_DOMAIN_A ]]; then
+    domain_desc="${STEALTH_DOMAIN_A}"
+    if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+      local days=""
+      if [[ -f ${TDH_BASE}/decoy/fullchain.pem ]]; then
+        days=$(stealth_python cert-days "${TDH_BASE}/decoy/fullchain.pem" 2>/dev/null || echo -1)
+        if [[ $days =~ ^[0-9]+$ ]]; then decoy_desc=" · 本地 Nginx（证书剩 ${days} 天）"; else decoy_desc=" · 本地 Nginx"; fi
+      else
+        decoy_desc=" · 内网 Nginx (${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT})"
+      fi
+    fi
+  else
+    domain_desc="${TDH_DOMAIN_A}（默认模板）"
+  fi
+  printf '  伪装        %s%s\n' "$domain_desc" "$decoy_desc"
   if [[ $TDH_ROLE == entry ]]; then
     panel_entry_health
+    case $POLICY_ROUTE_MODE in
+      spillover) policy_desc="spillover ${POLICY_SPILLOVER_PCT}%" ;;
+      weighted) policy_desc="weighted ${POLICY_WEIGHT_B1}:${POLICY_WEIGHT_B2}" ;;
+      *) policy_desc="failover 主备" ;;
+    esac
+    if [[ $POLICY_SPLICE_AUTO == 1 ]]; then policy_desc+=" · splice 开"; else policy_desc+=" · splice 关"; fi
+    printf '  策略        %s\n' "$policy_desc"
+    panel_bbr_status
   elif [[ $TDH_ROLE == direct ]]; then
     panel_bbr_status
   elif [[ $TDH_ROLE == backend* ]]; then
     if wireguard_handshake_is_fresh "$WG_INTERFACE"; then
-      printf '  中转隧道    最近已握手\n'
+      printf '  中转隧道    %s最近已握手%s\n' "$C_GREEN" "$C_RESET"
     else
-      printf '  中转隧道    请检查\n'
+      printf '  中转隧道    %s请检查%s\n' "$C_YELLOW" "$C_RESET"
     fi
   fi
   printf '  监控        %s\n\n' "$monitor"
+}
+
+show_stealth_and_decoy_status() {
+  manage_stealth status
+  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+    printf '\n'
+    manage_decoy status || true
+  fi
+}
+
+panel_stealth_menu() {
+  local PANEL_CHOICE
+  while (( PANEL_EXIT_REQUESTED == 0 )); do
+    panel_header '域名伪装与防封锁中心'
+    printf '  1. %s一键配置 / 更换自有域名与本地 Nginx 伪装站%s\n' "$C_GREEN" "$C_RESET"
+    printf '  2. 运行 6 向量防封锁主动探测自检\n'
+    printf '  3. 查看伪装域名与证书状态\n'
+    if [[ $TDH_ROLE == entry ]]; then
+      printf '  4. 切换非 TLS 明文平滑回落（热重载不断连）\n'
+    fi
+    printf '  5. 恢复默认 apple.com 伪装模板\n\n'
+    printf '  0. 返回\n'
+    read_panel_choice '请选择' 0 || return 0
+    case $PANEL_CHOICE in
+      1)
+        if [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]]; then
+          wizard_collect_stealth '后端伪装同步' '' 0
+          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT"
+        else
+          local role_name='单机伪装'
+          if [[ $TDH_ROLE == entry ]]; then role_name='入口伪装'; fi
+          wizard_collect_stealth "$role_name" "$ENTRY_PUBLIC_IP" 0
+          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT"
+        fi ;;
+      2) run_panel_action run_stealth_check ;;
+      3)
+        panel_header '域名与证书状态'
+        run_panel_action show_stealth_and_decoy_status ;;
+      4)
+        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
+        panel_header '非 TLS 明文平滑回落'
+        printf '  1. 开启（推荐：明文 HTTP 探测交给伪装站响应 400）\n  2. 关闭（硬拒绝非 TLS 连接）\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action manage_stealth non-tls-fallback on ;;
+          2) run_panel_action manage_stealth non-tls-fallback off ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      5)
+        if confirm_yn '确认恢复默认 apple.com 伪装模板？' n; then
+          if [[ $TDH_ROLE == entry ]]; then
+            run_panel_action manage_stealth reset
+          else
+            run_panel_action manage_stealth reset --maintenance
+          fi
+        fi ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid ;;
+    esac
+  done
+}
+
+panel_perf_menu() {
+  local PANEL_CHOICE PANEL_LINE
+  while (( PANEL_EXIT_REQUESTED == 0 )); do
+    panel_header '性能与线路优化中心'
+    if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+      printf '  1. BBRv3 加速管理（安全试启动 / 查看状态 / 切回原生）\n'
+    fi
+    printf '  2. 虚拟内存 1 GiB Swap 一键配置（1h1g 防 OOM）\n'
+    if [[ $TDH_ROLE == entry ]]; then
+      printf '  3. 单链接分流策略（spillover / weighted / failover）\n'
+      printf '  4. HAProxy splice 零拷贝开关（热重载）\n'
+    fi
+    printf '  5. PMTU 黑洞探测开关（大包卡死恢复）\n'
+    if [[ $TDH_ROLE != direct ]]; then
+      printf '  6. 网卡 UDP GRO 转发加速（WireGuard）\n'
+    fi
+    if [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]]; then
+      printf '  7. 上游模式切换（Direct-DC / Middle-End，需重启）\n'
+      printf '  8. 核心版本维护（replay1 / 官方 3.5.17 / 回滚）\n'
+    fi
+    printf '\n  0. 返回\n'
+    read_panel_choice '请选择' 0 || return 0
+    case $PANEL_CHOICE in
+      1)
+        [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]] || { panel_invalid; continue; }
+        panel_header 'BBRv3 加速管理'
+        printf '  1. 查看当前内核与 BBR 状态\n  2. 安排 BBRv3 安全试启动（需手动重启生效）\n  3. 下次启动一次原生内核\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action show_bbr_status ;;
+          2) run_panel_action prepare_bbr_kernel ;;
+          3) run_panel_action boot_stock_once ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      2) run_panel_action ensure_low_ram_swap ;;
+      3)
+        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
+        panel_header '单链接分流策略'
+        printf '  1. spillover 70%%（推荐：LA 2G 主扛，超 70%% 溢流 NY 1G）\n  2. failover 主备模式\n  3. weighted 70:30 按权重分流\n  4. 查看当前策略\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action manage_entry_route spillover 70 ;;
+          2) run_panel_action manage_entry_route failover ;;
+          3) run_panel_action manage_entry_route weighted 70 30 ;;
+          4) run_panel_action manage_entry_route status ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      4)
+        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
+        panel_header 'HAProxy splice 零拷贝'
+        printf '  1. 开启 splice-auto（推荐）\n  2. 关闭 splice-auto\n  3. 查看运行状态\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action manage_entry_splice on ;;
+          2) run_panel_action manage_entry_splice off ;;
+          3) run_panel_action manage_entry_splice status ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      5)
+        panel_header 'PMTU 黑洞探测'
+        printf '  1. 开启按需探测\n  2. 关闭探测\n  3. 查看当前状态\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action manage_pmtu on ;;
+          2) run_panel_action manage_pmtu off ;;
+          3) run_panel_action manage_pmtu status ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      6)
+        [[ $TDH_ROLE != direct ]] || { panel_invalid; continue; }
+        run_panel_action apply_wg_nic_offload ;;
+      7)
+        [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]] || { panel_invalid; continue; }
+        panel_header '上游模式切换'
+        printf '  1. 查看当前上游模式\n  2. 切换到 Direct-DC 直连（重启服务）\n  3. 切换到 Middle-End 池（重启服务）\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) run_panel_action manage_upstream status ;;
+          2) if confirm_yn '确认重启 Telemt 并切换为 Direct-DC？' n; then run_panel_action manage_upstream direct --maintenance; fi ;;
+          3) if confirm_yn '确认重启 Telemt 并切换为 Middle-End 池？' n; then run_panel_action manage_upstream me --maintenance; fi ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      8)
+        [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]] || { panel_invalid; continue; }
+        panel_header '核心版本维护'
+        printf '  1. 切换到 replay1（x86_64 默认推荐，会断开连接）\n  2. 切换到官方 3.5.17 核心（会断开连接）\n  3. 回滚上一次核心切换\n  0. 返回\n'
+        read_panel_choice '请选择' 0 || return 0
+        case $PANEL_CHOICE in
+          1) if confirm_yn '确认重启并切换到 replay1？' n; then run_panel_action manage_core upgrade --maintenance replay1; fi ;;
+          2) if confirm_yn '确认重启并切换到官方 3.5.17？' n; then run_panel_action manage_core upgrade --maintenance; fi ;;
+          3) if confirm_yn '确认回滚上一次核心切换？' n; then run_panel_action manage_core rollback --maintenance; fi ;;
+          0|q|Q) continue ;;
+          *) panel_invalid ;;
+        esac ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid ;;
+    esac
+  done
+}
+
+panel_diag_menu() {
+  local PANEL_CHOICE
+  while (( PANEL_EXIT_REQUESTED == 0 )); do
+    panel_header '实时测速与网络诊断'
+    printf '  1. 实时速度与瓶颈自动归因\n'
+    printf '  2. 综合服务与连通性诊断\n'
+    if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+      printf '  3. 普通 TLS 1.3 回落与证书检查\n'
+    fi
+    printf '  4. 只读脱敏性能采样（5 秒）\n\n'
+    printf '  0. 返回\n'
+    read_panel_choice '请选择' 0 || return 0
+    case $PANEL_CHOICE in
+      1) panel_header '网络状态'; run_panel_action speed_panel ;;
+      2) panel_header '综合诊断'; run_panel_action diagnose ;;
+      3)
+        [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]] || { panel_invalid; continue; }
+        panel_header 'TLS 检查'; run_panel_action check_entry_tls ;;
+      4) panel_header '性能采样'; run_panel_action performance_report 5 ;;
+      0|q|Q) return 0 ;;
+      *) panel_invalid ;;
+    esac
+  done
+}
+
+panel_maint_menu() {
+  local PANEL_CHOICE
+  while (( PANEL_EXIT_REQUESTED == 0 )); do
+    panel_header '节点维护与故障恢复'
+    if [[ $TDH_ROLE == entry ]]; then
+      printf '  1. 排空后端 A（vps1）新连接\n'
+      printf '  2. 恢复后端 A（vps1）接收新连接\n'
+      printf '  3. 排空后端 B（vps2）新连接\n'
+      printf '  4. 恢复后端 B（vps2）接收新连接\n'
+    else
+      printf '  1. 恢复缺失服务（不主动断开现有连接）\n'
+      printf '  2. 重启代理服务（会短暂断开当前连接）\n'
+      if [[ $TDH_ROLE == direct ]]; then
+        printf '  3. 开启单机无响应自动恢复（watchdog on）\n'
+        printf '  4. 关闭单机无响应自动恢复（watchdog off）\n'
+      fi
+    fi
+    printf '\n  0. 返回\n'
+    read_panel_choice '请选择' 0 || return 0
+    case $TDH_ROLE:$PANEL_CHOICE in
+      entry:1) run_panel_action backend_maintenance drain 1 ;;
+      entry:2) run_panel_action backend_maintenance resume 1 ;;
+      entry:3) run_panel_action backend_maintenance drain 2 ;;
+      entry:4) run_panel_action backend_maintenance resume 2 ;;
+      *:1) run_panel_action recover_backend ;;
+      *:2)
+        if confirm_yn '确认重启代理服务（会断开现有连接）？' n; then
+          run_panel_action recover_backend --restart
+        fi ;;
+      direct:3) run_panel_action enable_direct_watch ;;
+      direct:4) run_panel_action disable_direct_watch ;;
+      *:0|*:q|*:Q) return 0 ;;
+      *) panel_invalid ;;
+    esac
+  done
 }
 
 panel_pairing() {
@@ -9706,12 +10305,12 @@ menu_existing() {
       kept|restoring) next=(retain_services restore); printf '  1. 使用保留的配置恢复服务\n' ;;
       *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
     esac
-    printf '  5. 重装 Debian 13\n  9. 完全卸载（删除配置与密钥）\n  0. 退出\n'
+    printf '  8. 完全卸载（删除配置与密钥）\n  9. 重装 Debian 13\n  0. 退出\n'
     while read_panel_choice '请选择' 0; do
       case $PANEL_CHOICE in
         1) run_panel_action "${next[@]}" ;;
-        5) run_panel_action reinstall_panel ;;
-        9) run_panel_action uninstall_all ;;
+        8) run_panel_action uninstall_all ;;
+        9) run_panel_action reinstall_panel ;;
         0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
         *) panel_invalid; continue ;;
       esac
@@ -9726,8 +10325,19 @@ menu_existing() {
     panel_summary
     if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
   fi
+  printf '  %s[核心功能]%s\n' "$C_DIM" "$C_RESET"
   printf '  1. %s\n' "$first"
-  printf '%s\n' '  2. 网络状态' '  3. TG Bot 监控' '  4. 检查更新' '  5. 重装 Debian 13' '' '  0. 退出'
+  printf '  2. 域名伪装与防封锁中心\n'
+  printf '  3. 性能与线路优化中心\n'
+  printf '  4. 实时测速与网络诊断\n\n'
+  printf '  %s[运维与安全]%s\n' "$C_DIM" "$C_RESET"
+  printf '  5. TG Bot 监控\n'
+  printf '  6. 节点维护与故障恢复\n'
+  printf '  7. 检查更新 / 版本回退\n\n'
+  printf '  %s[危险操作]%s\n' "$C_DIM" "$C_RESET"
+  printf '  8. 卸载代理\n'
+  printf '  9. 重装 Debian 13\n\n'
+  printf '  0. 退出\n'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
       1)
@@ -9739,7 +10349,7 @@ menu_existing() {
           entry)
             if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
               panel_header '代理链接'
-              printf '  复制任一线路链接到 Telegram。请妥善保管。\n\n'
+              printf '  复制代理链接到 Telegram。请妥善保管。\n\n'
               run_panel_action show_links
             else
               panel_pairing
@@ -9749,13 +10359,17 @@ menu_existing() {
             printf '  复制下方链接到 Telegram。请妥善保管。\n\n'
             run_panel_action show_links ;;
         esac ;;
-      2) panel_header '网络状态'; run_panel_action speed_panel ;;
-      3) monitor_panel ;;
-      4)
+      2) panel_stealth_menu ;;
+      3) panel_perf_menu ;;
+      4) panel_diag_menu ;;
+      5) monitor_panel ;;
+      6) panel_maint_menu ;;
+      7)
         panel_header '检查更新'
         printf '  正在核对签名版本…\n\n'
         run_panel_action update_manager ;;
-      5) run_panel_action reinstall_panel ;;
+      8) run_panel_action uninstall_all ;;
+      9) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
     esac
@@ -9899,7 +10513,7 @@ main() {
     if [[ -z ${1:-} && ! -e $TDH_MANAGER ]]; then install_self; fi
   fi
   case ${1:-} in
-    entry) init_entry ;;
+    entry) init_entry "${@:2}" ;;
     direct) install_direct "${@:2}" ;;
     bbr-status) show_bbr_status ;;
     bbr-enable)
@@ -9960,7 +10574,6 @@ main() {
     stealth) manage_stealth "${@:2}" ;;
     decoy) manage_decoy "${@:2}" ;;
     stealth-check) run_stealth_check "${@:2}" ;;
-    entry-migrate) manage_entry_migrate "${@:2}" ;;
     watchdog)
       (( $# == 2 )) || die "用法：a watchdog on|off"
       if ! load_state || [[ $TDH_ROLE != direct ]]; then die "仅适用于单机直连。"; fi
