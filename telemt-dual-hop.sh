@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.4"
+readonly TDH_VERSION="2.5.5"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -7675,7 +7675,7 @@ show_links() {
       link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
       domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
       custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
-      title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
+      title "域名固定链接（Cloudflare 仅 DNS 灰云）"
       printf '%s\n' "$custom_link"
       if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
         title "备用直连 IP 链接（TCP $PORT_A，相同伪装域名）"
@@ -7694,7 +7694,7 @@ show_links() {
       link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
       domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
       custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
-      title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
+      title "域名固定链接（Cloudflare 仅 DNS 灰云）"
       printf '%s\n' "$custom_link"
       if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
         title "备用入口 IP 链接（TCP $PORT_A，相同伪装域名）"
@@ -9938,7 +9938,7 @@ wizard_collect_stealth() {
     panel_header "${role_label} / 1. 选择伪装方式"
     printf '  %s推荐使用自有域名 + 本地 Nginx 真实伪装站：%s\n' "$C_CYAN" "$C_RESET"
     printf '  - 告别公共 apple.com 特征，抗主动探测能力大幅提升\n'
-    printf '  - 社区只发一条固定域名链接，后续维护/换 IP 不必让用户重加\n\n'
+    printf '  - 对外只提供一条固定域名链接，后续维护或更换 IP 无需重新添加\n\n'
     printf '  1. %s自有域名 + 本地 Nginx 伪装站%s（强烈推荐）\n' "$C_GREEN" "$C_RESET"
     printf '  2. 先用默认 apple.com 快速安装（以后随时可在面板一键切换）\n\n'
     printf '  0. 返回\n'
@@ -10291,7 +10291,7 @@ menu_fresh() {
   else
     printf '  单机直连仅支持 x86_64\n'
   fi
-  printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，社区单链接）\n\n' "$C_CYAN" "$C_RESET"
+  printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，单链接自动分流）\n\n' "$C_CYAN" "$C_RESET"
   printf '  8. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
