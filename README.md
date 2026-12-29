@@ -1,16 +1,16 @@
-# Telemt 一键安装 · v2.5.2
+# Telemt 一键安装 · v2.5.3
 
 在全新 Debian 13 上用 root 登录 SSH，复制整行命令。缺少 curl 和 CA 证书时会自动安装。下载后先校验 SHA-256。已有 v1.x 的服务器请继续使用原管理器，本版不迁移旧配置。
 
 ```bash
-bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v2.5.2/telemt-dual-hop.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "cc8dc21f8e1538dc2e21ffedf434fab606d5013b733538cafd6ad506ac484eb4" "$tmp" | sha256sum --check; grep -Fqx "# Telemt Dual-Hop - three VPS / two native MTProxy links" "$tmp"; bash -n "$tmp"; as_root bash "$tmp"'
+bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v2.5.3/telemt-dual-hop.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "e4b21825710c1d4359afa492df278b8d340dfe315e5697f26f1631ccd936b863" "$tmp" | sha256sum --check; grep -Fqx "# Telemt Dual-Hop - three VPS / two native MTProxy links" "$tmp"; bash -n "$tmp"; as_root bash "$tmp"'
 ```
 
-## v2.5.2 更新
+## v2.5.3 更新
 
-- **适配新版 `acme.sh`（默认 EC-384）**：Let's Encrypt 自动签发（HTTP-01 与 Cloudflare DNS API）均改为 `--keylength ec-384 --server letsencrypt`，Nginx `ssl_ecdh_curve` 增加 `secp384r1`。
-- **修复 `umask 077` 权限继承导致 HTTP-01 验证失败**：对 `apt-get`、`.well-known/acme-challenge` 目录创建（含已存在的 `.well-known`）、`get.acme.sh` 与 `acme.sh --issue -w` 局部切回 `umask 022`，保留 `/root/.acme.sh` 私密权限 `0700`。
-- **加固 `sudo`、Nginx 与回滚清理**：为 `get.acme.sh` 与所有 `acme.sh` 调用显式设置 `HOME=/root`；两种签发模式统一禁用默认站点并在失败时恢复；续期重载改为 `systemctl try-reload-or-restart nginx`；回滚开始时清除 `ERR` 陷阱并覆盖部分创建的伪装目录（恢复 `a decoy status` 仅在 `decoy.managed` 存在时读取）。
+- **修复后端新装报 `mktemp: /etc/telemt-dual-hop/write.XXXXXX: No such file or directory`**：`install_backend()` 调整为先执行 `save_state`（创建 `/etc/telemt-dual-hop`）再执行 `save_stealth_policy`；同时加固 `write_private_file()` 在目标目录缺失时自动创建目录。
+- **修复单机与配对期入口隐患**：`finish_direct_install()` 在 `ensure_telemt_user` 后补齐 `init_dirs` 确保 `root:telemt` 目录权限；入口配对阶段（未就绪）修改/重置伪装域名不再误调 `backend_maintenance apply-policy`。
+- **防粘贴干扰**：`prompt_secret()` 与 `read_panel_line()` 自动过滤 Windows 剪贴板带入的 `\r` 与首尾空白。
 
 ## 控制面板（`a`）
 
@@ -25,4 +25,4 @@ bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ $
 - **7. 卸载代理**
 - **8. 重装 Debian 13**（确认后自动清理待完成的内核试启动状态并默认生成 `root` + 16 位随机强密码）
 
-已有 v2.x 节点直接运行 `sudo a update` 即可签名平滑升级到 v2.5.2（v2.5.1 → v2.5.2 入口零重载，保留全部现有配置与策略）。
+已有 v2.x 节点直接运行 `sudo a update` 即可签名平滑升级到 v2.5.3（v2.5.2 → v2.5.3 入口零重载，保留全部现有配置与策略；已有入口配对中的节点无需重装）。

@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.2"
+readonly TDH_VERSION="2.5.3"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -1351,6 +1351,9 @@ prompt_secret() {
   read -r -s -p "$prompt: " answer </dev/tty || true
   restore_panel_tty
   printf '\n' >/dev/tty
+  answer=${answer//$'\r'/}
+  answer=${answer#"${answer%%[![:space:]]*}"}
+  answer=${answer%"${answer##*[![:space:]]}"}
   printf '%s\n' "$answer"
 }
 
@@ -1464,8 +1467,16 @@ PY
 }
 
 write_private_file() {
-  local target=$1 mode=$2 tmp
-  tmp=$(mktemp "${TDH_BASE}/write.XXXXXX")
+  local target=$1 mode=$2 dir tmp
+  dir=$(dirname "$target")
+  if [[ ! -d $dir ]]; then
+    if [[ $dir == "$TDH_BASE" || $dir == "$TDH_CONFIG_DIR" || $dir == "$TDH_KEY_DIR" ]]; then
+      init_dirs
+    else
+      install -d -o root -g root -m 0700 "$dir"
+    fi
+  fi
+  tmp=$(mktemp "${dir}/.write.XXXXXX")
   cat >"$tmp"
   chmod "$mode" "$tmp"
   mv -f "$tmp" "$target"
@@ -6104,20 +6115,25 @@ manage_stealth() {
       STEALTH_TLS_TICKETS=$tickets
       STEALTH_TIMING_NORM=$timing
       if [[ $TDH_ROLE == entry ]]; then
-        load_entry_policy
-        if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
-        maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
-        mapfile -t ns_lines < <(extract_haproxy_nameservers)
-        dns=${ns_lines[0]:-1.1.1.1}
-        dns2=${ns_lines[1]:-}
-        exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" "$STEALTH_DOMAIN_A" "$STEALTH_DOMAIN_B" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
-        backend_maintenance apply-policy ""
-        save_stealth_policy
-        if [[ $STEALTH_DECOY_MODE == local_nginx ]] && [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
-          ufw allow in on tdh1 from 10.77.1.2 to 10.77.1.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
-          ufw allow in on tdh2 from 10.77.2.2 to 10.77.2.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+        if [[ $INSTALL_PHASE != ready ]]; then
+          save_stealth_policy
+          ok "已保存入口伪装配置（${STEALTH_DOMAIN_A}），将在生成加入码与启用集群时生效。"
+        else
+          load_entry_policy
+          if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+          maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+          mapfile -t ns_lines < <(extract_haproxy_nameservers)
+          dns=${ns_lines[0]:-1.1.1.1}
+          dns2=${ns_lines[1]:-}
+          exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" "$STEALTH_DOMAIN_A" "$STEALTH_DOMAIN_B" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
+          backend_maintenance apply-policy ""
+          save_stealth_policy
+          if [[ $STEALTH_DECOY_MODE == local_nginx ]] && [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
+            ufw allow in on tdh1 from 10.77.1.2 to 10.77.1.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+            ufw allow in on tdh2 from 10.77.2.2 to 10.77.2.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+          fi
+          ok "入口已平滑切换隐蔽配置（${STEALTH_DOMAIN_A}），现有连接保持不断开。"
         fi
-        ok "入口已平滑切换隐蔽配置（${STEALTH_DOMAIN_A}），现有连接保持不断开。"
       else
         (( maint )) || die "在单机或后端启用隐蔽配置会重启 Telemt，请加 --maintenance 确认（中转后端请先在入口排空）。"
         local unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A backup_conf="" had_conf=0 backup_toml="" ready=0 attempt
@@ -6152,15 +6168,20 @@ manage_stealth() {
       fi ;;
     reset)
       if [[ $TDH_ROLE == entry ]]; then
-        load_entry_policy
-        maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
-        mapfile -t ns_lines < <(extract_haproxy_nameservers)
-        dns=${ns_lines[0]:-1.1.1.1}
-        dns2=${ns_lines[1]:-}
-        exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO")
-        backend_maintenance apply-policy ""
-        rm -f -- "${TDH_BASE}/stealth.conf"
-        ok "已平滑恢复入口默认伪装模板。"
+        if [[ $INSTALL_PHASE != ready ]]; then
+          rm -f -- "${TDH_BASE}/stealth.conf"
+          ok "已恢复入口默认伪装模板（将在生成加入码与启用集群时生效）。"
+        else
+          load_entry_policy
+          maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+          mapfile -t ns_lines < <(extract_haproxy_nameservers)
+          dns=${ns_lines[0]:-1.1.1.1}
+          dns2=${ns_lines[1]:-}
+          exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO")
+          backend_maintenance apply-policy ""
+          rm -f -- "${TDH_BASE}/stealth.conf"
+          ok "已平滑恢复入口默认伪装模板。"
+        fi
       else
         [[ ${2:-} == --maintenance ]] || die "恢复默认伪装配置会重启 Telemt，请加 --maintenance。"
         local unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A
@@ -7018,6 +7039,7 @@ finish_direct_install() {
   fi
   busy_begin
   ensure_telemt_user
+  init_dirs
   if [[ -e $TDH_BIN ]]; then
     telemt_binary_is_expected || die "已有核心无法核实，未覆盖。"
   else
@@ -7137,6 +7159,16 @@ install_backend() {
   [[ ! -e "/etc/wireguard/tdh-b1.conf" && ! -e "/etc/wireguard/tdh-b2.conf" ]] || \
     die "检测到残留的 tdh-b1/tdh-b2 WireGuard 配置。"
 
+  if [[ -z ${fields[17]:-} ]]; then
+    check_front_domain "$TDH_DOMAIN_A"
+    check_front_domain "$TDH_DOMAIN_B"
+  fi
+  TX_ACTIVE=1 TX_KIND=$requested_role TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing PENDING_PSK=$wg_psk
+  API_TOKEN=$(rand_hex 32)
+  BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
+  BACKEND_BUFFER_BUDGET_BYTES=$(calculate_direct_buffer_budget) || die "无法计算 Direct-DC 缓冲预算。"
+  info "已按本机 CPU/RAM 设置连接上限 ${BACKEND_MAX_CONNECTIONS}，Direct-DC 缓冲预算 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB。"
+  save_state
   if [[ -n ${fields[17]:-} ]]; then
     local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A="${fields[17]}"
     local STEALTH_DOMAIN_B="${fields[18]:-${fields[17]}}"
@@ -7149,16 +7181,7 @@ install_backend() {
     if [[ $STEALTH_DECOY_MODE != local_nginx ]]; then STEALTH_DECOY_HOST=127.0.0.1; fi
     info "已从加入码自动同步伪装域名：${STEALTH_DOMAIN_A}（源站模式：${STEALTH_DECOY_MODE}）"
     save_stealth_policy
-  else
-    check_front_domain "$TDH_DOMAIN_A"
-    check_front_domain "$TDH_DOMAIN_B"
   fi
-  TX_ACTIVE=1 TX_KIND=$requested_role TX_OWNER_PID=$BASHPID INSTALL_PHASE=installing PENDING_PSK=$wg_psk
-  API_TOKEN=$(rand_hex 32)
-  BACKEND_MAX_CONNECTIONS=$(calculate_connection_limit) || die "本机资源检测失败；至少需要 1 vCPU 和 768 MiB RAM。"
-  BACKEND_BUFFER_BUDGET_BYTES=$(calculate_direct_buffer_budget) || die "无法计算 Direct-DC 缓冲预算。"
-  info "已按本机 CPU/RAM 设置连接上限 ${BACKEND_MAX_CONNECTIONS}，Direct-DC 缓冲预算 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB。"
-  save_state
   write_backend_wg "$WG_INTERFACE" "$LOCAL_WG_IP" "$ENTRY_WG_IP" "$ENTRY_WG_PUBLIC_KEY" "$wg_psk" "$BACKEND_WG_PORT"
   finish_backend_install "$label"
 }
@@ -9789,6 +9812,7 @@ read_panel_line() {
     PANEL_EXIT_REQUESTED=1
     return 1
   fi
+  answer=${answer//$'\r'/}
   PANEL_LINE=${answer:-$default}
 }
 
@@ -9953,15 +9977,19 @@ apply_stealth_wizard_existing() {
     manage_stealth enable "$domain" --link-host "$link_host" --decoy local --decoy-host 127.0.0.1 --decoy-port "$port" --maintenance
   fi
   if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-    printf '\n'
-    run_stealth_check --host 127.0.0.1 --port "$PORT_A" --domain "$domain" || \
-      warn "部分探测项有提醒，请查看上方说明。"
-    show_links
-    if [[ $TDH_ROLE == entry ]]; then
+    if [[ $INSTALL_PHASE == ready ]]; then
       printf '\n'
-      info "请分别在两台后端执行以下命令同步新伪装域名（会短暂重启后端 Telemt）："
-      printf '  后端 A：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.1.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
-      printf '  后端 B：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.2.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
+      run_stealth_check --host 127.0.0.1 --port "$PORT_A" --domain "$domain" || \
+        warn "部分探测项有提醒，请查看上方说明。"
+      show_links
+      if [[ $TDH_ROLE == entry ]]; then
+        printf '\n'
+        info "请分别在两台后端执行以下命令同步新伪装域名（会短暂重启后端 Telemt）："
+        printf '  后端 A：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.1.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
+        printf '  后端 B：sudo a stealth enable %s --link-host %s --decoy local --decoy-host 10.77.2.1 --decoy-port %s --maintenance\n' "$domain" "$link_host" "$port"
+      fi
+    elif [[ $TDH_ROLE == entry ]]; then
+      info "入口当前处于配对阶段，继续配对时生成的加入码将自动包含新伪装域名。"
     fi
   fi
 }
