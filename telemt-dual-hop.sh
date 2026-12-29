@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.2.6"
+readonly TDH_VERSION="2.3.0"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -215,6 +215,21 @@ usage() {
   a recover                                 启动单机或后端缺失服务并等待就绪
   a recover --restart                       重启单机或后端服务（会断开该节点连接）
   a watchdog on|off                         启用或关闭单机无响应自动恢复
+  a swap-setup                              低内存节点按需创建 1 GiB 虚拟内存
+  a pmtu [status|on|off]                    按需 PMTU 黑洞探测开关（大包静默丢弃恢复）
+  a route [status|failover|spillover [30-95]|weighted [w1 w2]]
+                                            入口单链接智能分流（无感平滑重载）
+  a splice [status|on|off]                  入口 HAProxy 零拷贝 splice 开关（无感平滑重载）
+  a wg-offload                              尝试启用网卡 rx-udp-gro-forwarding 卸载
+  a upstream [status|direct|me] --maintenance
+                                            切换直连 DC 或 Middle-End 上游池（会重启 Telemt）
+  a stealth [status|vet|enable|non-tls-fallback|reset]
+                                            隐蔽伪装域名、时延归一化与非 TLS 回落管理
+  a decoy [status|setup|remove]             轻量本地 Nginx TLS 1.3 静态伪装站与证书管理
+  a stealth-check [--host IP] [--port PORT] [--domain SNI] [--json]
+                                            6 向量主动探测与时延一致性自检
+  a entry-migrate [export|import|rebind-entry-ip IP]
+                                            加密导出/导入入口配置，免重装迁移保持单链接
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
   a speed                                   查看当前收发速度、连接延迟和重传
   a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
@@ -227,6 +242,7 @@ usage() {
   sudo bash telemt-dual-hop.sh entry        初始化入口 VPS
   sudo bash telemt-dual-hop.sh direct [--public-ip IPv4] [--stock-kernel]
                                             单机新装默认准备 BBRv3，可指定保留原生内核
+  a bbr-enable                              在入口或单机准备 BBRv3 试启动（保留原生内核回退）
   a bbr-status                              查看当前内核和新连接的 BBR 版本
   a bbr-stock-once                          下次启动一次原生内核
   sudo bash telemt-dual-hop.sh backend1     安装后端 VPS1
@@ -360,8 +376,9 @@ check_os() {
     x86_64|amd64|aarch64|arm64) ;;
     *) die "不支持的 CPU 架构：$(uname -m)" ;;
   esac
-  command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || \
+  if ! command -v systemctl >/dev/null || [[ ! -d /run/systemd/system ]]; then
     die "请在已启动 systemd 的 Debian 13 VPS 上运行。"
+  fi
 }
 
 install_packages() {
@@ -599,6 +616,9 @@ CULL6gbrkE4lUb2tW5CrXjS9Z1z+ikmMBAJw52GDWRT+ruO+f6UW3NIQjg2x0ZvV
 fILiPZNcSDig4x1LUrUpKGxXbe5Zwm4PlCVqYDAZgmc1AgMBAAE=
 -----END PUBLIC KEY-----
 """
+# Secondary rotation slot for zero-downtime TUF-style root key handover.
+NEXT_ROOT_KEY = b""
+ROOT_KEYS = tuple(k for k in (ROOT_KEY, NEXT_ROOT_KEY) if k.strip())
 ORIGIN = 'https://raw.githubusercontent.com/bababoyi6/ba/'
 VERSION = r'2\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})'
 
@@ -660,16 +680,32 @@ def order(v):
     return tuple(map(int,v.split('.')))
 
 
-def discover(base, current):
-    raw = fetch('main/stable.txt', 2048)
-    line, sig, end = raw.split(b'\n')
-    require(not end)
+def verify_manifest_signature(line, signatures, base, keys=None):
+    active_keys = tuple(k for k in (ROOT_KEYS if keys is None else keys) if k.strip())
+    require(active_keys and 1 <= len(signatures) <= 2)
     with tempfile.TemporaryDirectory(dir=base) as directory:
         key, signature = Path(directory)/'pub', Path(directory)/'signature'
-        key.write_bytes(ROOT_KEY)
-        signature.write_bytes(base64.b64decode(sig, validate=True))
-        subprocess.run(['openssl','dgst','-sha256','-verify',key,'-signature',signature],
-                       input=line+b'\n',check=True,capture_output=True,timeout=5)
+        for sig in signatures:
+            try:
+                sig_bytes = base64.b64decode(sig, validate=True)
+            except ValueError:
+                continue
+            signature.write_bytes(sig_bytes)
+            for key_pem in active_keys:
+                key.write_bytes(key_pem)
+                result = subprocess.run(['openssl','dgst','-sha256','-verify',key,'-signature',signature],
+                                        input=line+b'\n',capture_output=True,timeout=5)
+                if result.returncode == 0:
+                    return
+    raise ValueError('manifest signature verification failed')
+
+
+def discover(base, current):
+    raw = fetch('main/stable.txt', 2048)
+    parts = raw.split(b'\n')
+    require(len(parts) in (3, 4) and not parts[-1])
+    line, sigs = parts[0], parts[1:-1]
+    verify_manifest_signature(line, sigs, base)
     purpose, target, arch, size, sha, issued, expires = line.decode('ascii').split(' ')
     require(purpose == 'ba-manager-v2' and arch == 'x86_64,aarch64' and platform.machine() in arch.split(','))
     require(re.fullmatch('[0-9a-f]{64}',sha) and 0 < int(size) <= 1048576)
@@ -915,7 +951,7 @@ rollback_transaction() {
     set -e
     return 1
   fi
-  rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/modules-load.d/90-telemt-dual-hop.conf
+  rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/sysctl.d/91-telemt-dual-hop-pmtu.conf /etc/modules-load.d/90-telemt-dual-hop.conf
   if declare -F restore_tuning >/dev/null; then restore_tuning; fi
   safe_remove_tree "$TDH_BASE"
   remove_shortcut
@@ -1052,10 +1088,33 @@ calculate_direct_buffer_budget() {
   [[ $mem_mb =~ ^[0-9]+$ && ${#mem_mb} -le 7 ]] || return 1
   mem_mb=$(( 10#$mem_mb ))
   (( mem_mb >= 768 )) || return 1
-  budget_mb=$(( mem_mb / 4 ))
+  if (( mem_mb <= 1536 )); then
+    # Reserve more non-swappable RAM for kernel TCP buffers and conntrack slab on 1 GiB nodes.
+    budget_mb=$(( mem_mb / 6 ))
+  else
+    budget_mb=$(( mem_mb / 4 ))
+  fi
   (( budget_mb < 64 )) && budget_mb=64
   (( budget_mb > 1024 )) && budget_mb=1024
   printf '%s\n' "$(( budget_mb * 1024 * 1024 ))"
+}
+
+calculate_service_memory_limits() {
+  local mem_mb=${1:-} high_mb max_mb
+  if [[ -z $mem_mb ]]; then
+    mem_mb=$(awk '/MemTotal/{print int($2/1024); exit}' /proc/meminfo)
+  fi
+  [[ $mem_mb =~ ^[0-9]+$ && ${#mem_mb} -le 7 ]] || return 1
+  mem_mb=$(( 10#$mem_mb ))
+  (( mem_mb >= 512 )) || return 1
+  if (( mem_mb <= 1536 )); then
+    high_mb=$(( mem_mb * 65 / 100 ))
+    max_mb=$(( mem_mb * 82 / 100 ))
+  else
+    high_mb=$(( mem_mb * 70 / 100 ))
+    max_mb=$(( mem_mb * 85 / 100 ))
+  fi
+  printf '%sM %sM\n' "$high_mb" "$max_mb"
 }
 
 validate_connection_limit() {
@@ -1541,9 +1600,9 @@ PY
 }
 
 normalize_and_validate_link() {
-  local link=$1 expected_port=$2 expected_secret=$3 expected_domain=$4
+  local link=$1 expected_port=$2 expected_secret=$3 expected_domain=$4 expected_host=${5:-$ENTRY_PUBLIC_IP}
   # Keep the proxy credential out of the validator's command line and environment.
-  printf '%s\0%s\0%s\0%s\0%s' "$link" "$ENTRY_PUBLIC_IP" "$expected_port" \
+  printf '%s\0%s\0%s\0%s\0%s' "$link" "$expected_host" "$expected_port" \
     "$expected_secret" "$expected_domain" | python3 -I -c "$(cat <<'PY'
 import sys, urllib.parse
 raw = sys.stdin.buffer.read(16385)
@@ -1649,7 +1708,7 @@ manage_core() {
   fi
   python3 - "${args[@]}" <<'TDH_CORE_UPGRADE_PY' || result=$?
 # BEGIN GENERATED CORE UPGRADE
-HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\nfrom http.client import HTTPException\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError, HTTPException):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    try:\n        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):\n            return True\n    except OSError:\n        return False\n\n\ndef listener_matches_account(port):\n    # Both production units run as telemt. Check the listening UID without\n    # granting the health agent root or executing a helper on every tick.\n    expected = f"0100007F:{port:04X}"\n    try:\n        with open("/proc/net/tcp", encoding="ascii") as table:\n            next(table, None)\n            for line in table:\n                fields = line.split()\n                if len(fields) < 10:\n                    return False\n                if fields[3] != "0A":\n                    # The kernel lists listening sockets before established ones.\n                    break\n                if fields[1] == expected:\n                    return int(fields[7]) == os.geteuid()\n    except (OSError, ValueError):\n        pass\n    return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=2):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
+HEALTH_AGENT_SOURCE = '#!/usr/bin/env python3\nimport concurrent.futures, json, os, selectors, socket, threading, time, urllib.error, urllib.request\nfrom http.client import HTTPException\n\nBIND = os.environ["TDH_BIND_IP"]\nwith open(os.environ["TDH_API_TOKEN_FILE"], encoding="ascii") as token_file:\n    API_TOKEN = token_file.read().strip()\nAGENT_PORT = int(os.environ["TDH_AGENT_PORT"])\nAPI_PORT = int(os.environ["TDH_API_PORT"])\nTELEMT_PORT = int(os.environ.get("TDH_TELEMT_PORT", "24431"))\nDCS = tuple(value for value in os.environ["TDH_DC_IPV4"].split(",") if value)\nDC_PORT = int(os.environ["TDH_DC_PORT"])\nAPI_READY = False\nDC_READY = False\nAPI_CHECKED = None\nDC_CHECKED = None\nAPI_MAX_AGE = 5\nDC_MAX_AGE = 25\n# Progress deadlines cover the complete check, not each socket read. A peer\n# sending a byte before every urllib timeout can otherwise strand a live thread.\nAPI_PROGRESS_TIMEOUT = 15\nDC_PROGRESS_TIMEOUT = 45\nREADY_LOCK = threading.Lock()\nsel = selectors.DefaultSelector()\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((BIND, AGENT_PORT)); sock.listen(64); sock.setblocking(False)\nsel.register(sock, selectors.EVENT_READ)\n\ndef healthy(http, api_port):\n    request = urllib.request.Request(\n        f"http://127.0.0.1:{api_port}/v1/health/ready",\n        headers={"Authorization": f"Bearer {API_TOKEN}"},\n    )\n    try:\n        with http.open(request, timeout=2) as response:\n            raw = response.read(16385)\n            if len(raw) > 16384:\n                return False\n            payload = json.loads(raw)\n        return (response.status == 200 and isinstance(payload, dict) and payload.get("ok") is True\n                and isinstance(payload.get("data"), dict) and payload["data"].get("ready") is True)\n    except urllib.error.HTTPError as error:\n        error.close()\n        return False\n    except (OSError, ValueError, urllib.error.URLError, HTTPException):\n        return False\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        # A local readiness endpoint must not forward its bearer token elsewhere.\n        return None\n\n\nclass HealthGate:\n    """Consecutive samples plus a down-state cooldown; stale results expire separately."""\n    def __init__(self, fall, rise, cooldown):\n        self.fall, self.rise, self.cooldown = fall, rise, cooldown\n        self.up = False\n        self.good = self.bad = 0\n        self.retry_after = 0\n\n    def sample(self, good, now):\n        if good:\n            self.bad = 0\n            self.good += 1\n            if self.good >= self.rise and now >= self.retry_after:\n                self.up = True\n        else:\n            self.good = 0\n            self.bad += 1\n            if self.up and self.bad >= self.fall:\n                self.up = False\n                self.retry_after = now + self.cooldown\n        return self.up\n\n\ndef dc_quorum(results):\n    # One impaired DC must not evict a backend serving the other DCs.\n    # This TCP reachability vote is NOT an MTProto or per-DC protocol guarantee.\n    results = tuple(results)\n    return bool(results) and sum(value is True for value in results) >= len(results) // 2 + 1\n\n\ndef listener_alive():\n    # Non-invasive check: opening a raw TCP connection to the PROXYv2 listener\n    # every second logs proxy_protocol_untrusted and pollutes bad-connect stats.\n    return listener_matches_account(TELEMT_PORT, BIND)\n\n\ndef listener_matches_account(port, ip="127.0.0.1"):\n    # Both production units run as telemt. Check the listening UID without\n    # granting the health agent root or executing a helper on every tick.\n    try:\n        octets = ip.split(".")\n        if len(octets) != 4 or not all(o.isascii() and o.isdecimal() and 0 <= int(o) <= 255 for o in octets):\n            return False\n        expected = f"{\'\'.join(f\'{int(o):02X}\' for o in reversed(octets))}:{port:04X}"\n        with open("/proc/net/tcp", encoding="ascii") as table:\n            next(table, None)\n            for line in table:\n                fields = line.split()\n                if len(fields) < 10:\n                    return False\n                if fields[3] != "0A":\n                    # The kernel lists listening sockets before established ones.\n                    break\n                if fields[1] == expected:\n                    return int(fields[7]) == os.geteuid()\n    except (OSError, ValueError):\n        pass\n    return False\n\n\ndef monitor_api():\n    global API_READY, API_CHECKED\n    # Never inherit HTTP(S)_PROXY for the loopback API or expose its bearer token.\n    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())\n    gate = HealthGate(fall=3, rise=2, cooldown=10)\n    while True:\n        current = listener_matches_account(API_PORT) and healthy(http, API_PORT) and listener_alive()\n        with READY_LOCK:\n            API_CHECKED = time.monotonic()\n            API_READY = gate.sample(current, API_CHECKED)\n        time.sleep(1)\n\ndef probe_dc(address):\n    try:\n        with socket.create_connection((address, DC_PORT), timeout=3):\n            return True\n    except OSError:\n        return False\n\ndef monitor_dcs():\n    global DC_READY, DC_CHECKED\n    gate = HealthGate(fall=2, rise=3, cooldown=30)\n    while True:\n        if DCS:\n            with concurrent.futures.ThreadPoolExecutor(max_workers=len(DCS)) as executor:\n                current = dc_quorum(executor.map(probe_dc, DCS))\n        else:\n            current = False\n        with READY_LOCK:\n            DC_CHECKED = time.monotonic()\n            DC_READY = gate.sample(current, DC_CHECKED)\n        time.sleep(10)\n\ndef ready(now=None):\n    # A stalled/crashed monitor must never leave a permanently healthy flag.\n    with READY_LOCK:\n        # Read the clock after locking so a monitor cannot publish a newer timestamp.\n        if now is None:\n            now = time.monotonic()\n        return (API_READY and DC_READY and API_CHECKED is not None and DC_CHECKED is not None\n                and 0 <= now - API_CHECKED <= API_MAX_AGE and 0 <= now - DC_CHECKED <= DC_MAX_AGE)\n\n\ndef monitors_progressing(now, started):\n    with READY_LOCK:\n        # As with ready(), sample after locking: a freshly published timestamp\n        # must not look as though it came from the future.\n        if now is None:\n            now = time.monotonic()\n        return all(0 <= now - (checked if checked is not None else started) <= limit\n                   for checked, limit in ((API_CHECKED, API_PROGRESS_TIMEOUT),\n                                          (DC_CHECKED, DC_PROGRESS_TIMEOUT)))\n\n\nstarted = time.monotonic()\nmonitors = [threading.Thread(target=target, daemon=True) for target in (monitor_api, monitor_dcs)]\nfor monitor in monitors:\n    monitor.start()\n\nwhile True:\n    if any(not monitor.is_alive() for monitor in monitors):\n        # Let the existing systemd restart policy replace a failed monitor thread.\n        raise SystemExit("health monitor stopped")\n    if not monitors_progressing(None, started):\n        # Staleness already closes admission. Recover the stuck worker through\n        # the existing service restart policy; ordinary unhealthy votes do not\n        # trigger restarts, and no check is silently declared healthy.\n        raise SystemExit("health monitor progress deadline")\n    for key, _ in sel.select(timeout=1):\n        listener = key.fileobj\n        try:\n            conn, _ = listener.accept()\n        except (BlockingIOError, OSError):\n            continue\n        with conn:\n            try:\n                conn.settimeout(1)\n                current = ready()\n                conn.sendall(b"up\\n" if current else b"down\\n")\n            except OSError:\n                pass\n'
 
 """Validate a pinned core archive and stage a fresh install; never update a node.
 
@@ -2589,10 +2648,22 @@ backend_maintenance() {
       fi
       limit=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
       dns=$(awk '$1=="nameserver" && $2=="local" && $3 ~ /:53$/ {sub(/:53$/,"",$3); print $3}' "$TDH_HAPROXY_CFG")
+      local dns2
+      dns2=$(awk '$1=="nameserver" && $2=="backup" && $3 ~ /:53$/ {sub(/:53$/,"",$3); print $3}' "$TDH_HAPROXY_CFG")
       validate_ipv4 "$dns" || die "入口 DNS 配置与安装模板不符。"
+      if [[ -n $dns2 ]]; then validate_ipv4 "$dns2" || die "入口备用 DNS 配置与安装模板不符。"; fi
       value=$TDH_HAPROXY_CFG
       arguments=("$TDH_MANAGER" "$TDH_BASE/manager-update/journal" "$limit" "$dns")
-      exec 3< <(render_haproxy_config "$limit" "$dns") ;;
+      exec 3< <(render_haproxy_config "$limit" "$dns" "$dns2") ;;
+    apply-policy)
+      [[ $TDH_HAPROXY_CFG == "$TDH_BASE/haproxy.cfg" && $PORT_A == "$TDH_PUBLIC_PORT" ]] || \
+        die "入口配置路径或端口与安装模板不符。"
+      if ! trusted_local_directory "$TDH_BASE" || ! trusted_local_file "$TDH_HAPROXY_CFG"; then
+        die "入口配置权限异常。"
+      fi
+      limit=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+      value=$TDH_HAPROXY_CFG
+      arguments=("$limit") ;;
     *) die "入口维护操作无效。" ;;
   esac
   python3 -I - "$action" "$value" "${arguments[@]}" <<'TDH_ENTRY_MAINTENANCE_PY'
@@ -2618,8 +2689,16 @@ class MaintenanceError(RuntimeError):
 
 
 TELEMT_ROUTES = ('telemt_a', 'telemt_b')
+ALL_TELEMT_ROUTES = ('telemt_a', 'telemt_a_spillover', 'telemt_b')
 # HAProxy show servers state, format 1. Operational health is a separate field.
 FORCED_MAINT, FORCED_DRAIN = 0x01, 0x08
+
+
+def active_telemt_routes(names):
+    seen = set(names)
+    if 'telemt_a_spillover' in seen:
+        return ALL_TELEMT_ROUTES
+    return TELEMT_ROUTES
 
 
 def exchange(command):
@@ -2660,7 +2739,7 @@ def forced_states(payload, server):
         if not fields or fields[0].startswith('#'):
             continue
         route = fields[backend]
-        if fields[name] != server or route not in TELEMT_ROUTES:
+        if fields[name] != server or route not in ALL_TELEMT_ROUTES:
             continue
         if route in states or not fields[admin].isdecimal():
             raise ValueError('invalid HAProxy backend state')
@@ -2671,15 +2750,16 @@ def forced_states(payload, server):
 def maintain(action, index, request=exchange):
     if action not in ('drain', 'resume') or index not in ('1', '2'):
         raise ValueError('fixed action and backend index required')
+    rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
+    routes = active_telemt_routes(row.get('pxname') for row in rows)
+    peer = 'vps'+('2' if index == '1' else '1')
     if action == 'drain':
-        rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
-        peer = 'vps'+('2' if index == '1' else '1')
-        for backend in TELEMT_ROUTES:
+        for backend in routes:
             matches = [row for row in rows if row.get('pxname') == backend and row.get('svname') == peer]
             if len(matches) != 1 or matches[0].get('status') != 'UP':
                 raise MaintenanceError('备用后端未在两条线路均为 UP，已拒绝排空；请先运行 a diagnose')
     state = 'drain' if action == 'drain' else 'ready'
-    for backend in TELEMT_ROUTES:
+    for backend in routes:
         reply = request(f'set server {backend}/vps{index} state {state}')
         if reply.strip():
             raise MaintenanceError('HAProxy 拒绝状态变更；两条线路可能只有一条已变更，请运行 a status 检查并重试原命令')
@@ -2688,12 +2768,12 @@ def maintain(action, index, request=exchange):
     except (OSError, ValueError, IndexError, MaintenanceError):
         observed = {}
     expected = FORCED_DRAIN if action == 'drain' else 0
-    if observed != dict.fromkeys(TELEMT_ROUTES, expected):
+    if observed != dict.fromkeys(routes, expected):
         raise MaintenanceError('未确认两条线路均进入目标维护状态；请运行 a status 检查后重试原命令')
     if action == 'drain':
         rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
         remaining = 0
-        for backend in TELEMT_ROUTES:
+        for backend in routes:
             peers = [r for r in rows if r.get('pxname')==backend and r.get('svname')==peer]
             targets = [r for r in rows if r.get('pxname')==backend and r.get('svname')=='vps'+index]
             if len(peers)!=1 or peers[0].get('status')!='UP':
@@ -2704,7 +2784,7 @@ def maintain(action, index, request=exchange):
             remaining += int(targets[0]['scur'])
         if remaining:
             raise MaintenanceError(f'已停止接收新连接，仍有 {remaining} 条连接。请稍后重新排空，暂勿重启。')
-        print('两条线路当前连接均为 0，备用后端正常。')
+        print('两条线路当前连接均为 0，备用后端正常。' if len(routes) == 2 else '全部线路当前连接均为 0，备用后端正常。')
     return state
 
 
@@ -2747,7 +2827,7 @@ def runtime_status(request):
     statuses = {}
     for row in rows:
         key = row.get('pxname'), row.get('svname')
-        if key[0] in ('telemt_a', 'telemt_b', 'telemt_health') and key[1] in ('vps1', 'vps2'):
+        if key[0] in (*ALL_TELEMT_ROUTES, 'telemt_health') and key[1] in ('vps1', 'vps2'):
             if key in statuses:
                 raise MaintenanceError('HAProxy 返回重复的后端状态')
             statuses[key] = (row.get('status') or '', row.get('check_status') or '')
@@ -2755,7 +2835,8 @@ def runtime_status(request):
 
 
 def runtime_layout(statuses, tracked):
-    backends = ('telemt_a', 'telemt_b', 'telemt_health') if tracked else ('telemt_a', 'telemt_b')
+    routes = active_telemt_routes(name for name, _ in statuses)
+    backends = (*routes, 'telemt_health') if tracked else routes
     return statuses.keys() == {(name, server) for name in backends for server in ('vps1', 'vps2')}
 
 
@@ -2819,13 +2900,36 @@ def confirm_upgrade(manager, journal):
 
 # SHA-256 of the stock v2.2.4 config after normalizing capacity and resolver.
 LEGACY_ENTRY = 'd22460099a35111486c8810fa63856ea13522f820bc581031b0f86f9ad292275'
+# SHA-256 of the stock v2.2.5/v2.2.6 config after normalizing capacity and resolver.
+STOCK_V225_V226_ENTRY = '8c1b0b2d5ed723b48f2de7b309d3ad35109af13bf929bb22866d6c68cf86e89d'
 
 
 def legacy_entry_matches(data, limit, dns):
     normalized = data.replace(f'    maxconn {limit}\n'.encode(), b'    maxconn 1000\n')
     normalized = normalized.replace(f'    nameserver local {dns}:53\n'.encode(),
                                     b'    nameserver local 0.0.0.0:53\n')
-    return hashlib.sha256(normalized).hexdigest() == LEGACY_ENTRY
+    if hashlib.sha256(normalized).hexdigest() == LEGACY_ENTRY:
+        return True
+    fallback_limit = limit // 16
+    source_limit = limit // 4
+    pressure = limit * 3 // 4
+    v225 = normalized.replace(
+        f'    tcp-request connection reject if {{ fe_conn ge {pressure} }} {{ sc0_conn_cur gt {source_limit} }}\n'.encode(),
+        b'    tcp-request connection reject if { fe_conn ge 750 } { sc0_conn_cur gt 250 }\n',
+    )
+    v225 = v225.replace(
+        f'    tcp-request connection reject if {{ sc0_conn_cur,sub(sess.classified) gt {fallback_limit} }}\n'.encode(),
+        b'    tcp-request connection reject if { sc0_conn_cur,sub(sess.classified) gt 62 }\n',
+    )
+    v225 = v225.replace(
+        f' maxconn {fallback_limit} maxqueue 1 '.encode(),
+        b' maxconn 62 maxqueue 1 ',
+    )
+    v225 = v225.replace(
+        f'    tcp-request content reject if {{ be_conn gt {fallback_limit} }}\n'.encode(),
+        b'    tcp-request content reject if { be_conn gt 62 }\n',
+    )
+    return hashlib.sha256(v225).hexdigest() == STOCK_V225_V226_ENTRY
 
 
 def protection_state(request, limit):
@@ -2842,20 +2946,33 @@ def protection_state(request, limit):
     if (frontend.get('status') != 'OPEN' or frontend.get('slim') != str(limit)
             or (guarded and cap != str(limit // 16)) or (not guarded and cap not in ('', '0'))):
         raise MaintenanceError('无法确认入口监听或回落容量')
+    routes = active_telemt_routes(name for name, _ in rows)
     statuses = {(backend, 'vps'+index): (
         rows.get((backend, 'vps'+index), {}).get('status'),
         rows.get((backend, 'vps'+index), {}).get('check_status'))
-        for backend in (*TELEMT_ROUTES, 'telemt_health') for index in ('1', '2')}
+        for backend in (*routes, 'telemt_health') for index in ('1', '2')}
     if any(not state for state, _ in statuses.values()):
-        raise MaintenanceError('无法确认两条线路的主备状态')
+        raise MaintenanceError('无法确认线路的主备状态')
     return guarded, runtime_ready(statuses, True)
 
 
-def wait_protection(request, limit, guarded, *, ready):
+def worker_pid(request):
+    try:
+        info = request('show info')
+    except (OSError, MaintenanceError):
+        return ''
+    match = re.search(r'(?m)^Pid:\s*(\d+)\s*$', info)
+    return match.group(1) if match else ''
+
+
+def wait_protection(request, limit, guarded, *, ready, avoid_pid=''):
     # The legacy manager allows 45 seconds for its installed validation,
     # including time to restore the old file and reload if this check fails.
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
+        if avoid_pid and worker_pid(request) == avoid_pid:
+            time.sleep(.1)
+            continue
         try:
             running, healthy = protection_state(request, limit)
             if running == guarded and (healthy or not ready):
@@ -2887,27 +3004,39 @@ def migrate_protection(path, target, limit, dns, request=exchange, reload=reload
         return
     # Keep a durable snapshot before publishing. If a prior update was killed
     # between writing and reloading, use the same original to resume safely.
-    snapshot = checked_config(previous)[0] if previous.exists() or previous.is_symlink() else current
+    has_previous = previous.exists() or previous.is_symlink()
+    snapshot = checked_config(previous)[0] if has_previous else current
+    if (has_previous and current not in (snapshot, target)
+            and legacy_entry_matches(snapshot, limit, dns)
+            and legacy_entry_matches(current, limit, dns)
+            and b'\nbackend tdh_hello\n' not in snapshot
+            and b'\nbackend tdh_hello\n' in current):
+        # Prior v2.2.4 -> v2.2.6 migration already committed; advance baseline.
+        snapshot = current
+        publish(previous, snapshot, info)
     if not legacy_entry_matches(snapshot, limit, dns) or current not in (snapshot, target):
         raise MaintenanceError('入口配置与已发布模板不符，已保留现有配置')
-    if live_guarded or not healthy:
+    snapshot_guarded = b'\nbackend tdh_hello\n' in snapshot
+    if not healthy or (live_guarded and not snapshot_guarded):
         raise MaintenanceError('入口运行状态不适合重载；请先结束后端维护并确认两条线路正常')
-    if snapshot == current and not previous.exists():
+    if snapshot == current and not has_previous:
         publish(previous, snapshot, info)
+    before_pid = worker_pid(request)
     attempted_reload = False
     try:
         if current != target:
             publish(path, target, info, validate=True)
         attempted_reload = True
         reload()
-        wait_protection(request, limit, True, ready=True)
+        wait_protection(request, limit, True, ready=True, avoid_pid=before_pid)
     except (Exception, KeyboardInterrupt):
         try:
             if checked_config(path)[0] != snapshot:
                 publish(path, snapshot, info)
             if attempted_reload:
+                failed_pid = worker_pid(request)
                 reload()
-                wait_protection(request, limit, False, ready=False)
+                wait_protection(request, limit, live_guarded, ready=False, avoid_pid=failed_pid)
         except (Exception, KeyboardInterrupt):
             raise MaintenanceError('未能确认自动恢复，已保留旧配置备份；请运行 a status 核查') from None
         raise MaintenanceError('入口保护未通过检查，已恢复旧配置与运行状态') from None
@@ -2970,8 +3099,45 @@ def migrate_health(path, rollback, request=exchange, reload=reload_entry):
     return 'rolled-back' if rollback else 'applied'
 
 
+def apply_entry_policy(path, target, limit, request=exchange, reload=reload_protection):
+    current, info = checked_config(path)
+    live_guarded, healthy = protection_state(request, limit)
+    if current == target and live_guarded:
+        return 'unchanged'
+    if not healthy:
+        raise MaintenanceError('入口运行状态不适合重载；请先结束后端维护并确认线路正常')
+    before_pid = worker_pid(request)
+    attempted_reload = False
+    try:
+        if current != target:
+            publish(path, target, info, validate=True)
+        attempted_reload = True
+        reload()
+        wait_protection(request, limit, True, ready=True, avoid_pid=before_pid)
+    except (Exception, KeyboardInterrupt):
+        try:
+            if checked_config(path)[0] != current:
+                publish(path, current, info)
+            if attempted_reload:
+                failed_pid = worker_pid(request)
+                reload()
+                wait_protection(request, limit, live_guarded, ready=False, avoid_pid=failed_pid)
+        except (Exception, KeyboardInterrupt):
+            raise MaintenanceError('策略重载与自动恢复未能确认；请运行 a status 核查') from None
+        raise MaintenanceError('新策略未通过检查，已恢复旧配置与运行状态') from None
+    return 'applied'
+
+
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 4 and sys.argv[1] == 'apply-policy':
+            _, _, value, limit = sys.argv
+            with os.fdopen(3, 'rb') as source:
+                target = source.read(1048577)
+            if not 0 < len(target) <= 1048576:
+                raise MaintenanceError('入口候选配置长度异常')
+            print('入口策略：'+apply_entry_policy(Path(value), target, int(limit)))
+            raise SystemExit(0)
         if len(sys.argv) == 7 and sys.argv[1] == 'upgrade-protection':
             _, _, value, manager, journal, limit, dns = sys.argv
             if confirm_upgrade(Path(manager), Path(journal)):
@@ -3687,21 +3853,893 @@ remove_telemt_account() {
   fi
 }
 
+load_upstream_mode() {
+  local file="${TDH_BASE}/upstream.conf" line mode="direct"
+  if [[ -f $file ]]; then
+    trusted_local_file "$file" || die "upstream.conf 权限异常。"
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ -z $line || $line == \#* ]] && continue
+      case $line in
+        UPSTREAM_MODE=direct) mode=direct ;;
+        UPSTREAM_MODE=me) mode=me ;;
+        *) die "upstream.conf 包含非法配置项。" ;;
+      esac
+    done <"$file"
+  fi
+  printf '%s\n' "$mode"
+}
+
+load_stealth_policy() {
+  local file="${TDH_BASE}/stealth.conf" line val
+  STEALTH_ACTIVE=0
+  STEALTH_DOMAIN_A=""
+  STEALTH_DOMAIN_B=""
+  STEALTH_LINK_HOST=""
+  STEALTH_DECOY_MODE=none
+  STEALTH_DECOY_HOST=127.0.0.1
+  STEALTH_DECOY_PORT=8443
+  STEALTH_UNKNOWN_SNI_ACTION=auto
+  STEALTH_NON_TLS_FALLBACK=0
+  STEALTH_TLS_TICKETS=0
+  STEALTH_TIMING_NORM=0
+  if [[ ! -f $file ]]; then return 0; fi
+  trusted_local_file "$file" || die "stealth.conf 权限异常。"
+  STEALTH_ACTIVE=1
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    case $line in
+      CUSTOM_DOMAIN_A=*)
+        val=${line#CUSTOM_DOMAIN_A=}
+        if [[ -n $val && ! $val =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "stealth.conf CUSTOM_DOMAIN_A 无效。"; fi
+        STEALTH_DOMAIN_A=$val ;;
+      CUSTOM_DOMAIN_B=*)
+        val=${line#CUSTOM_DOMAIN_B=}
+        if [[ -n $val && ! $val =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "stealth.conf CUSTOM_DOMAIN_B 无效。"; fi
+        STEALTH_DOMAIN_B=$val ;;
+      LINK_HOST=*)
+        val=${line#LINK_HOST=}
+        if [[ -n $val && ! $val =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "stealth.conf LINK_HOST 无效。"; fi
+        STEALTH_LINK_HOST=$val ;;
+      DECOY_MODE=none|DECOY_MODE=local_nginx)
+        STEALTH_DECOY_MODE=${line#DECOY_MODE=} ;;
+      DECOY_HOST=*)
+        val=${line#DECOY_HOST=}
+        if [[ -n $val && ! $val =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "stealth.conf DECOY_HOST 无效。"; fi
+        STEALTH_DECOY_HOST=${val:-127.0.0.1} ;;
+      DECOY_PORT=*)
+        val=${line#DECOY_PORT=}
+        if [[ ! $val =~ ^[0-9]+$ ]] || (( 10#$val < 1 || 10#$val > 65535 )); then die "stealth.conf DECOY_PORT 无效。"; fi
+        STEALTH_DECOY_PORT=$(( 10#$val )) ;;
+      UNKNOWN_SNI_ACTION=auto|UNKNOWN_SNI_ACTION=reject_handshake|UNKNOWN_SNI_ACTION=mask|UNKNOWN_SNI_ACTION=drop)
+        STEALTH_UNKNOWN_SNI_ACTION=${line#UNKNOWN_SNI_ACTION=} ;;
+      NON_TLS_FALLBACK=0|NON_TLS_FALLBACK=1)
+        STEALTH_NON_TLS_FALLBACK=${line#NON_TLS_FALLBACK=} ;;
+      TLS_TICKETS=0|TLS_TICKETS=1|TLS_TICKETS=2)
+        STEALTH_TLS_TICKETS=${line#TLS_TICKETS=} ;;
+      TIMING_NORM=0|TIMING_NORM=1)
+        STEALTH_TIMING_NORM=${line#TIMING_NORM=} ;;
+      *) die "stealth.conf 包含非法配置项。" ;;
+    esac
+  done <"$file"
+}
+
+save_stealth_policy() {
+  cat <<EOF | write_private_file "${TDH_BASE}/stealth.conf" 0600
+# Managed by Telemt Dual-Hop
+CUSTOM_DOMAIN_A=${STEALTH_DOMAIN_A}
+CUSTOM_DOMAIN_B=${STEALTH_DOMAIN_B}
+LINK_HOST=${STEALTH_LINK_HOST}
+DECOY_MODE=${STEALTH_DECOY_MODE}
+DECOY_HOST=${STEALTH_DECOY_HOST}
+DECOY_PORT=${STEALTH_DECOY_PORT}
+UNKNOWN_SNI_ACTION=${STEALTH_UNKNOWN_SNI_ACTION}
+NON_TLS_FALLBACK=${STEALTH_NON_TLS_FALLBACK}
+TLS_TICKETS=${STEALTH_TLS_TICKETS}
+TIMING_NORM=${STEALTH_TIMING_NORM}
+EOF
+}
+
+stealth_python() {
+  python3 -I - "$@" <<'TDH_STEALTH_PY'
+"""Modular stealth, domain vetting, decoy Nginx renderer, 6-vector probe check,
+and authenticated entry-migration bundle helper. Stdlib only; no secrets in argv."""
+import argparse
+import base64
+import datetime
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+CF_IPV4_CIDRS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        '173.245.48.0/20',
+        '103.21.244.0/22',
+        '103.22.200.0/22',
+        '103.24.4.0/22',
+        '141.101.64.0/18',
+        '108.162.192.0/18',
+        '190.93.240.0/20',
+        '188.114.96.0/20',
+        '197.234.240.0/22',
+        '198.41.128.0/17',
+        '162.158.0.0/15',
+        '104.16.0.0/13',
+        '104.24.0.0/14',
+        '172.64.0.0/13',
+        '131.0.72.0/22',
+    )
+)
+
+DOMAIN_RE = re.compile(
+    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+)
+SAFE_PATH_RE = re.compile(r'^/[A-Za-z0-9._/-]+$')
+HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
+HEX24_RE = re.compile(r'^[0-9a-f]{24}$')
+WG_KEY_RE = re.compile(r'^[A-Za-z0-9+/]{43}=$')
+
+
+def validate_domain(domain):
+    if not isinstance(domain, str):
+        raise ValueError('域名格式无效')
+    value = domain.strip().lower()
+    if len(value) > 253 or not DOMAIN_RE.fullmatch(value):
+        raise ValueError(f'域名格式无效：{domain}')
+    return value
+
+
+def validate_ipv4(value):
+    ipaddress.IPv4Address(value)
+    return value
+
+
+def validate_safe_path(path, label):
+    if not isinstance(path, str) or not SAFE_PATH_RE.fullmatch(path) or '..' in path.split('/'):
+        raise ValueError(f'{label}路径包含非法字符')
+    return path
+
+
+def is_cloudflare_proxy_ip(ip_str):
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ipaddress.AddressValueError:
+        return False
+    return any(addr in net for net in CF_IPV4_CIDRS)
+
+
+def _make_ssl_context(cafile=None, verify=True, alpn=('h2', 'http/1.1')):
+    if verify:
+        ctx = ssl.create_default_context(cafile=cafile)
+    else:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    if alpn:
+        ctx.set_alpn_protocols(list(alpn))
+    return ctx
+
+
+def _probe_tls_once(host, port, sni, timeout=5.0, cafile=None, verify=True):
+    started = time.monotonic()
+    ctx = _make_ssl_context(cafile=cafile, verify=verify)
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        raw.settimeout(timeout)
+        with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+            elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+            cert = tls.getpeercert() or {}
+            not_after = cert.get('notAfter')
+            days_left = None
+            if not_after:
+                expiry = datetime.datetime.strptime(not_after, '%b %d %H:%M:%S %Y %Z').replace(
+                    tzinfo=datetime.timezone.utc
+                )
+                days_left = (expiry - datetime.datetime.now(datetime.timezone.utc)).days
+            return {
+                'tls_version': tls.version(),
+                'alpn': tls.selected_alpn_protocol(),
+                'cipher': (tls.cipher() or (None,))[0],
+                'handshake_ms': elapsed_ms,
+                'not_after': not_after,
+                'cert_days_left': days_left,
+            }
+
+
+def _probe_unknown_sni_raw(host, port, sni='unmatched-vet.invalid', timeout=5.0):
+    ctx = _make_ssl_context(verify=False)
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            raw.settimeout(timeout)
+            with ctx.wrap_socket(raw, server_hostname=sni):
+                return 'cert_served'
+    except ssl.SSLError as exc:
+        return f'tls_alert:{exc.reason or "error"}'
+    except (ConnectionResetError, BrokenPipeError, EOFError):
+        return 'closed'
+    except OSError as exc:
+        return f'io_error:{type(exc).__name__}'
+
+
+def vet_domain(domain, expect_ip=None, port=443, timeout=6.0, cafile=None):
+    domain = validate_domain(domain)
+    warnings = []
+    try:
+        infos = socket.getaddrinfo(domain, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return {
+            'ok': False,
+            'domain': domain,
+            'ips': [],
+            'error': f'DNS 解析失败：{exc}',
+            'warnings': warnings,
+        }
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
+    cf_proxied = any(is_cloudflare_proxy_ip(ip) for ip in ips)
+    if cf_proxied:
+        warnings.append(
+            '检测到 Cloudflare 小黄云代理 IP！MTProxy FakeTLS 必须关闭小黄云（仅 DNS / 灰云，TTL 建议 60s），否则握手必然失败且 60TB 流量违反 Cloudflare 条款。'
+        )
+    expect_ip_matched = None
+    target_ip = ips[0]
+    if expect_ip:
+        validate_ipv4(expect_ip)
+        expect_ip_matched = expect_ip in ips
+        if expect_ip_matched:
+            target_ip = expect_ip
+        else:
+            warnings.append(f'域名 A 记录 {",".join(ips)} 未包含本机公网 IP {expect_ip}。')
+
+    tls_info = None
+    tls_error = None
+    try:
+        tls_info = _probe_tls_once(target_ip, port, domain, timeout=timeout, cafile=cafile, verify=True)
+    except (OSError, ssl.SSLError) as exc:
+        tls_error = str(exc)
+
+    unknown_probe = _probe_unknown_sni_raw(target_ip, port, 'unmatched-vet.invalid', timeout=timeout)
+    origin_unknown_sni = 'mask' if unknown_probe == 'cert_served' else 'reject_handshake'
+    ok = (
+        bool(ips)
+        and not cf_proxied
+        and tls_info is not None
+        and tls_info['tls_version'] == 'TLSv1.3'
+        and (tls_info['cert_days_left'] is None or tls_info['cert_days_left'] > 0)
+        and (expect_ip_matched is None or expect_ip_matched)
+    )
+    return {
+        'ok': ok,
+        'domain': domain,
+        'ips': ips,
+        'target_ip': target_ip,
+        'cloudflare_proxied': cf_proxied,
+        'expect_ip_matched': expect_ip_matched,
+        'tls': tls_info,
+        'tls_error': tls_error,
+        'origin_unknown_sni': origin_unknown_sni,
+        'recommended_unknown_sni_action': origin_unknown_sni,
+        'warnings': warnings,
+    }
+
+
+def build_client_hello(sni, random_bytes=None, session_id=None):
+    """Build a syntactically valid TLS 1.3 ClientHello with X25519 key_share and ALPN."""
+    host_bytes = validate_domain(sni).encode('ascii')
+    rand = random_bytes if random_bytes is not None else os.urandom(32)
+    sid = session_id if session_id is not None else os.urandom(32)
+    if len(rand) != 32 or len(sid) != 32:
+        raise ValueError('random/session_id must be 32 bytes')
+
+    def ext(ext_type, payload):
+        return struct.pack('!HH', ext_type, len(payload)) + payload
+
+    # server_name (0x0000)
+    sni_entry = b'\x00' + struct.pack('!H', len(host_bytes)) + host_bytes
+    ext_sni = ext(0x0000, struct.pack('!H', len(sni_entry)) + sni_entry)
+    # supported_groups (0x000a): x25519 (0x001d), secp256r1 (0x0017)
+    ext_groups = ext(0x000A, struct.pack('!HHH', 4, 0x001D, 0x0017))
+    # signature_algorithms (0x000d)
+    sigalgs = struct.pack('!HHHH', 0x0403, 0x0804, 0x0401, 0x0503)
+    ext_sigalgs = ext(0x000D, struct.pack('!H', len(sigalgs)) + sigalgs)
+    # application_layer_protocol_negotiation (0x0010): h2, http/1.1
+    alpn_list = b'\x02h2\x08http/1.1'
+    ext_alpn = ext(0x0010, struct.pack('!H', len(alpn_list)) + alpn_list)
+    # supported_versions (0x002b): TLS 1.3 (0x0304)
+    ext_versions = ext(0x002B, b'\x02\x03\x04')
+    # key_share (0x0033): X25519 32-byte share
+    ks_entry = struct.pack('!HH', 0x001D, 32) + hashlib.sha256(rand + b'ks').digest()
+    ext_keyshare = ext(0x0033, struct.pack('!H', len(ks_entry)) + ks_entry)
+
+    extensions = ext_sni + ext_groups + ext_sigalgs + ext_alpn + ext_versions + ext_keyshare
+    ciphers = struct.pack('!HHH', 0x1301, 0x1302, 0x1303)
+    body = (
+        b'\x03\x03'
+        + rand
+        + struct.pack('!B', len(sid))
+        + sid
+        + struct.pack('!H', len(ciphers))
+        + ciphers
+        + b'\x01\x00'
+        + struct.pack('!H', len(extensions))
+        + extensions
+    )
+    handshake = b'\x01' + len(body).to_bytes(3, 'big') + body
+    return b'\x16\x03\x01' + struct.pack('!H', len(handshake)) + handshake
+
+
+def _raw_exchange(host, port, payload, timeout=5.0, max_bytes=1024):
+    started = time.monotonic()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        if payload:
+            sock.sendall(payload)
+        try:
+            data = sock.recv(max_bytes)
+        except (ConnectionResetError, BrokenPipeError):
+            data = b''
+        except TimeoutError:
+            return None, round((time.monotonic() - started) * 1000, 2), 'timeout'
+        return data, round((time.monotonic() - started) * 1000, 2), 'eof' if not data else 'data'
+
+
+def _median_tls_ms(host, port, domain, cafile=None, timeout=5.0, samples=5):
+    times = []
+    last = None
+    for _ in range(samples):
+        info = _probe_tls_once(host, port, domain, timeout=timeout, cafile=cafile, verify=True)
+        times.append(info['handshake_ms'])
+        last = info
+    return round(statistics.median(times), 2), last
+
+
+def stealth_check(host, port, domain, decoy_host=None, decoy_port=None, cafile=None, timeout=5.0):
+    domain = validate_domain(domain)
+    vectors = {}
+
+    # 1. Valid TLS 1.3 handshake + latency median
+    proxy_ms = None
+    try:
+        proxy_ms, info = _median_tls_ms(host, port, domain, cafile=cafile, timeout=timeout, samples=5)
+        if info['tls_version'] == 'TLSv1.3':
+            vectors['tls13_valid'] = {
+                'status': 'pass',
+                'detail': f"TLSv1.3 握手成功，ALPN={info['alpn'] or 'none'}，中位耗时 {proxy_ms} ms，证书剩余 {info['cert_days_left']} 天",
+                'median_ms': proxy_ms,
+                'alpn': info['alpn'],
+            }
+        else:
+            vectors['tls13_valid'] = {
+                'status': 'fail',
+                'detail': f"协商版本不是 TLS 1.3：{info['tls_version']}",
+            }
+    except (OSError, ssl.SSLError) as exc:
+        vectors['tls13_valid'] = {'status': 'fail', 'detail': f'TLS 1.3 握手失败：{exc}'}
+
+    # 2. Plaintext HTTP probe on TLS port
+    http_probe = f'GET / HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n\r\n'.encode('ascii')
+    try:
+        data, elapsed, kind = _raw_exchange(host, port, http_probe, timeout=timeout)
+        if kind == 'data' and data.startswith(b'HTTP/1.'):
+            status_line = data.split(b'\r\n', 1)[0].decode('ascii', 'replace')
+            vectors['plaintext_http'] = {
+                'status': 'pass',
+                'detail': f'明文 HTTP 返回 {status_line}（{elapsed} ms，符合真实 HTTPS 端口行为）',
+            }
+        elif kind == 'eof':
+            vectors['plaintext_http'] = {
+                'status': 'warn',
+                'detail': '明文 HTTP 被直接断开（0 字节）；建议启用 a stealth non-tls-fallback on 或本地 Nginx 伪装站。',
+            }
+        elif kind == 'timeout':
+            vectors['plaintext_http'] = {'status': 'fail', 'detail': '明文 HTTP 探测超时无响应'}
+        else:
+            vectors['plaintext_http'] = {'status': 'warn', 'detail': f'明文 HTTP 返回非预期数据（{len(data)} 字节）'}
+    except OSError as exc:
+        vectors['plaintext_http'] = {'status': 'fail', 'detail': f'明文 HTTP 连接失败：{exc}'}
+
+    # 3. Unknown SNI probe (+ parity vs decoy when available)
+    proxy_unknown = _probe_unknown_sni_raw(host, port, 'unmatched-probe.invalid', timeout=timeout)
+    decoy_unknown = None
+    parity = None
+    if decoy_host and decoy_port:
+        decoy_unknown = _probe_unknown_sni_raw(decoy_host, decoy_port, 'unmatched-probe.invalid', timeout=timeout)
+        parity = (proxy_unknown.split(':', 1)[0] == decoy_unknown.split(':', 1)[0])
+        status = 'pass' if parity else 'warn'
+        detail = f'未知 SNI 代理响应={proxy_unknown}，源站响应={decoy_unknown}'
+    else:
+        status = 'pass' if (proxy_unknown.startswith('tls_alert') or proxy_unknown in ('closed', 'cert_served')) else 'fail'
+        detail = f'未知 SNI 响应={proxy_unknown}'
+    vectors['unknown_sni'] = {'status': status, 'detail': detail, 'proxy': proxy_unknown, 'decoy': decoy_unknown, 'parity': parity}
+
+    # 4. Random garbage bytes probe (allow Telemt's 5s mask_relay_idle_timeout_ms envelope)
+    garbage_timeout = max(timeout, 6.5)
+    try:
+        data, elapsed, kind = _raw_exchange(host, port, os.urandom(64), timeout=garbage_timeout)
+        leaked = bool(data) and any(tag in data.lower() for tag in (b'telemt', b'haproxy', b'mtproxy'))
+        if leaked:
+            vectors['random_garbage'] = {'status': 'fail', 'detail': '随机负载响应泄露了代理标识字符串'}
+        elif kind == 'timeout':
+            vectors['random_garbage'] = {'status': 'fail', 'detail': f'随机负载探测超过 {garbage_timeout:.1f} 秒未处置'}
+        else:
+            vectors['random_garbage'] = {'status': 'pass', 'detail': f'随机负载在 {elapsed} ms 内安全处置（{kind}，{len(data or b"")} 字节）'}
+    except OSError as exc:
+        vectors['random_garbage'] = {'status': 'fail', 'detail': f'随机负载探测异常：{exc}'}
+
+    # 5. Exact ClientHello replay consistency
+    hello = build_client_hello(domain, random_bytes=os.urandom(32), session_id=os.urandom(32))
+    try:
+        r1, t1, k1 = _raw_exchange(host, port, hello, timeout=timeout)
+        r2, t2, k2 = _raw_exchange(host, port, hello, timeout=timeout)
+        sig1 = (k1, r1[:1] if r1 else b'')
+        sig2 = (k2, r2[:1] if r2 else b'')
+        if 'timeout' in (k1, k2):
+            vectors['clienthello_replay'] = {'status': 'fail', 'detail': '重放 ClientHello 探测超时'}
+        elif sig1 == sig2:
+            vectors['clienthello_replay'] = {
+                'status': 'pass',
+                'detail': f'两次重放响应形状一致（{k1}，{t1} ms / {t2} ms）',
+            }
+        else:
+            vectors['clienthello_replay'] = {
+                'status': 'warn',
+                'detail': f'两次重放响应形状不同（{sig1} vs {sig2}）',
+            }
+    except OSError as exc:
+        vectors['clienthello_replay'] = {'status': 'fail', 'detail': f'重放 ClientHello 探测失败：{exc}'}
+
+    # 6. Slowloris empty socket bounded close
+    empty_timeout = min(timeout * 3, 16.0)
+    try:
+        _, elapsed, kind = _raw_exchange(host, port, b'', timeout=empty_timeout, max_bytes=1)
+        if kind == 'eof':
+            vectors['slowloris_empty'] = {'status': 'pass', 'detail': f'空连接在 {elapsed} ms 内有界关闭'}
+        elif kind == 'timeout':
+            vectors['slowloris_empty'] = {'status': 'fail', 'detail': f'空连接保持超过 {empty_timeout:.1f} 秒未关闭'}
+        else:
+            vectors['slowloris_empty'] = {'status': 'warn', 'detail': f'空连接收到非预期数据（{elapsed} ms）'}
+    except OSError as exc:
+        vectors['slowloris_empty'] = {'status': 'pass', 'detail': f'空连接已被对端关闭（{type(exc).__name__}）'}
+
+    # 7. Timing parity vs local/remote decoy (optional)
+    if decoy_host and decoy_port and proxy_ms is not None:
+        try:
+            decoy_ms, _ = _median_tls_ms(decoy_host, decoy_port, domain, cafile=cafile, timeout=timeout, samples=5)
+            delta = round(abs(proxy_ms - decoy_ms), 2)
+            vectors['timing_parity'] = {
+                'status': 'pass' if delta <= 50.0 else 'warn',
+                'detail': f'代理中位 {proxy_ms} ms vs 伪装源站中位 {decoy_ms} ms（差值 {delta} ms）',
+                'proxy_ms': proxy_ms,
+                'decoy_ms': decoy_ms,
+                'delta_ms': delta,
+            }
+        except (OSError, ssl.SSLError) as exc:
+            vectors['timing_parity'] = {'status': 'warn', 'detail': f'无法直接测量伪装源站时延：{exc}'}
+
+    passed = sum(1 for v in vectors.values() if v['status'] == 'pass')
+    warned = sum(1 for v in vectors.values() if v['status'] == 'warn')
+    failed = sum(1 for v in vectors.values() if v['status'] == 'fail')
+    return {
+        'ok': failed == 0,
+        'host': host,
+        'port': port,
+        'domain': domain,
+        'passed': passed,
+        'warned': warned,
+        'failed': failed,
+        'vectors': vectors,
+    }
+
+
+def render_nginx_decoy(domain, cert, key, listens, webroot, http_port=None):
+    domain = validate_domain(domain)
+    cert = validate_safe_path(cert, '证书')
+    key = validate_safe_path(key, '私钥')
+    webroot = validate_safe_path(webroot, '静态站点目录')
+    if not listens:
+        raise ValueError('至少需要一个监听地址')
+    validated_listens = []
+    for item in listens:
+        host, sep, port_str = item.rpartition(':')
+        if not sep or not port_str.isdecimal() or not 1 <= int(port_str) <= 65535:
+            raise ValueError(f'监听地址无效：{item}')
+        validate_ipv4(host)
+        if host == '0.0.0.0':
+            raise ValueError('伪装站禁止监听 0.0.0.0，仅允许回环或 WireGuard 地址')
+        validated_listens.append(f'{host}:{int(port_str)}')
+    default_listens = '\n'.join(f'    listen {addr} ssl default_server;' for addr in validated_listens)
+    site_listens = '\n'.join(f'    listen {addr} ssl;' for addr in validated_listens)
+    http_block = ''
+    if http_port is not None:
+        if not 1 <= int(http_port) <= 65535:
+            raise ValueError('HTTP 端口无效')
+        http_block = f'''
+server {{
+    listen {int(http_port)};
+    listen [::]:{int(http_port)};
+    server_name {domain};
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {{
+        root {webroot};
+    }}
+
+    location / {{
+        return 301 https://$host$request_uri;
+    }}
+}}
+'''
+    return f'''# Managed by Telemt Dual-Hop
+server {{
+{default_listens}
+    server_name _;
+    ssl_reject_handshake on;
+}}
+
+server {{
+{site_listens}
+    http2 on;
+    server_name {domain};
+
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519:prime256v1;
+    ssl_session_tickets on;
+    ssl_session_timeout 1d;
+
+    server_tokens off;
+    add_header X-Content-Type-Options nosniff always;
+
+    root {webroot};
+    index index.html;
+
+    location / {{
+        try_files $uri $uri/ =404;
+    }}
+}}
+{http_block}'''
+
+
+def default_decoy_html(domain):
+    domain = validate_domain(domain)
+    return f'''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{domain}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 640px; margin: 12vh auto; padding: 0 24px; color: #222; line-height: 1.6; }}
+    h1 {{ font-size: 1.6rem; font-weight: 600; margin-bottom: 0.4rem; }}
+    p {{ color: #555; }}
+    .meta {{ font-size: 0.85rem; color: #888; margin-top: 2rem; border-top: 1px solid #eee; padding-top: 1rem; }}
+  </style>
+</head>
+<body>
+  <h1>{domain}</h1>
+  <p>Static documentation endpoint. All services are operating normally.</p>
+  <div class="meta">Status: OK</div>
+</body>
+</html>
+'''
+
+
+def _derive_keys(passphrase, salt):
+    enc_pass = hashlib.pbkdf2_hmac(
+        'sha256', passphrase.encode('utf-8'), b'tdh-migrate-enc-v1:' + salt, 200000, dklen=32
+    ).hex()
+    mac_key = hashlib.pbkdf2_hmac(
+        'sha256', passphrase.encode('utf-8'), b'tdh-migrate-mac-v1:' + salt, 200000, dklen=32
+    )
+    return enc_pass, mac_key
+
+
+def _openssl_crypt(mode, data, enc_pass):
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, (enc_pass + '\n').encode('ascii'))
+        os.close(write_fd)
+        write_fd = -1
+        flag = '-e' if mode == 'enc' else '-d'
+        proc = subprocess.run(
+            ['openssl', 'enc', '-aes-256-cbc', flag, '-pbkdf2', '-iter', '200000', '-salt', '-md', 'sha256', '-pass', f'fd:{read_fd}'],
+            input=data,
+            capture_output=True,
+            timeout=15,
+            pass_fds=(read_fd,),
+            check=True,
+        )
+        return proc.stdout
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)
+
+
+def _validate_migration_payload(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('迁移包内容格式无效')
+    required = ('cluster_id', 'public_port', 'domain_a', 'domain_b', 'secret_a', 'secret_b',
+                'entry_b1_key', 'entry_b1_psk', 'entry_b2_key', 'entry_b2_psk',
+                'b1_public_ip', 'b1_wg_pub', 'b1_wg_port', 'b1_max_connections',
+                'b2_public_ip', 'b2_wg_pub', 'b2_wg_port', 'b2_max_connections',
+                'entry_max_connections')
+    for key in required:
+        if key not in payload:
+            raise ValueError(f'迁移包缺少字段：{key}')
+    if not HEX24_RE.fullmatch(str(payload['cluster_id'])):
+        raise ValueError('cluster_id 无效')
+    if not HEX32_RE.fullmatch(str(payload['secret_a'])) or not HEX32_RE.fullmatch(str(payload['secret_b'])):
+        raise ValueError('Secret 无效')
+    validate_domain(payload['domain_a'])
+    validate_domain(payload['domain_b'])
+    if not 1 <= int(payload['public_port']) <= 65535:
+        raise ValueError('public_port 无效')
+    for idx in ('1', '2'):
+        validate_ipv4(payload[f'b{idx}_public_ip'])
+        if not WG_KEY_RE.fullmatch(payload[f'b{idx}_wg_pub']):
+            raise ValueError(f'b{idx}_wg_pub 无效')
+        if not WG_KEY_RE.fullmatch(payload[f'entry_b{idx}_key']):
+            raise ValueError(f'entry_b{idx}_key 无效')
+        if not WG_KEY_RE.fullmatch(payload[f'entry_b{idx}_psk']):
+            raise ValueError(f'entry_b{idx}_psk 无效')
+        if not 1 <= int(payload[f'b{idx}_wg_port']) <= 65535:
+            raise ValueError(f'b{idx}_wg_port 无效')
+        if not 1000 <= int(payload[f'b{idx}_max_connections']) <= 30000:
+            raise ValueError(f'b{idx}_max_connections 无效')
+    if not 1000 <= int(payload['entry_max_connections']) <= 30000:
+        raise ValueError('entry_max_connections 无效')
+    return payload
+
+
+def migrate_pack(payload, passphrase):
+    if not passphrase or len(passphrase) < 8:
+        raise ValueError('迁移口令长度至少 8 位')
+    _validate_migration_payload(payload)
+    salt = os.urandom(16)
+    enc_pass, mac_key = _derive_keys(passphrase, salt)
+    plaintext = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ciphertext = _openssl_crypt('enc', plaintext, enc_pass)
+    salt_b64 = base64.b64encode(salt).decode('ascii')
+    ct_b64 = base64.b64encode(ciphertext).decode('ascii')
+    mac_input = json.dumps({'v': 1, 'salt': salt_b64, 'ct': ct_b64}, sort_keys=True, separators=(',', ':')).encode('ascii')
+    mac = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
+    envelope = json.dumps({'v': 1, 'salt': salt_b64, 'ct': ct_b64, 'mac': mac}, sort_keys=True, separators=(',', ':')).encode('ascii')
+    return 'TDHM1.' + base64.urlsafe_b64encode(envelope).decode('ascii').rstrip('=')
+
+
+def migrate_unpack(token, passphrase):
+    if not isinstance(token, str) or not token.startswith('TDHM1.') or len(token) > 65536:
+        raise ValueError('迁移包前缀或长度无效')
+    if not passphrase:
+        raise ValueError('迁移口令不能为空')
+    encoded = token[6:]
+    try:
+        envelope = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+        if set(envelope) != {'v', 'salt', 'ct', 'mac'} or envelope['v'] != 1:
+            raise ValueError('迁移包信封格式无效')
+        salt = base64.b64decode(envelope['salt'], validate=True)
+        ciphertext = base64.b64decode(envelope['ct'], validate=True)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ValueError('迁移包解码失败') from exc
+    if len(salt) != 16 or not ciphertext:
+        raise ValueError('迁移包内容长度无效')
+    enc_pass, mac_key = _derive_keys(passphrase, salt)
+    mac_input = json.dumps({'v': 1, 'salt': envelope['salt'], 'ct': envelope['ct']}, sort_keys=True, separators=(',', ':')).encode('ascii')
+    expected_mac = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(str(envelope['mac']), expected_mac):
+        raise ValueError('迁移包口令错误或数据已被篡改')
+    try:
+        plaintext = _openssl_crypt('dec', ciphertext, enc_pass)
+        payload = json.loads(plaintext.decode('utf-8'))
+    except (subprocess.SubprocessError, ValueError, UnicodeDecodeError) as exc:
+        raise ValueError('迁移包解密失败') from exc
+    return _validate_migration_payload(payload)
+
+
+def _print_vet(res, as_json):
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    print(f"域名体检：{res['domain']}  结果：{'通过' if res['ok'] else '未通过'}")
+    print(f"  A 记录：{', '.join(res.get('ips') or []) or '无'}")
+    if res.get('cloudflare_proxied'):
+        print('  [警告] 检测到 Cloudflare 小黄云代理 IP！')
+    if res.get('tls'):
+        t = res['tls']
+        print(f"  TLS：{t['tls_version']} / ALPN={t['alpn']} / 握手 {t['handshake_ms']} ms / 证书剩余 {t['cert_days_left']} 天")
+    elif res.get('tls_error'):
+        print(f"  TLS 错误：{res['tls_error']}")
+    if res.get('recommended_unknown_sni_action'):
+        print(f"  未知 SNI 源站行为：{res['origin_unknown_sni']}（推荐 unknown_sni_action = \"{res['recommended_unknown_sni_action']}\"）")
+    for w in res.get('warnings') or ():
+        print(f'  [注意] {w}')
+
+
+def _print_stealth_check(res, as_json):
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    labels = {
+        'tls13_valid': '1. 合法 TLS 1.3 握手',
+        'plaintext_http': '2. 明文 HTTP 探测',
+        'unknown_sni': '3. 未知 SNI 探测',
+        'random_garbage': '4. 随机垃圾负载',
+        'clienthello_replay': '5. ClientHello 重放',
+        'slowloris_empty': '6. 慢速空连接',
+        'timing_parity': '7. 时延一致性',
+    }
+    badge = {'pass': '通过', 'warn': '提醒', 'fail': '失败'}
+    print(f"主动探测自检：{res['host']}:{res['port']} (SNI={res['domain']})")
+    for key, label in labels.items():
+        if key in res['vectors']:
+            item = res['vectors'][key]
+            print(f"  [{badge[item['status']]}] {label}：{item['detail']}")
+    print(f"汇总：通过 {res['passed']} / 提醒 {res['warned']} / 失败 {res['failed']}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    p_vet = sub.add_parser('vet-domain')
+    p_vet.add_argument('domain')
+    p_vet.add_argument('--expect-ip')
+    p_vet.add_argument('--port', type=int, default=443)
+    p_vet.add_argument('--cafile')
+    p_vet.add_argument('--json', action='store_true')
+
+    p_chk = sub.add_parser('stealth-check')
+    p_chk.add_argument('--host', required=True)
+    p_chk.add_argument('--port', type=int, required=True)
+    p_chk.add_argument('--domain', required=True)
+    p_chk.add_argument('--decoy-host')
+    p_chk.add_argument('--decoy-port', type=int)
+    p_chk.add_argument('--cafile')
+    p_chk.add_argument('--timeout', type=float, default=5.0)
+    p_chk.add_argument('--json', action='store_true')
+
+    p_ngx = sub.add_parser('render-nginx-decoy')
+    p_ngx.add_argument('--domain', required=True)
+    p_ngx.add_argument('--cert', required=True)
+    p_ngx.add_argument('--key', required=True)
+    p_ngx.add_argument('--listen', action='append', required=True)
+    p_ngx.add_argument('--webroot', required=True)
+    p_ngx.add_argument('--http-port', type=int)
+    p_ngx.add_argument('--html', action='store_true')
+
+    sub.add_parser('migrate-pack')
+    sub.add_parser('migrate-unpack')
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == 'vet-domain':
+            res = vet_domain(args.domain, expect_ip=args.expect_ip, port=args.port, cafile=args.cafile)
+            _print_vet(res, args.json)
+            return 0 if res['ok'] else 1
+        if args.cmd == 'stealth-check':
+            res = stealth_check(
+                args.host, args.port, args.domain,
+                decoy_host=args.decoy_host, decoy_port=args.decoy_port,
+                cafile=args.cafile, timeout=args.timeout,
+            )
+            _print_stealth_check(res, args.json)
+            return 0 if res['ok'] else 1
+        if args.cmd == 'render-nginx-decoy':
+            if args.html:
+                sys.stdout.write(default_decoy_html(args.domain))
+            else:
+                sys.stdout.write(render_nginx_decoy(args.domain, args.cert, args.key, args.listen, args.webroot, args.http_port))
+            return 0
+        if args.cmd == 'migrate-pack':
+            with os.fdopen(3, encoding='utf-8') as s_in, os.fdopen(4, encoding='utf-8') as p_in:
+                payload = json.load(s_in)
+                passphrase = p_in.read().rstrip('\r\n')
+            print(migrate_pack(payload, passphrase))
+            return 0
+        if args.cmd == 'migrate-unpack':
+            with os.fdopen(3, encoding='utf-8') as s_in, os.fdopen(4, encoding='utf-8') as p_in:
+                token = s_in.read().strip()
+                passphrase = p_in.read().rstrip('\r\n')
+            print(json.dumps(migrate_unpack(token, passphrase), ensure_ascii=False))
+            return 0
+    except ValueError as exc:
+        print(f'错误：{exc}', file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+TDH_STEALTH_PY
+}
+
 write_telemt_config() {
   local bind_ip=$1 bind_port=$2 api_port=$3 public_port=$4
   local config="${TDH_CONFIG_DIR}/telemt.toml" work="${TDH_WORK_ROOT}/telemt" tmp
   local proxy_settings='proxy_protocol = false' extra_domain="" extra_user=""
+  local idle_timeout=12 handshake_timeout=12 upstream_mode upstream_block='use_middle_proxy = false'
+  local mem_mb pool_size
+  local domain_a=$TDH_DOMAIN_A domain_b=$TDH_DOMAIN_B public_host=$ENTRY_PUBLIC_IP
+  local mask_port=443 extra_censorship="" resolved_sni_action
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
   local mask_settings="mask_dynamic = false
 mask_host = \"${TDH_DOMAIN_A}\"
 unknown_sni_action = \"reject_handshake\""
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+    public_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+  fi
+  upstream_mode=$(load_upstream_mode)
+  if [[ $upstream_mode == me ]]; then
+    mem_mb=$(awk '/MemTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 1024)
+    [[ $mem_mb =~ ^[0-9]+$ ]] || mem_mb=1024
+    if (( 10#$mem_mb <= 1536 )); then pool_size=2; else pool_size=4; fi
+    upstream_block="use_middle_proxy = true
+me2dc_fallback = true
+me2dc_fast = true
+middle_proxy_pool_size = ${pool_size}"
+  fi
   if [[ $TDH_ROLE != direct ]]; then
     proxy_settings="proxy_protocol = true
 proxy_protocol_header_timeout_ms = 500
 proxy_protocol_trusted_cidrs = [\"${ENTRY_WG_IP}/32\"]"
-    extra_domain=$'\n'"tls_domains = [\"${TDH_DOMAIN_B}\"]"
+    extra_domain=$'\n'"tls_domains = [\"${domain_b}\"]"
     extra_user=$'\n'"line_b = \"${SECRET_B}\""
+    idle_timeout=15 handshake_timeout=15
     mask_settings='mask_dynamic = true
 unknown_sni_action = "mask"'
+  fi
+  if (( STEALTH_ACTIVE )); then
+    if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+      mask_port=$STEALTH_DECOY_PORT
+      if [[ $STEALTH_UNKNOWN_SNI_ACTION == auto ]]; then
+        resolved_sni_action=reject_handshake
+      else
+        resolved_sni_action=$STEALTH_UNKNOWN_SNI_ACTION
+      fi
+      mask_settings="mask_dynamic = false
+mask_host = \"${STEALTH_DECOY_HOST}\"
+unknown_sni_action = \"${resolved_sni_action}\""
+    else
+      if [[ $STEALTH_UNKNOWN_SNI_ACTION == auto ]]; then
+        if [[ $TDH_ROLE == direct ]]; then resolved_sni_action=reject_handshake; else resolved_sni_action=mask; fi
+      else
+        resolved_sni_action=$STEALTH_UNKNOWN_SNI_ACTION
+      fi
+      if [[ $TDH_ROLE == direct ]]; then
+        mask_settings="mask_dynamic = false
+mask_host = \"${domain_a}\"
+unknown_sni_action = \"${resolved_sni_action}\""
+      else
+        mask_settings="mask_dynamic = true
+unknown_sni_action = \"${resolved_sni_action}\""
+      fi
+    fi
+    if [[ $STEALTH_TLS_TICKETS == 1 || $STEALTH_TLS_TICKETS == 2 ]]; then
+      extra_censorship+=$'\n'"tls_new_session_tickets = ${STEALTH_TLS_TICKETS}"
+    fi
+    if [[ $STEALTH_TIMING_NORM == 1 ]]; then
+      if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+        extra_censorship+=$'\n'"server_hello_delay_min_ms = 2"$'\n'"server_hello_delay_max_ms = 10"$'\n'"mask_timing_normalization_enabled = true"$'\n'"mask_timing_normalization_floor_ms = 3"$'\n'"mask_timing_normalization_ceiling_ms = 14"$'\n'"mask_shape_hardening = true"$'\n'"mask_shape_above_cap_blur = true"
+      else
+        extra_censorship+=$'\n'"server_hello_delay_min_ms = 8"$'\n'"server_hello_delay_max_ms = 24"$'\n'"mask_timing_normalization_enabled = true"$'\n'"mask_timing_normalization_floor_ms = 8"$'\n'"mask_timing_normalization_ceiling_ms = 30"$'\n'"mask_shape_hardening = true"$'\n'"mask_shape_above_cap_blur = true"
+      fi
+    fi
   fi
   validate_connection_limit "${BACKEND_MAX_CONNECTIONS:-}" || die "后端容量上限无效。"
   validate_direct_buffer_budget "${BACKEND_BUFFER_BUDGET_BYTES:-}" || die "Direct-DC 缓冲预算无效。"
@@ -3714,7 +4752,7 @@ fast_mode = true
 tg_connect = 4
 upstream_connect_retry_attempts = 2
 upstream_connect_budget_ms = 9000
-use_middle_proxy = false
+${upstream_block}
 beobachten = false
 log_level = "normal"
 direct_relay_buffer_budget_max_bytes = ${BACKEND_BUFFER_BUDGET_BYTES}
@@ -3726,7 +4764,7 @@ tls = true
 
 [general.links]
 show = "*"
-public_host = "${ENTRY_PUBLIC_IP}"
+public_host = "${public_host}"
 public_port = ${public_port}
 
 [server]
@@ -3737,6 +4775,12 @@ ${proxy_settings}
 
 [server.conntrack_control]
 inline_conntrack_control = false
+
+[timeouts]
+client_first_byte_idle_secs = ${idle_timeout}
+client_handshake = ${handshake_timeout}
+client_keepalive = 20
+client_ack = 90
 
 [server.api]
 enabled = true
@@ -3756,12 +4800,12 @@ ipv6 = false
 prefer = 4
 
 [censorship]
-tls_domain = "${TDH_DOMAIN_A}"${extra_domain}
+tls_domain = "${domain_a}"${extra_domain}
 mask = true
-mask_port = 443
+mask_port = ${mask_port}
 ${mask_settings}
 tls_emulation = true
-tls_front_dir = "tlsfront"
+tls_front_dir = "tlsfront"${extra_censorship}
 
 [access.users]
 line_a = "${SECRET_A}"${extra_user}
@@ -3780,6 +4824,8 @@ write_telemt_unit() {
   local interface=${1:-} unit=telemt-dual-hop-telemt.service description='Telemt Dual-Hop backend'
   local network_order=network-online.target capability="" requirement=""
   local restart_policy='RestartSec=5s'
+  local mem_high mem_max
+  read -r mem_high mem_max < <(calculate_service_memory_limits) || die "无法计算服务内存上限。"
   local config="${TDH_CONFIG_DIR}/telemt.toml" work="${TDH_WORK_ROOT}/telemt"
   if [[ $TDH_ROLE == direct ]]; then
     unit=$TDH_DIRECT_UNIT description='Telemt standalone MTProxy' capability=CAP_NET_BIND_SERVICE
@@ -3809,6 +4855,8 @@ UMask=0077
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200
 LimitNOFILE=262144
+MemoryHigh=${mem_high}
+MemoryMax=${mem_max}
 NoNewPrivileges=true
 CapabilityBoundingSet=${capability}
 AmbientCapabilities=${capability}
@@ -3921,18 +4969,19 @@ def dc_quorum(results):
 
 
 def listener_alive():
-    try:
-        with socket.create_connection((BIND, TELEMT_PORT), timeout=1):
-            return True
-    except OSError:
-        return False
+    # Non-invasive check: opening a raw TCP connection to the PROXYv2 listener
+    # every second logs proxy_protocol_untrusted and pollutes bad-connect stats.
+    return listener_matches_account(TELEMT_PORT, BIND)
 
 
-def listener_matches_account(port):
+def listener_matches_account(port, ip="127.0.0.1"):
     # Both production units run as telemt. Check the listening UID without
     # granting the health agent root or executing a helper on every tick.
-    expected = f"0100007F:{port:04X}"
     try:
+        octets = ip.split(".")
+        if len(octets) != 4 or not all(o.isascii() and o.isdecimal() and 0 <= int(o) <= 255 for o in octets):
+            return False
+        expected = f"{''.join(f'{int(o):02X}' for o in reversed(octets))}:{port:04X}"
         with open("/proc/net/tcp", encoding="ascii") as table:
             next(table, None)
             for line in table:
@@ -3963,7 +5012,7 @@ def monitor_api():
 
 def probe_dc(address):
     try:
-        with socket.create_connection((address, DC_PORT), timeout=2):
+        with socket.create_connection((address, DC_PORT), timeout=3):
             return True
     except OSError:
         return False
@@ -4241,7 +5290,7 @@ check_tuning_support() {
 }
 
 apply_tuning() {
-  local somax syn_backlog
+  local somax syn_backlog mem_mb conntrack_max current_conntrack
   check_tuning_support
   if [[ -z $PREV_SOMAX ]]; then
     PREV_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
@@ -4273,7 +5322,28 @@ net.ipv4.tcp_max_syn_backlog = ${syn_backlog}
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.ip_local_port_range = 10000 65535
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
 EOF
+  if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    mem_mb=$(awk '/MemTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 1024)
+    [[ $mem_mb =~ ^[0-9]+$ ]] || mem_mb=1024
+    if (( 10#$mem_mb <= 1536 )); then conntrack_max=131072; else conntrack_max=262144; fi
+    current_conntrack=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || true)
+    if [[ $current_conntrack =~ ^[0-9]+$ ]] && (( 10#$current_conntrack > conntrack_max )); then
+      conntrack_max=$(( 10#$current_conntrack ))
+    fi
+    cat >>/etc/sysctl.d/90-telemt-dual-hop.conf <<EOF
+net.netfilter.nf_conntrack_max = ${conntrack_max}
+net.netfilter.nf_conntrack_tcp_timeout_established = 3600
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 15
+EOF
+  fi
   sysctl -p /etc/sysctl.d/90-telemt-dual-hop.conf >/dev/null || \
     die "无法应用 BBR/fq 或 TCP 调优参数。"
   tuning_is_active || die "BBR/fq 写入后未实际生效；安装已停止。"
@@ -4288,6 +5358,196 @@ restore_tuning() {
   if [[ -n $PREV_KEEPALIVE_TIME ]]; then sysctl -w "net.ipv4.tcp_keepalive_time=${PREV_KEEPALIVE_TIME}" >/dev/null 2>&1 || true; fi
   if [[ -n $PREV_KEEPALIVE_INTVL ]]; then sysctl -w "net.ipv4.tcp_keepalive_intvl=${PREV_KEEPALIVE_INTVL}" >/dev/null 2>&1 || true; fi
   if [[ -n $PREV_KEEPALIVE_PROBES ]]; then sysctl -w "net.ipv4.tcp_keepalive_probes=${PREV_KEEPALIVE_PROBES}" >/dev/null 2>&1 || true; fi
+}
+
+ensure_low_ram_swap() {
+  local mem_mb swap_mb fstype free_kb
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  mem_mb=$(awk '/MemTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0)
+  swap_mb=$(awk '/SwapTotal/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null || echo 0)
+  [[ $mem_mb =~ ^[0-9]+$ && $swap_mb =~ ^[0-9]+$ ]] || return 0
+  if (( 10#$mem_mb == 0 || 10#$mem_mb > 1536 || 10#$swap_mb >= 512 )); then return 0; fi
+  if [[ -e /swapfile || -L /swapfile ]]; then
+    warn "已存在 /swapfile，跳过自动创建虚拟内存。"
+    return 0
+  fi
+  fstype=$(findmnt -n -o FSTYPE / 2>/dev/null || true)
+  case $fstype in ext4|xfs) ;; *) return 0 ;; esac
+  free_kb=$(df -Pk / 2>/dev/null | awk 'END {print $4}')
+  if [[ ! $free_kb =~ ^[0-9]+$ ]] || (( 10#$free_kb < 3145728 )); then
+    warn "根分区可用空间不足 3 GiB，跳过自动创建 1 GiB 虚拟内存。"
+    return 0
+  fi
+  info "检测到低内存节点（${mem_mb} MiB），创建 1 GiB 虚拟内存作为 OOM 缓冲……"
+  if ! dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none || \
+     ! chmod 0600 /swapfile || \
+     ! mkswap /swapfile >/dev/null || \
+     ! swapon /swapfile; then
+    swapoff /swapfile >/dev/null 2>&1 || true
+    rm -f -- /swapfile
+    warn "未能创建或启用 /swapfile，继续使用当前内存配置。"
+    return 0
+  fi
+  if [[ -f /etc/fstab ]] && ! grep -Fqx '/swapfile none swap sw 0 0 # telemt-dual-hop' /etc/fstab; then
+    printf '/swapfile none swap sw 0 0 # telemt-dual-hop\n' >>/etc/fstab
+  fi
+  if [[ -d $TDH_BASE ]]; then
+    printf '1024\n' | write_private_file "${TDH_BASE}/swapfile.managed" 0600
+  fi
+  ok "已启用 1 GiB 虚拟内存（/swapfile）。"
+}
+
+configure_journald_limit() {
+  local dir=/etc/systemd/journald.conf.d file=/etc/systemd/journald.conf.d/90-telemt-dual-hop.conf
+  [[ -d /run/systemd/system ]] || return 0
+  if [[ -e $file || -L $file ]]; then
+    if [[ -L $file ]] || ! grep -Fqx '# Managed by Telemt Dual-Hop' "$file" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if ! install -d -m 0755 "$dir"; then
+    warn "未能创建 journald 配置目录，已跳过日志上限设置。"
+    return 0
+  fi
+  cat >"$file" <<'EOF' || { warn "未能写入 journald 日志上限配置。"; return 0; }
+# Managed by Telemt Dual-Hop
+[Journal]
+SystemMaxUse=100M
+MaxRetentionSec=7day
+EOF
+  chmod 0644 "$file" || true
+  systemctl restart systemd-journald >/dev/null 2>&1 || true
+}
+
+manage_pmtu() {
+  local action=${1:-status} file=/etc/sysctl.d/91-telemt-dual-hop-pmtu.conf current persisted="未持久化" desc
+  case $action in
+    on)
+      [[ -e /proc/sys/net/ipv4/tcp_mtu_probing ]] || die "当前内核不支持 tcp_mtu_probing。"
+      cat >"$file" <<'EOF'
+# Managed by Telemt Dual-Hop (on-demand PMTU blackhole recovery)
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+EOF
+      chmod 0644 "$file"
+      sysctl -p "$file" >/dev/null || die "无法应用 PMTU 探测设置。"
+      [[ $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null) == 1 ]] || die "PMTU 探测写入后未生效。"
+      ok "已启用按需 PMTU 黑洞探测（tcp_mtu_probing=1, tcp_base_mss=1024）。" ;;
+    off)
+      rm -f -- "$file"
+      if [[ -w /proc/sys/net/ipv4/tcp_mtu_probing ]]; then
+        sysctl -w net.ipv4.tcp_mtu_probing=0 >/dev/null || die "无法关闭 PMTU 探测。"
+      fi
+      ok "已关闭按需 PMTU 黑洞探测（tcp_mtu_probing=0）。" ;;
+    status)
+      current=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown)
+      case $current in
+        0) desc="关闭（默认）" ;;
+        1) desc="按需探测（黑洞触发）" ;;
+        2) desc="始终启用" ;;
+        *) desc="未知" ;;
+      esac
+      if [[ -f $file ]]; then persisted="已持久化（$file）"; fi
+      printf 'PMTU 黑洞探测：tcp_mtu_probing=%s（%s），%s\n' "$current" "$desc" "$persisted"
+      printf '适用场景：TLS 握手成功但大文件卡住/静默丢弃超过 MTU 的数据包时开启。\n' ;;
+    *)
+      die "用法：a pmtu [status|on|off]" ;;
+  esac
+}
+
+apply_wg_nic_offload() {
+  local dev features
+  case ${TDH_ROLE:-} in entry|backend1|backend2) ;; *) return 0 ;; esac
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  command -v ethtool >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 || return 0
+  dev=$(ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n $dev ]] || return 0
+  features=$(ethtool -k "$dev" 2>/dev/null || true)
+  if grep -Eq '^rx-udp-gro-forwarding:[[:space:]]+(on|off)$' <<<"$features"; then
+    ethtool -K "$dev" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+  fi
+}
+
+manage_upstream() {
+  local action=${1:-status} maint=${2:-} current target conf="${TDH_BASE}/upstream.conf"
+  local config="${TDH_CONFIG_DIR}/telemt.toml" backup_conf="" had_conf=0 backup_toml=""
+  local unit bind_ip bind_port attempt ready=0
+  load_state || die "尚未安装。"
+  require_current_state
+  case $TDH_ROLE in
+    direct) unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A ;;
+    backend1|backend2) unit=telemt-dual-hop-telemt.service bind_ip=$LOCAL_WG_IP bind_port=$TDH_TELEMT_PORT ;;
+    *) die "a upstream 仅适用于单机直连或后端节点。" ;;
+  esac
+  current=$(load_upstream_mode)
+  if [[ $action == status ]]; then
+    if [[ $current == me ]]; then
+      printf '上游模式：Middle-End 池（me，已启用 me2dc_fallback + me2dc_fast）\n'
+    else
+      printf '上游模式：Direct-DC 直连（direct，默认）\n'
+    fi
+    return 0
+  fi
+  case $action in
+    direct|me) target=$action ;;
+    *) die "用法：a upstream [status|direct|me] --maintenance" ;;
+  esac
+  [[ $maint == --maintenance ]] || die "切换上游模式会重启 Telemt 并短暂断开当前连接，请加 --maintenance 确认（中转后端请先在入口排空）。"
+  if [[ $current == "$target" ]]; then
+    ok "当前已处于 ${target} 上游模式，无需重启。"
+    return 0
+  fi
+  warn "正在切换上游模式 ${current} -> ${target}，将重启 ${unit}……"
+  if [[ -f $conf ]]; then
+    had_conf=1
+    backup_conf=$(mktemp "${TDH_BASE}/upstream.conf.XXXXXX")
+    cp -pf -- "$conf" "$backup_conf"
+  fi
+  backup_toml=$(mktemp "${TDH_CONFIG_DIR}/telemt.toml.XXXXXX")
+  cp -pf -- "$config" "$backup_toml"
+  printf 'UPSTREAM_MODE=%s\n' "$target" | write_private_file "$conf" 0600
+  write_telemt_config "$bind_ip" "$bind_port" "$TDH_API_PORT" "$PORT_A"
+  if systemctl restart "$unit"; then
+    for ((attempt=1; attempt<=15; attempt++)); do
+      if [[ $TDH_ROLE == direct ]]; then
+        if wait_for_direct_ready 2 >/dev/null 2>&1; then ready=1; break; fi
+      else
+        if health_agent_is_up "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ready=1; break; fi
+      fi
+      sleep 2
+    done
+  fi
+  if (( ! ready )); then
+    warn "新上游模式未能通过就绪检查，正在回滚……"
+    if (( had_conf )); then
+      mv -fT -- "$backup_conf" "$conf"
+    else
+      rm -f -- "$conf"
+    fi
+    mv -fT -- "$backup_toml" "$config"
+    systemctl restart "$unit" >/dev/null 2>&1 || true
+    die "切换上游模式失败，已恢复原配置。"
+  fi
+  rm -f -- "$backup_toml" ${backup_conf:+"$backup_conf"}
+  ok "已切换到 ${target} 上游模式并通过就绪检查。"
+}
+
+check_clock_sync() {
+  local synced offset
+  command -v timedatectl >/dev/null 2>&1 || return 2
+  synced=$(timeout 2 timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+  case $synced in
+    no) return 1 ;;
+    yes)
+      if command -v chronyc >/dev/null 2>&1; then
+        offset=$(timeout 2 chronyc tracking 2>/dev/null | awk '/System time/{print $4; exit}' || true)
+        if [[ -n $offset ]] && awk -v v="$offset" 'BEGIN{exit !(v+0 >= 30)}'; then
+          return 1
+        fi
+      fi
+      return 0 ;;
+    *) return 2 ;;
+  esac
 }
 
 wireguard_handshake_is_fresh() {
@@ -4320,19 +5580,145 @@ telemt_binary_is_expected() {
   if [[ ${1:-} == --print-version ]]; then printf '%s\n' "$version"; fi
 }
 
+load_entry_policy() {
+  local file="${TDH_BASE}/entry-policy.conf" line
+  POLICY_ROUTE_MODE=failover
+  POLICY_SPILLOVER_PCT=70
+  POLICY_WEIGHT_B1=70
+  POLICY_WEIGHT_B2=30
+  POLICY_SPLICE_AUTO=0
+  if [[ ! -f $file ]]; then return 0; fi
+  trusted_local_file "$file" || die "entry-policy.conf 权限异常。"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    case $line in
+      ROUTE_MODE=failover|ROUTE_MODE=spillover|ROUTE_MODE=weighted)
+        POLICY_ROUTE_MODE=${line#ROUTE_MODE=} ;;
+      SPILLOVER_PCT=*)
+        local pct=${line#SPILLOVER_PCT=}
+        if [[ ! $pct =~ ^[0-9]+$ ]] || (( 10#$pct < 30 || 10#$pct > 95 )); then die "entry-policy.conf SPILLOVER_PCT 无效。"; fi
+        POLICY_SPILLOVER_PCT=$(( 10#$pct )) ;;
+      WEIGHT_B1=*)
+        local w1=${line#WEIGHT_B1=}
+        if [[ ! $w1 =~ ^[0-9]+$ ]] || (( 10#$w1 < 1 || 10#$w1 > 256 )); then die "entry-policy.conf WEIGHT_B1 无效。"; fi
+        POLICY_WEIGHT_B1=$(( 10#$w1 )) ;;
+      WEIGHT_B2=*)
+        local w2=${line#WEIGHT_B2=}
+        if [[ ! $w2 =~ ^[0-9]+$ ]] || (( 10#$w2 < 1 || 10#$w2 > 256 )); then die "entry-policy.conf WEIGHT_B2 无效。"; fi
+        POLICY_WEIGHT_B2=$(( 10#$w2 )) ;;
+      SPLICE_AUTO=0|SPLICE_AUTO=1)
+        POLICY_SPLICE_AUTO=${line#SPLICE_AUTO=} ;;
+      *) die "entry-policy.conf 包含非法配置项。" ;;
+    esac
+  done <"$file"
+}
+
+save_entry_policy() {
+  local route_mode=$1 spillover_pct=$2 weight_b1=$3 weight_b2=$4 splice_auto=$5
+  cat <<EOF | write_private_file "${TDH_BASE}/entry-policy.conf" 0600
+# Managed by Telemt Dual-Hop
+ROUTE_MODE=${route_mode}
+SPILLOVER_PCT=${spillover_pct}
+WEIGHT_B1=${weight_b1}
+WEIGHT_B2=${weight_b2}
+SPLICE_AUTO=${splice_auto}
+EOF
+}
+
+extract_haproxy_nameservers() {
+  local dns="" dns2="" candidate
+  local -a nameservers=()
+  if [[ -f $TDH_HAPROXY_CFG ]]; then
+    dns=$(awk '$1=="nameserver" && $2=="local" && $3 ~ /:53$/ {sub(/:53$/,"",$3); print $3; exit}' "$TDH_HAPROXY_CFG" 2>/dev/null || true)
+    dns2=$(awk '$1=="nameserver" && $2=="backup" && $3 ~ /:53$/ {sub(/:53$/,"",$3); print $3; exit}' "$TDH_HAPROXY_CFG" 2>/dev/null || true)
+    if validate_ipv4 "${dns:-}" 2>/dev/null; then
+      if [[ -n $dns2 ]] && ! validate_ipv4 "${dns2:-}" 2>/dev/null; then dns2=""; fi
+      printf '%s\n%s\n' "$dns" "$dns2"
+      return 0
+    fi
+  fi
+  dns="" dns2=""
+  mapfile -t nameservers < <(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2}' /etc/resolv.conf 2>/dev/null || true)
+  for candidate in "${nameservers[@]}"; do
+    validate_ipv4 "${candidate:-}" 2>/dev/null || continue
+    if [[ -z $dns ]]; then
+      dns=$candidate
+    elif [[ $candidate != "$dns" && -z $dns2 ]]; then
+      dns2=$candidate
+      break
+    fi
+  done
+  [[ -n $dns ]] || dns="1.1.1.1"
+  printf '%s\n%s\n' "$dns" "$dns2"
+}
+
 render_haproxy_config() {
-  local maxconn=$1 dns=$2 fallback_limit pending_limit source_limit pressure
+  local maxconn=$1 dns=$2 dns2=${3:-}
+  local route_mode=${4:-failover} spillover_pct=${5:-70} weight_b1=${6:-70} weight_b2=${7:-30} splice_auto=${8:-0}
+  local domain_a=${9:-$TDH_DOMAIN_A} domain_b=${10:-$TDH_DOMAIN_B} non_tls_fallback=${11:-0} decoy_addr=${12:-}
+  local fallback_limit pending_limit source_limit pressure backup_ns=""
+  local maxpipes_line="" splice_line="" spillover_acl="" spillover_backend="" backend_a_block=""
+  local content_rules fallback_a_target fallback_b_target fallback_u_target
+  local pipes spillover_cap
   # Limit unfinished handshakes separately from established sessions behind NAT.
   # The broader per-source cap applies only under global pressure.
   fallback_limit=$((maxconn / 16))
   pending_limit=$((maxconn / 16))
   source_limit=$((maxconn / 4))
   pressure=$((maxconn * 3 / 4))
+  if [[ -n $dns2 && $dns2 != "$dns" ]]; then
+    backup_ns=$'\n'"    nameserver backup ${dns2}:53"
+  fi
+  if [[ $splice_auto == 1 ]]; then
+    pipes=$((maxconn / 4))
+    if (( pipes < 64 )); then pipes=64; elif (( pipes > 512 )); then pipes=512; fi
+    maxpipes_line=$'\n'"    maxpipes ${pipes}"
+    splice_line=$'\n'"    option splice-auto"
+  fi
+  if [[ $non_tls_fallback == 1 ]]; then
+    content_rules="    tcp-request content track-sc1 src table tdh_hello if { req.ssl_hello_type 1 }
+    tcp-request content accept if { req.ssl_hello_type 1 }
+    tcp-request content accept if { req.payload(0,1) -m found }
+    tcp-request content reject"
+  else
+    content_rules="    tcp-request content reject unless { req.ssl_hello_type 1 }
+    tcp-request content track-sc1 src table tdh_hello"
+  fi
+  if [[ -n $decoy_addr ]]; then
+    fallback_a_target="${decoy_addr} maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup"
+    fallback_b_target="${decoy_addr} maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup"
+    fallback_u_target="${decoy_addr} maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2"
+  else
+    fallback_a_target="${domain_a}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none"
+    fallback_b_target="${domain_b}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none"
+    fallback_u_target="${domain_a}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 resolvers system_dns resolve-prefer ipv4 init-addr libc,none"
+  fi
+  if [[ $route_mode == spillover ]]; then
+    spillover_cap=$((maxconn * spillover_pct / 100))
+    if (( spillover_cap < 1 )); then spillover_cap=1; fi
+    spillover_acl=$'\n'"    acl vps1_busy srv_conn(telemt_a/vps1) ge ${spillover_cap}"$'\n'"    use_backend telemt_a_spillover if sni_line_a vps1_busy"
+    spillover_backend=$'\n\n'"backend telemt_a_spillover${splice_line}
+    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 tcp-ut 90s
+    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 backup tcp-ut 90s
+    server apple_a ${fallback_a_target}"
+  fi
+  if [[ $route_mode == weighted ]]; then
+    backend_a_block="backend telemt_a${splice_line}
+    balance leastconn
+    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 weight ${weight_b1} tcp-ut 90s
+    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 weight ${weight_b2} tcp-ut 90s
+    server apple_a ${fallback_a_target}"
+  else
+    backend_a_block="backend telemt_a${splice_line}
+    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 tcp-ut 90s
+    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 backup tcp-ut 90s
+    server apple_a ${fallback_a_target}"
+  fi
   cat <<EOF
 global
     log stdout format raw local0 warning
     zero-warning
-    maxconn ${maxconn}
+    maxconn ${maxconn}${maxpipes_line}
     stats socket /run/telemt-dual-hop/haproxy.sock mode 600 level admin
     user haproxy
     group haproxy
@@ -4341,6 +5727,7 @@ defaults
     log global
     mode tcp
     option dontlog-normal
+    option tcp-smart-connect
     option clitcpka
     option srvtcpka
     timeout connect 5s
@@ -4352,14 +5739,14 @@ defaults
     timeout check 3s
 
 resolvers system_dns
-    nameserver local ${dns}:53
+    nameserver local ${dns}:53${backup_ns}
     resolve_retries 3
     timeout resolve 2s
     timeout retry 1s
     hold valid 10m
 
 frontend mtp_tls
-    bind 0.0.0.0:${PORT_A}
+    bind 0.0.0.0:${PORT_A} tcp-ut 90s
     maxconn ${maxconn}
     option tcp-smart-accept
     stick-table type ip size 64k expire 30s store conn_cur
@@ -4368,10 +5755,9 @@ frontend mtp_tls
     tcp-request connection set-var(sess.classified) src_conn_cur(tdh_hello)
     tcp-request connection reject if { sc0_conn_cur,sub(sess.classified) gt ${pending_limit} }
     tcp-request inspect-delay 3s
-    tcp-request content reject unless { req.ssl_hello_type 1 }
-    tcp-request content track-sc1 src table tdh_hello
-    acl sni_line_a req.ssl_sni -i ${TDH_DOMAIN_A}
-    acl sni_line_b req.ssl_sni -i ${TDH_DOMAIN_B}
+${content_rules}
+    acl sni_line_a req.ssl_sni -i ${domain_a}
+    acl sni_line_b req.ssl_sni -i ${domain_b}${spillover_acl}
     use_backend telemt_a if sni_line_a
     use_backend telemt_b if sni_line_b
     default_backend tls_fallback_unknown
@@ -4384,21 +5770,18 @@ backend telemt_health
     server vps1 10.77.1.2:${TDH_AGENT_PORT} check
     server vps2 10.77.2.2:${TDH_AGENT_PORT} check
 
-backend telemt_a
-    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2
-    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 backup
-    server apple_a ${TDH_DOMAIN_A}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+${backend_a_block}${spillover_backend}
 
-backend telemt_b
-    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2
-    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 backup
-    server apple_b ${TDH_DOMAIN_B}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 backup resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+backend telemt_b${splice_line}
+    server vps2 10.77.2.2:${TDH_TELEMT_PORT} track telemt_health/vps2 send-proxy-v2 tcp-ut 90s
+    server vps1 10.77.1.2:${TDH_TELEMT_PORT} track telemt_health/vps1 send-proxy-v2 backup tcp-ut 90s
+    server apple_b ${fallback_b_target}
 
 backend tls_fallback_unknown
     timeout server 60s
     timeout tunnel 60s
     tcp-request content reject if { be_conn gt ${fallback_limit} }
-    server apple_unknown ${TDH_DOMAIN_A}:443 maxconn ${fallback_limit} maxqueue 1 check inter 10s fall 3 rise 2 resolvers system_dns resolve-prefer ipv4 init-addr libc,none
+    server apple_unknown ${fallback_u_target}
 
 # Counter only. A connection enters this table once its ClientHello is complete.
 backend tdh_hello
@@ -4407,12 +5790,29 @@ EOF
 }
 
 write_haproxy_config() {
-  local maxconn dns tmp
+  local maxconn dns="" dns2="" tmp decoy_addr="" domain_a=$TDH_DOMAIN_A domain_b=$TDH_DOMAIN_B
+  local -a ns_lines=()
+  local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
   maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
-  dns=$(awk '/^nameserver[[:space:]]+[0-9.]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null) || dns=''
-  validate_ipv4 "${dns:-}" 2>/dev/null || dns="1.1.1.1"
+  load_entry_policy
+  load_stealth_policy
+  if (( STEALTH_ACTIVE )); then
+    domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+    if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+      decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"
+    fi
+  fi
+  mapfile -t ns_lines < <(extract_haproxy_nameservers)
+  dns=${ns_lines[0]:-1.1.1.1}
+  dns2=${ns_lines[1]:-}
   tmp=$(mktemp "${TDH_BASE}/haproxy.cfg.XXXXXX")
-  render_haproxy_config "$maxconn" "$dns" >"$tmp"
+  render_haproxy_config "$maxconn" "$dns" "$dns2" \
+    "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" \
+    "$domain_a" "$domain_b" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr" >"$tmp"
   chmod 0640 "$tmp"
   chown root:haproxy "$tmp"
   if ! haproxy -c -f "$tmp"; then
@@ -4422,7 +5822,494 @@ write_haproxy_config() {
   mv -fT -- "$tmp" "$TDH_HAPROXY_CFG"
 }
 
+manage_entry_route() {
+  local action=${1:-status} arg1=${2:-} arg2=${3:-}
+  local maxconn dns dns2 domain_a domain_b decoy_addr=""
+  local -a ns_lines=()
+  local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  local new_mode new_pct new_w1 new_w2
+  load_state || die "尚未安装。"
+  require_current_state
+  [[ $TDH_ROLE == entry ]] || die "a route 仅适用于入口节点。"
+  load_entry_policy
+  load_stealth_policy
+  domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+  domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+  new_mode=$POLICY_ROUTE_MODE new_pct=$POLICY_SPILLOVER_PCT
+  new_w1=$POLICY_WEIGHT_B1 new_w2=$POLICY_WEIGHT_B2
+  case $action in
+    status)
+      printf '线路 A 分流模式：%s（溢流阈值=%s%%，权重=%s:%s，splice-auto=%s）\n' \
+        "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO"
+      return 0 ;;
+    failover)
+      new_mode=failover ;;
+    spillover)
+      new_mode=spillover
+      if [[ -n $arg1 ]]; then
+        if [[ ! $arg1 =~ ^[0-9]+$ ]] || (( 10#$arg1 < 30 || 10#$arg1 > 95 )); then die "溢流阈值必须是 30-95 的整数。"; fi
+        new_pct=$(( 10#$arg1 ))
+      fi ;;
+    weighted)
+      new_mode=weighted
+      if [[ -n $arg1 || -n $arg2 ]]; then
+        if [[ ! $arg1 =~ ^[0-9]+$ || ! $arg2 =~ ^[0-9]+$ ]] || \
+           (( 10#$arg1 < 1 || 10#$arg1 > 256 || 10#$arg2 < 1 || 10#$arg2 > 256 )); then
+          die "权重必须是 1-256 的两个整数，例如：a route weighted 70 30"
+        fi
+        new_w1=$(( 10#$arg1 )) new_w2=$(( 10#$arg2 ))
+      fi ;;
+    *)
+      die "用法：a route [status|failover|spillover [30-95]|weighted [w1 w2]]" ;;
+  esac
+  maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+  mapfile -t ns_lines < <(extract_haproxy_nameservers)
+  dns=${ns_lines[0]:-1.1.1.1}
+  dns2=${ns_lines[1]:-}
+  exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$new_mode" "$new_pct" "$new_w1" "$new_w2" "$POLICY_SPLICE_AUTO" "$domain_a" "$domain_b" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
+  backend_maintenance apply-policy ""
+  save_entry_policy "$new_mode" "$new_pct" "$new_w1" "$new_w2" "$POLICY_SPLICE_AUTO"
+  ok "已平滑切换线路 A 分流模式为 ${new_mode}（现有连接保持不断开）。"
+}
+
+manage_entry_splice() {
+  local action=${1:-status} maxconn dns dns2 new_splice pipe_info domain_a domain_b decoy_addr=""
+  local -a ns_lines=()
+  local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_state || die "尚未安装。"
+  require_current_state
+  [[ $TDH_ROLE == entry ]] || die "a splice 仅适用于入口节点。"
+  load_entry_policy
+  load_stealth_policy
+  domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+  domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+  case $action in
+    status)
+      pipe_info="（未读取到运行中管道统计）"
+      if [[ -S /run/telemt-dual-hop/haproxy.sock ]]; then
+        pipe_info=$(printf 'show info\n' | timeout 2 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
+          awk -F': ' '/^(Maxpipes|PipesUsed|PipesFree): /{printf "%s=%s ", $1, $2}' || true)
+        [[ -n $pipe_info ]] || pipe_info="（未读取到运行中管道统计）"
+      fi
+      printf 'HAProxy 零拷贝 splice-auto：%s %s\n' "$([[ $POLICY_SPLICE_AUTO == 1 ]] && echo 开启 || echo 关闭)" "$pipe_info"
+      return 0 ;;
+    on)
+      haproxy -vv 2>/dev/null | grep -Fq '+LINUX_SPLICE' || die "当前 HAProxy 未编译 +LINUX_SPLICE 支持。"
+      new_splice=1 ;;
+    off)
+      new_splice=0 ;;
+    *)
+      die "用法：a splice [status|on|off]" ;;
+  esac
+  maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+  mapfile -t ns_lines < <(extract_haproxy_nameservers)
+  dns=${ns_lines[0]:-1.1.1.1}
+  dns2=${ns_lines[1]:-}
+  exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$new_splice" "$domain_a" "$domain_b" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
+  backend_maintenance apply-policy ""
+  save_entry_policy "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$new_splice"
+  ok "已平滑切换 HAProxy splice-auto=${new_splice}（现有连接保持不断开）。"
+}
+
+manage_stealth() {
+  local action=${1:-status} domain="" domain_b="" link_host="" decoy_mode=remote decoy_host=127.0.0.1 decoy_port=8443
+  local unknown_sni=auto maint=0 non_tls=1 tickets=2 timing=1 maxconn dns dns2 decoy_addr=""
+  local -a ns_lines=()
+  local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_state || die "尚未安装。"
+  require_current_state
+  load_stealth_policy
+  case $action in
+    status)
+      printf '隐蔽配置：%s\n' "$([[ $STEALTH_ACTIVE == 1 ]] && echo 已启用 || echo 默认模板)"
+      printf '  伪装域名 A：%s\n' "${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}"
+      if [[ $TDH_ROLE != direct ]]; then
+        printf '  伪装域名 B：%s\n' "${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}"
+      fi
+      printf '  链接地址：%s\n' "${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}"
+      printf '  源站模式：%s（%s:%s）\n' "$STEALTH_DECOY_MODE" "$STEALTH_DECOY_HOST" "$STEALTH_DECOY_PORT"
+      printf '  未知 SNI：%s | 非 TLS 回落：%s | 会话票据：%s | 时延归一化：%s\n' \
+        "$STEALTH_UNKNOWN_SNI_ACTION" "$STEALTH_NON_TLS_FALLBACK" "$STEALTH_TLS_TICKETS" "$STEALTH_TIMING_NORM"
+      printf '  提示：如使用 Cloudflare 域名，务必保持「仅 DNS（灰云）」，TTL 设为 60s，切勿开启小黄云。\n' ;;
+    vet)
+      shift || true
+      domain=${1:-}
+      [[ -n $domain ]] || die "用法：a stealth vet <域名> [--self]"
+      shift || true
+      if [[ ${1:-} == --self ]]; then
+        stealth_python vet-domain "$domain" --expect-ip "$ENTRY_PUBLIC_IP"
+      else
+        stealth_python vet-domain "$domain"
+      fi ;;
+    non-tls-fallback)
+      [[ $TDH_ROLE == entry ]] || die "non-tls-fallback 仅适用于入口节点。"
+      case ${2:-} in
+        on) STEALTH_NON_TLS_FALLBACK=1 ;;
+        off) STEALTH_NON_TLS_FALLBACK=0 ;;
+        *) die "用法：a stealth non-tls-fallback on|off" ;;
+      esac
+      load_entry_policy
+      domain=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+      domain_b=${STEALTH_DOMAIN_B:-$TDH_DOMAIN_B}
+      if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+      maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+      mapfile -t ns_lines < <(extract_haproxy_nameservers)
+      dns=${ns_lines[0]:-1.1.1.1}
+      dns2=${ns_lines[1]:-}
+      exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" "$domain" "$domain_b" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
+      backend_maintenance apply-policy ""
+      save_stealth_policy
+      ok "已平滑切换非 TLS 回落为 ${STEALTH_NON_TLS_FALLBACK}（现有连接不断开）。" ;;
+    enable)
+      shift || true
+      domain=${1:-}
+      [[ -n $domain ]] || die "用法：a stealth enable <域名> [--domain-b FQDN] [--link-host FQDN] [--decoy local|remote] [--decoy-host IP] [--decoy-port PORT] [--unknown-sni auto|reject_handshake|mask] --maintenance"
+      shift || true
+      while (( $# )); do
+        case $1 in
+          --domain-b) domain_b=${2:-}; shift 2 ;;
+          --link-host) link_host=${2:-}; shift 2 ;;
+          --decoy)
+            case ${2:-} in
+              local|local_nginx) decoy_mode=local_nginx ;;
+              remote|none) decoy_mode=none ;;
+              *) die "--decoy 仅支持 local 或 remote。" ;;
+            esac
+            shift 2 ;;
+          --decoy-host) decoy_host=${2:-}; shift 2 ;;
+          --decoy-port) decoy_port=${2:-}; shift 2 ;;
+          --unknown-sni) unknown_sni=${2:-}; shift 2 ;;
+          --maintenance) maint=1; shift ;;
+          *) die "未知参数：$1" ;;
+        esac
+      done
+      [[ $domain =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || die "域名格式无效。"
+      if [[ -n $domain_b && ! $domain_b =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "domain-b 格式无效。"; fi
+      if [[ -n $link_host && ! $link_host =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then die "link-host 格式无效。"; fi
+      if [[ ! $decoy_port =~ ^[0-9]+$ ]] || (( 10#$decoy_port < 1 || 10#$decoy_port > 65535 )); then die "decoy-port 无效。"; fi
+      case $unknown_sni in auto|reject_handshake|mask|drop) ;; *) die "--unknown-sni 参数无效。"; ;; esac
+      STEALTH_DOMAIN_A=$domain
+      STEALTH_DOMAIN_B=${domain_b:-$domain}
+      STEALTH_LINK_HOST=$link_host
+      STEALTH_DECOY_MODE=$decoy_mode
+      STEALTH_DECOY_HOST=$decoy_host
+      STEALTH_DECOY_PORT=$(( 10#$decoy_port ))
+      STEALTH_UNKNOWN_SNI_ACTION=$unknown_sni
+      STEALTH_NON_TLS_FALLBACK=$non_tls
+      STEALTH_TLS_TICKETS=$tickets
+      STEALTH_TIMING_NORM=$timing
+      if [[ $TDH_ROLE == entry ]]; then
+        load_entry_policy
+        if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then decoy_addr="${STEALTH_DECOY_HOST}:${STEALTH_DECOY_PORT}"; fi
+        maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+        mapfile -t ns_lines < <(extract_haproxy_nameservers)
+        dns=${ns_lines[0]:-1.1.1.1}
+        dns2=${ns_lines[1]:-}
+        exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO" "$STEALTH_DOMAIN_A" "$STEALTH_DOMAIN_B" "$STEALTH_NON_TLS_FALLBACK" "$decoy_addr")
+        backend_maintenance apply-policy ""
+        save_stealth_policy
+        if [[ $STEALTH_DECOY_MODE == local_nginx ]] && [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
+          ufw allow in on tdh1 from 10.77.1.2 to 10.77.1.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+          ufw allow in on tdh2 from 10.77.2.2 to 10.77.2.1 port "$STEALTH_DECOY_PORT" proto tcp comment 'telemt-dual-hop decoy' >/dev/null 2>&1 || true
+        fi
+        ok "入口已平滑切换隐蔽配置（${STEALTH_DOMAIN_A}），现有连接保持不断开。"
+      else
+        (( maint )) || die "在单机或后端启用隐蔽配置会重启 Telemt，请加 --maintenance 确认（中转后端请先在入口排空）。"
+        local core_ver
+        core_ver=$(telemt_binary_is_expected --print-version 2>/dev/null || true)
+        if [[ $core_ver == "telemt 3.5.5"* ]]; then
+          die "当前核心 ${core_ver} 为旧版 3.5.5；请先运行 a core-upgrade --maintenance 升级到 3.5.17+。"
+        fi
+        local unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A backup_conf="" had_conf=0 backup_toml="" ready=0 attempt
+        if [[ $TDH_ROLE != direct ]]; then unit=telemt-dual-hop-telemt.service bind_ip=$LOCAL_WG_IP bind_port=$TDH_TELEMT_PORT; fi
+        if [[ -f ${TDH_BASE}/stealth.conf ]]; then
+          had_conf=1
+          backup_conf=$(mktemp "${TDH_BASE}/stealth.conf.XXXXXX")
+          cp -pf -- "${TDH_BASE}/stealth.conf" "$backup_conf"
+        fi
+        backup_toml=$(mktemp "${TDH_CONFIG_DIR}/telemt.toml.XXXXXX")
+        cp -pf -- "${TDH_CONFIG_DIR}/telemt.toml" "$backup_toml"
+        save_stealth_policy
+        write_telemt_config "$bind_ip" "$bind_port" "$TDH_API_PORT" "$PORT_A"
+        if systemctl restart "$unit"; then
+          for ((attempt=1; attempt<=15; attempt++)); do
+            if [[ $TDH_ROLE == direct ]]; then
+              if wait_for_direct_ready 2 >/dev/null 2>&1; then ready=1; break; fi
+            else
+              if health_agent_is_up "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ready=1; break; fi
+            fi
+            sleep 2
+          done
+        fi
+        if (( ! ready )); then
+          if (( had_conf )); then mv -fT -- "$backup_conf" "${TDH_BASE}/stealth.conf"; else rm -f -- "${TDH_BASE}/stealth.conf"; fi
+          mv -fT -- "$backup_toml" "${TDH_CONFIG_DIR}/telemt.toml"
+          systemctl restart "$unit" >/dev/null 2>&1 || true
+          die "隐蔽配置重启后未就绪，已恢复原配置。"
+        fi
+        rm -f -- "$backup_toml" ${backup_conf:+"$backup_conf"}
+        ok "已启用隐蔽配置（${STEALTH_DOMAIN_A}）并通过就绪检查。"
+      fi ;;
+    reset)
+      if [[ $TDH_ROLE == entry ]]; then
+        load_entry_policy
+        maxconn=$(configured_cluster_connection_limit) || die "集群容量参数无效。"
+        mapfile -t ns_lines < <(extract_haproxy_nameservers)
+        dns=${ns_lines[0]:-1.1.1.1}
+        dns2=${ns_lines[1]:-}
+        exec 3< <(render_haproxy_config "$maxconn" "$dns" "$dns2" "$POLICY_ROUTE_MODE" "$POLICY_SPILLOVER_PCT" "$POLICY_WEIGHT_B1" "$POLICY_WEIGHT_B2" "$POLICY_SPLICE_AUTO")
+        backend_maintenance apply-policy ""
+        rm -f -- "${TDH_BASE}/stealth.conf"
+        ok "已平滑恢复入口默认伪装模板。"
+      else
+        [[ ${2:-} == --maintenance ]] || die "恢复默认伪装配置会重启 Telemt，请加 --maintenance。"
+        local unit=$TDH_DIRECT_UNIT bind_ip=0.0.0.0 bind_port=$PORT_A
+        if [[ $TDH_ROLE != direct ]]; then unit=telemt-dual-hop-telemt.service bind_ip=$LOCAL_WG_IP bind_port=$TDH_TELEMT_PORT; fi
+        rm -f -- "${TDH_BASE}/stealth.conf"
+        write_telemt_config "$bind_ip" "$bind_port" "$TDH_API_PORT" "$PORT_A"
+        systemctl restart "$unit"
+        ok "已恢复默认 Telemt 伪装配置。"
+      fi ;;
+    *)
+      die "用法：a stealth [status|vet <域名>|enable <域名> [选项]|non-tls-fallback on|off|reset]" ;;
+  esac
+}
+
+manage_decoy() {
+  local action=${1:-status} domain="" acme_mode=cf-dns port=8443 email=""
+  local webroot=/var/www/telemt-decoy cert_dir="${TDH_BASE}/decoy"
+  local site_avail=/etc/nginx/sites-available/telemt-decoy.conf site_en=/etc/nginx/sites-enabled/telemt-decoy.conf
+  local -a listen_args=()
+  load_state || die "尚未安装。"
+  require_current_state
+  case $action in
+    status)
+      if systemctl is-active --quiet nginx.service 2>/dev/null; then
+        ok "Nginx 伪装站服务运行中。"
+      else
+        warn "Nginx 伪装站服务未运行。"
+      fi
+      if [[ -f ${cert_dir}/fullchain.pem ]]; then
+        openssl x509 -enddate -noout -in "${cert_dir}/fullchain.pem" 2>/dev/null || true
+      fi
+      if [[ -f ${TDH_BASE}/decoy.managed ]]; then
+        printf '托管记录：%s\n' "$(<"${TDH_BASE}/decoy.managed")"
+      fi ;;
+    remove)
+      rm -f -- "$site_en" "$site_avail" "${TDH_BASE}/decoy.managed"
+      safe_remove_tree "$webroot"
+      if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+        systemctl reload nginx >/dev/null 2>&1 || true
+      fi
+      ok "已移除托管的本地 Nginx 伪装站。" ;;
+    setup)
+      shift || true
+      domain=${1:-}
+      [[ -n $domain ]] || die "用法：a decoy setup <域名> [--acme cf-dns|http01] [--port 8443] [--email EMAIL]"
+      shift || true
+      while (( $# )); do
+        case $1 in
+          --acme) acme_mode=${2:-}; shift 2 ;;
+          --port) port=${2:-}; shift 2 ;;
+          --email) email=${2:-}; shift 2 ;;
+          *) die "未知参数：$1" ;;
+        esac
+      done
+      if [[ ! $port =~ ^[0-9]+$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )); then die "伪装端口需为 1024-65535。"; fi
+      case $acme_mode in cf-dns|http01) ;; *) die "--acme 仅支持 cf-dns 或 http01。"; ;; esac
+      if ! command -v nginx >/dev/null 2>&1; then
+        apt_get_with_lock_wait update -qq
+        apt_get_with_lock_wait install -y --no-install-recommends nginx-light || \
+          apt_get_with_lock_wait install -y --no-install-recommends nginx
+      fi
+      install -d -m 0755 "$webroot" "$webroot/.well-known/acme-challenge"
+      install -d -m 0700 "$cert_dir"
+      stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
+        --key "${cert_dir}/privkey.pem" --listen "127.0.0.1:${port}" --webroot "$webroot" --html >"${webroot}/index.html"
+      chmod 0644 "${webroot}/index.html"
+      listen_args=(--listen "127.0.0.1:${port}")
+      if [[ $TDH_ROLE == entry ]]; then
+        listen_args+=(--listen "10.77.1.1:${port}" --listen "10.77.2.1:${port}")
+      fi
+      local -a extra_http=()
+      if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
+      if [[ ! -x /root/.acme.sh/acme.sh ]]; then
+        local acme_email_arg=()
+        if [[ -n $email ]]; then acme_email_arg=(-s "email=$email"); fi
+        curl -q -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh -s "${acme_email_arg[@]}" >/dev/null
+      fi
+      if [[ $acme_mode == cf-dns ]]; then
+        if [[ -z ${CF_Token:-} ]]; then
+          CF_Token=$(prompt_secret "请输入 Cloudflare DNS-Edit API Token（不会写入脚本日志）")
+          export CF_Token
+        fi
+        /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" --keylength ec-256
+      else
+        /root/.acme.sh/acme.sh --issue -w "$webroot" -d "$domain" --keylength ec-256
+      fi
+      /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+        --key-file "${cert_dir}/privkey.pem" \
+        --fullchain-file "${cert_dir}/fullchain.pem" \
+        --reloadcmd "systemctl reload nginx"
+      chmod 0600 "${cert_dir}/privkey.pem"
+      install -d -m 0755 /etc/nginx/sites-available /etc/nginx/sites-enabled
+      stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
+        --key "${cert_dir}/privkey.pem" "${listen_args[@]}" --webroot "$webroot" "${extra_http[@]}" >"$site_avail"
+      chmod 0644 "$site_avail"
+      ln -sfT -- "$site_avail" "$site_en"
+      nginx -t || die "Nginx 伪装配置校验失败。"
+      systemctl enable --now nginx.service
+      systemctl reload nginx.service
+      printf '%s %s\n' "$domain" "$port" | write_private_file "${TDH_BASE}/decoy.managed" 0600
+      ok "本地 Nginx TLS 1.3 伪装站已就绪（${domain} -> 仅回环/WG:${port}）。" ;;
+    *)
+      die "用法：a decoy [status|setup <域名> [--acme cf-dns|http01] [--port 8443]|remove]" ;;
+  esac
+}
+
+run_stealth_check() {
+  local host=127.0.0.1 port="" domain="" as_json=0
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  load_state || die "尚未安装。"
+  require_current_state
+  load_stealth_policy
+  port=$PORT_A
+  domain=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+  while (( $# )); do
+    case $1 in
+      --host) host=${2:-}; shift 2 ;;
+      --port) port=${2:-}; shift 2 ;;
+      --domain) domain=${2:-}; shift 2 ;;
+      --json) as_json=1; shift ;;
+      *) die "用法：a stealth-check [--host IP] [--port PORT] [--domain SNI] [--json]" ;;
+    esac
+  done
+  local -a args=(stealth-check --host "$host" --port "$port" --domain "$domain")
+  if [[ $STEALTH_DECOY_MODE == local_nginx ]]; then
+    args+=(--decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT")
+  fi
+  if (( as_json )); then args+=(--json); fi
+  stealth_python "${args[@]}"
+}
+
+manage_entry_migrate() {
+  local action=${1:-}
+  case $action in
+    export)
+      load_state || die "尚未安装。"
+      require_current_state
+      [[ $TDH_ROLE == entry ]] || die "entry-migrate export 只能在入口运行。"
+      local pass1 pass2 payload entry_policy="" stealth_conf=""
+      pass1=$(prompt_secret "请设置迁移包加密口令（至少 8 位）")
+      pass2=$(prompt_secret "请再次输入迁移包加密口令")
+      [[ $pass1 == "$pass2" && ${#pass1} -ge 8 ]] || die "两次口令不一致或长度不足 8 位。"
+      if [[ -f ${TDH_BASE}/entry-policy.conf ]]; then entry_policy=$(<"${TDH_BASE}/entry-policy.conf"); fi
+      if [[ -f ${TDH_BASE}/stealth.conf ]]; then stealth_conf=$(<"${TDH_BASE}/stealth.conf"); fi
+      payload=$(CLUSTER_ID="$CLUSTER_ID" PORT_A="$PORT_A" TDH_DOMAIN_A="$TDH_DOMAIN_A" TDH_DOMAIN_B="$TDH_DOMAIN_B" \
+        SECRET_A="$SECRET_A" SECRET_B="$SECRET_B" ENTRY_MAX_CONNECTIONS="$ENTRY_MAX_CONNECTIONS" \
+        B1_PUBLIC_IP="$B1_PUBLIC_IP" B1_WG_PUB="$B1_WG_PUB" B1_WG_PORT="$B1_WG_PORT" B1_MAX_CONNECTIONS="$B1_MAX_CONNECTIONS" \
+        B2_PUBLIC_IP="$B2_PUBLIC_IP" B2_WG_PUB="$B2_WG_PUB" B2_WG_PORT="$B2_WG_PORT" B2_MAX_CONNECTIONS="$B2_MAX_CONNECTIONS" \
+        TDH_M_B1_KEY="$(<"${TDH_KEY_DIR}/entry-b1.key")" TDH_M_B1_PSK="$(<"${TDH_KEY_DIR}/entry-b1.psk")" \
+        TDH_M_B2_KEY="$(<"${TDH_KEY_DIR}/entry-b2.key")" TDH_M_B2_PSK="$(<"${TDH_KEY_DIR}/entry-b2.psk")" \
+        TDH_M_ENTRY_POLICY="$entry_policy" TDH_M_STEALTH_CONF="$stealth_conf" \
+        python3 -I -c 'import json,os; print(json.dumps({
+          "cluster_id": os.environ["CLUSTER_ID"], "public_port": int(os.environ["PORT_A"]),
+          "domain_a": os.environ["TDH_DOMAIN_A"], "domain_b": os.environ["TDH_DOMAIN_B"],
+          "secret_a": os.environ["SECRET_A"], "secret_b": os.environ["SECRET_B"],
+          "entry_max_connections": int(os.environ["ENTRY_MAX_CONNECTIONS"]),
+          "entry_b1_key": os.environ["TDH_M_B1_KEY"].strip(), "entry_b1_psk": os.environ["TDH_M_B1_PSK"].strip(),
+          "entry_b2_key": os.environ["TDH_M_B2_KEY"].strip(), "entry_b2_psk": os.environ["TDH_M_B2_PSK"].strip(),
+          "b1_public_ip": os.environ["B1_PUBLIC_IP"], "b1_wg_pub": os.environ["B1_WG_PUB"],
+          "b1_wg_port": int(os.environ["B1_WG_PORT"]), "b1_max_connections": int(os.environ["B1_MAX_CONNECTIONS"]),
+          "b2_public_ip": os.environ["B2_PUBLIC_IP"], "b2_wg_pub": os.environ["B2_WG_PUB"],
+          "b2_wg_port": int(os.environ["B2_WG_PORT"]), "b2_max_connections": int(os.environ["B2_MAX_CONNECTIONS"]),
+          "entry_policy": os.environ["TDH_M_ENTRY_POLICY"], "stealth_conf": os.environ["TDH_M_STEALTH_CONF"],
+        }))')
+      title "加密入口迁移包（请妥善保管，切勿上传公开仓库）"
+      stealth_python migrate-pack 3<<<"$payload" 4<<<"$pass1" ;;
+    import)
+      [[ ! -f $TDH_STATE ]] || die "本机已初始化，无法执行入口导入。"
+      assert_fresh_install_paths
+      check_os
+      local token pass unpacked
+      token=$(prompt_secret "请粘贴 TDHM1 入口迁移包")
+      pass=$(prompt_secret "请输入迁移包解密口令")
+      unpacked=$(stealth_python migrate-unpack 3<<<"$token" 4<<<"$pass") || die "迁移包解密或校验失败。"
+      install_packages entry
+      select_public_ipv4 ENTRY_PUBLIC_IP "新入口 VPS 公网 IPv4"
+      validate_public_ipv4 "$ENTRY_PUBLIC_IP" || die "新入口必须是可路由的公网 IPv4。"
+      install -d -m 0700 "$TDH_BASE" "$TDH_KEY_DIR"
+      CLUSTER_ID=$(jq -r '.cluster_id' <<<"$unpacked")
+      PORT_A=$(jq -r '.public_port' <<<"$unpacked"); PORT_B=$PORT_A
+      SECRET_A=$(jq -r '.secret_a' <<<"$unpacked"); SECRET_B=$(jq -r '.secret_b' <<<"$unpacked")
+      ENTRY_MAX_CONNECTIONS=$(jq -r '.entry_max_connections' <<<"$unpacked")
+      B1_PUBLIC_IP=$(jq -r '.b1_public_ip' <<<"$unpacked"); B1_WG_PUB=$(jq -r '.b1_wg_pub' <<<"$unpacked")
+      B1_WG_PORT=$(jq -r '.b1_wg_port' <<<"$unpacked"); B1_MAX_CONNECTIONS=$(jq -r '.b1_max_connections' <<<"$unpacked")
+      B2_PUBLIC_IP=$(jq -r '.b2_public_ip' <<<"$unpacked"); B2_WG_PUB=$(jq -r '.b2_wg_pub' <<<"$unpacked")
+      B2_WG_PORT=$(jq -r '.b2_wg_port' <<<"$unpacked"); B2_MAX_CONNECTIONS=$(jq -r '.b2_max_connections' <<<"$unpacked")
+      jq -r '.entry_b1_key' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b1.key" 0600
+      jq -r '.entry_b1_psk' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b1.psk" 0600
+      jq -r '.entry_b2_key' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b2.key" 0600
+      jq -r '.entry_b2_psk' <<<"$unpacked" | write_private_file "${TDH_KEY_DIR}/entry-b2.psk" 0600
+      local ep sc
+      ep=$(jq -r '.entry_policy // ""' <<<"$unpacked")
+      sc=$(jq -r '.stealth_conf // ""' <<<"$unpacked")
+      if [[ -n $ep ]]; then printf '%s\n' "$ep" | write_private_file "${TDH_BASE}/entry-policy.conf" 0600; fi
+      if [[ -n $sc ]]; then printf '%s\n' "$sc" | write_private_file "${TDH_BASE}/stealth.conf" 0600; fi
+      TDH_ROLE=entry CONFIG_SCHEMA=$TDH_CONFIG_SCHEMA INSTALLED_VERSION=$TDH_VERSION
+      B1_REGISTERED=1 B2_REGISTERED=1 INSTALL_PHASE=activating
+      LINK_A=$(printf '%s' "$TDH_DOMAIN_A" | od -An -tx1 | tr -d ' \n' | { read -r hx; printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s' "$ENTRY_PUBLIC_IP" "$PORT_A" "$SECRET_A" "$hx"; })
+      LINK_B=$(printf '%s' "$TDH_DOMAIN_B" | od -An -tx1 | tr -d ' \n' | { read -r hx; printf 'https://t.me/proxy?server=%s&port=%s&secret=ee%s%s' "$ENTRY_PUBLIC_IP" "$PORT_B" "$SECRET_B" "$hx"; })
+      save_state
+      complete_entry
+      title "请在两台后端各执行一次以下放行更新命令（后端无需重装）："
+      printf '  sudo a entry-migrate rebind-entry-ip %s\n' "$ENTRY_PUBLIC_IP"
+      printf '若使用 Cloudflare 灰云域名，只需把 A 记录改为 %s（TTL 60s），社区链接完全不变！\n' "$ENTRY_PUBLIC_IP" ;;
+    rebind-entry-ip)
+      local new_ip=${2:-} old_ip
+      load_state || die "尚未安装。"
+      require_current_state
+      [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]] || die "rebind-entry-ip 仅适用于后端节点。"
+      validate_public_ipv4 "$new_ip" || die "请指定有效的新入口公网 IPv4。"
+      [[ $new_ip != "$BACKEND_PUBLIC_IP" ]] || die "入口与后端不能使用相同 IPv4。"
+      old_ip=$ENTRY_PUBLIC_IP
+      if [[ -n $(read_ufw_status 2>/dev/null || true) ]]; then
+        ufw allow from "$new_ip" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop wg' >/dev/null || die "无法添加新入口 UFW 放行。"
+        if [[ -n $old_ip && $old_ip != "$new_ip" ]]; then
+          ufw --force delete allow from "$old_ip" to any port "$BACKEND_WG_PORT" proto udp comment 'telemt-dual-hop wg' >/dev/null 2>&1 || true
+        fi
+      fi
+      ENTRY_PUBLIC_IP=$new_ip
+      save_state
+      local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+      local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+      local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+      load_stealth_policy
+      if [[ -z ${STEALTH_LINK_HOST:-} ]]; then
+        write_telemt_config "$LOCAL_WG_IP" "$TDH_TELEMT_PORT" "$TDH_API_PORT" "$PORT_A"
+      fi
+      ok "已更新受信任入口 IP：${old_ip} -> ${new_ip}（无需重装后端，WireGuard 自动切换）。" ;;
+    *)
+      die "用法：a entry-migrate [export|import|rebind-entry-ip <NEW_IP>]" ;;
+  esac
+}
+
 write_haproxy_unit() {
+  local mem_high mem_max
+  read -r mem_high mem_max < <(calculate_service_memory_limits) || die "无法计算服务内存上限。"
   cat >/etc/systemd/system/telemt-dual-hop-haproxy.service <<EOF
 [Unit]
 Description=Telemt Dual-Hop dedicated HAProxy
@@ -4444,6 +6331,8 @@ UMask=0077
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=100
 LimitNOFILE=524288
+MemoryHigh=${mem_high}
+MemoryMax=${mem_max}
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -4600,7 +6489,7 @@ direct_watch() {
   python3 -I - "$TDH_DIRECT_UNIT" "$invocation" "$TDH_BIN" "$TDH_API_PORT" "$PORT_A" "/run/$TDH_WATCH" <<'PY'
 from contextlib import ExitStack
 from pathlib import Path
-import os, socket, subprocess, sys, time
+import os, re, socket, subprocess, sys, time
 
 unit, invocation, binary, api, public, directory = sys.argv[1:]
 history = Path(directory) / "attempts"
@@ -4618,6 +6507,40 @@ def current():
                                        text=True, timeout=3).splitlines()
         if len(rows) != 1 or rows[0].split()[3] != f"{address}:{port}" or f"pid={pid}," not in rows[0]:
             sys.exit(0)
+    return pid
+
+def traffic_bytes(pid, port):
+    try:
+        output = subprocess.check_output(
+            ["ss", "-Htinpe", "state", "established", f"sport = :{port}"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result = {}
+    key = None
+    owner = f"pid={pid},"
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            key = None
+            if owner in line:
+                cookie = re.search(r"\bsk:([0-9a-fA-F]{1,16})(?=\s|$)", line)
+                if cookie and int(cookie[1], 16):
+                    key = cookie[1].lower()
+        elif key is not None:
+            acked = re.search(r"\bbytes_acked:(\d{1,20})(?=\s|$)", line)
+            recvd = re.search(r"\bbytes_received:(\d{1,20})(?=\s|$)", line)
+            total = (int(acked[1]) if acked else 0) + (int(recvd[1]) if recvd else 0)
+            result[key] = total
+    return result
+
+def traffic_advanced(before, after):
+    for key, latest in after.items():
+        if key in before and latest > before[key]:
+            return True
+    if after and sum(after.values()) >= sum(before.values()) + 4096:
+        return True
+    return False
 
 def uptime():
     return int(time.clock_gettime(time.CLOCK_BOOTTIME))
@@ -4627,7 +6550,8 @@ attempts = [int(t) for t in history.read_text().split()] if history.exists() els
 attempts = [t for t in attempts if now - t < 3600]
 if len(attempts) >= 2 or any(now - t < 600 for t in attempts):
     sys.exit(0)
-current()
+pid = current()
+before_traffic = traffic_bytes(pid, public)
 with ExitStack() as stack:
     waiting = set()
     for port in (api, public):
@@ -4648,7 +6572,10 @@ with ExitStack() as stack:
                     pending.add((cols[1], cols[2]))
         if not waiting.issubset(pending):
             sys.exit(0)
-    current()
+    pid = current()
+    after_traffic = traffic_bytes(pid, public)
+    if traffic_advanced(before_traffic, after_traffic):
+        sys.exit(0)
     temp = history.with_suffix(".tmp")
     temp.write_text(" ".join(map(str, [*attempts, uptime()])))
     temp.replace(history)
@@ -4789,7 +6716,9 @@ PY
 
 boot_stock_once() {
   local release entry env
-  load_state && [[ $TDH_ROLE == direct && -f $TDH_BASE/stock-kernel ]] || die "没有单机原生内核记录。"
+  if ! load_state || [[ ( $TDH_ROLE != direct && $TDH_ROLE != entry ) || ! -f $TDH_BASE/stock-kernel ]]; then
+    die "没有原生内核记录。"
+  fi
   read -r release <"$TDH_BASE/stock-kernel"
   [[ $release == 6.12.*-amd64 && -s /boot/vmlinuz-$release && -s /boot/initrd.img-$release ]] || die "原生内核已变更，请核对 GRUB。"
   entry=$(grub_kernel_entry "$release") || die "未找到唯一的原生内核启动项。"
@@ -4801,14 +6730,20 @@ boot_stock_once() {
   ok "下次开机将启动原生内核 $release 一次。"
 }
 
-confirm_direct_kernel() {
-  load_state && [[ $TDH_ROLE == direct && $(uname -r) == "$TDH_BBR_KERNEL" ]] || return 1
+confirm_bbr_kernel() {
+  load_state && [[ ( $TDH_ROLE == direct || $TDH_ROLE == entry ) && $(uname -r) == "$TDH_BBR_KERNEL" ]] || return 1
   local release entry
   read -r release <"$TDH_BASE/stock-kernel"
   entry=$(grub_kernel_entry "$release") || return 1
   [[ $(cat "$TDH_BBR_GUARD") == "GRUB_DEFAULT='$entry'" ]] || return 1
   [[ $(bbr_socket_version) == 3 ]] && tuning_is_active || return 1
-  diagnose --wait-direct >/dev/null || return 1
+  if [[ $TDH_ROLE == direct ]]; then
+    diagnose --wait-direct >/dev/null || return 1
+  else
+    systemctl is-active --quiet wg-quick@tdh1.service wg-quick@tdh2.service telemt-dual-hop-haproxy.service || return 1
+    wait_haproxy_backends || return 1
+    tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" || return 1
+  fi
   # Only a verified boot can release the temporary stock default.
   mv -T "$TDH_BBR_GUARD" "$TDH_BBR_GUARD.confirming"
   if ! update-grub || ! awk -v kernel="/vmlinuz-$TDH_BBR_KERNEL" '
@@ -4824,14 +6759,23 @@ confirm_direct_kernel() {
   systemctl daemon-reload
 }
 
-prepare_direct_kernel() (
-  local release boot_entry test_entry env tmp source secure_boot downloaded=0
+confirm_direct_kernel() {
+  confirm_bbr_kernel "$@"
+}
+
+prepare_bbr_kernel() (
+  local release boot_entry test_entry env tmp source secure_boot downloaded=0 dep_unit="$TDH_DIRECT_UNIT"
+  case ${TDH_ROLE:-direct} in
+    direct) dep_unit=$TDH_DIRECT_UNIT ;;
+    entry) dep_unit=telemt-dual-hop-haproxy.service ;;
+    *) warn "WireGuard 后端使用 UDP 外层传输，保留原生 Debian 13 内核以维持最佳稳定性。"; return 1 ;;
+  esac
   release=$(uname -r)
   if [[ $(bbr_socket_version 2>/dev/null) == 3 ]]; then ok "新连接已使用 BBRv3。"; return 0; fi
   if [[ $release != 6.12.*-amd64 || ! -s /boot/vmlinuz-$release || ! -s /boot/initrd.img-$release ||
         ! -f /boot/grub/grub.cfg || ! -x $TDH_MANAGER ||
         -e /boot/vmlinuz-$TDH_BBR_KERNEL || -d /var/lib/dkms && -n $(ls -A /var/lib/dkms 2>/dev/null) ]]; then
-    warn "当前内核、引导或驱动环境不符合单机换核条件，继续使用当前内核。"
+    warn "当前内核、引导或驱动环境不符合换核条件，继续使用当前内核。"
     return 0
   fi
   case $(systemd-detect-virt --vm) in kvm|qemu) ;; *) warn "仅在 KVM/QEMU 上准备 BBRv3，继续使用当前内核。"; return 0 ;; esac
@@ -4881,11 +6825,11 @@ prepare_direct_kernel() (
   test_entry=$(grub_kernel_entry "$TDH_BBR_KERNEL") || return 1
   cat >"/etc/systemd/system/$TDH_BBR_UNIT" <<EOF || return 1
 [Unit]
-Description=Confirm Telemt standalone BBRv3 trial boot
+Description=Confirm Telemt BBRv3 trial boot
 ConditionKernelVersion=$TDH_BBR_KERNEL
 ConditionPathExists=$TDH_BBR_GUARD
-After=$TDH_DIRECT_UNIT
-Wants=$TDH_DIRECT_UNIT
+After=$dep_unit
+Wants=$dep_unit
 
 [Service]
 Type=oneshot
@@ -4902,6 +6846,10 @@ EOF
   grub-editenv list | grep -Fxq "next_entry=$test_entry" || return 1
   ok "已安排下次开机试用 BBRv3。通过诊断后设为默认。重启后运行 a bbr-status 核实。"
 )
+
+prepare_direct_kernel() {
+  prepare_bbr_kernel "$@"
+}
 
 install_direct() {
   local public_ip="" stock_kernel=0
@@ -4973,6 +6921,13 @@ finish_direct_install() {
     apply_tuning
   else
     warn "当前内核未提供 BBR/fq，单机服务使用现有 TCP 设置。"
+  fi
+  ensure_low_ram_swap
+  configure_journald_limit
+  local clock_rc=0
+  check_clock_sync || clock_rc=$?
+  if (( clock_rc == 1 )); then
+    warn "检测到系统时钟未与 NTP 同步；FakeTLS 时间窗为 ±120 秒，请尽快启用 chrony 或 systemd-timesyncd。"
   fi
   systemctl daemon-reload
   systemctl --quiet enable --now "$TDH_DIRECT_UNIT"
@@ -5091,6 +7046,14 @@ finish_backend_install() {
   write_health_agent "$LOCAL_WG_IP" "$WG_INTERFACE"
   open_firewall_backend
   apply_tuning
+  apply_wg_nic_offload
+  ensure_low_ram_swap
+  configure_journald_limit
+  local clock_rc=0
+  check_clock_sync || clock_rc=$?
+  if (( clock_rc == 1 )); then
+    warn "检测到系统时钟未与 NTP 同步；FakeTLS 时间窗为 ±120 秒，请尽快启用 chrony 或 systemd-timesyncd。"
+  fi
   systemctl daemon-reload
   systemctl --quiet enable --now "wg-quick@${WG_INTERFACE}.service"
   systemctl --quiet enable --now telemt-dual-hop-telemt.service
@@ -5325,6 +7288,14 @@ complete_entry() {
   open_firewall_entry
   save_state
   apply_tuning
+  apply_wg_nic_offload
+  ensure_low_ram_swap
+  configure_journald_limit
+  local clock_rc=0
+  check_clock_sync || clock_rc=$?
+  if (( clock_rc == 1 )); then
+    warn "检测到系统时钟未与 NTP 同步；FakeTLS 时间窗为 ±120 秒，请尽快启用 chrony 或 systemd-timesyncd。"
+  fi
   save_state
   systemctl daemon-reload
   systemctl enable --now telemt-dual-hop-haproxy.service
@@ -5339,16 +7310,47 @@ complete_entry() {
 }
 
 show_links() {
+  local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
+  local STEALTH_DECOY_MODE STEALTH_DECOY_HOST STEALTH_DECOY_PORT
+  local STEALTH_UNKNOWN_SNI_ACTION STEALTH_NON_TLS_FALLBACK STEALTH_TLS_TICKETS STEALTH_TIMING_NORM
+  local domain_a link_host domain_hex custom_link
   load_state || die "尚未安装。"
+  load_stealth_policy
   if [[ $TDH_ROLE == direct ]]; then
     require_current_state
     [[ -n $LINK_A ]] || die "单机链接尚未生成。"
+    if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_LINK_HOST || -n $STEALTH_DOMAIN_A ]]; then
+      domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+      link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+      domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
+      custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
+      title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
+      printf '%s\n' "$custom_link"
+      if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
+        title "备用直连 IP 链接（TCP $PORT_A）"
+        printf '%s\n' "$LINK_A"
+      fi
+      return
+    fi
     title "单机直连（TCP $PORT_A）"
     printf '%s\n' "$LINK_A"
     return
   fi
   [[ $TDH_ROLE == entry ]] || die "连接链接只在入口显示。"
   [[ $INSTALL_PHASE == ready && -n $LINK_A && -n $LINK_B ]] || die "入口尚未启用，请先完成配对和安装。"
+  if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_LINK_HOST || -n $STEALTH_DOMAIN_A ]]; then
+    domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+    link_host=${STEALTH_LINK_HOST:-$ENTRY_PUBLIC_IP}
+    domain_hex=$(printf '%s' "$domain_a" | od -An -tx1 | tr -d ' \n')
+    custom_link="https://t.me/proxy?server=${link_host}&port=${PORT_A}&secret=ee${SECRET_A}${domain_hex}"
+    title "社区固定单链接（Cloudflare 仅 DNS 灰云，TTL 60s）"
+    printf '%s\n' "$custom_link"
+    if [[ $link_host != "$ENTRY_PUBLIC_IP" ]]; then
+      title "备用入口 IP 链接 A（${TDH_DOMAIN_A}）"
+      printf '%s\n' "$LINK_A"
+    fi
+    return
+  fi
   if state_is_current; then
     title "线路 A（${TDH_DOMAIN_A}，入口 $PORT_A，主 VPS1 / 备 VPS2）"
   else
@@ -5528,14 +7530,19 @@ diagnose() {
     if health_agent_is_up "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ok "Telemt API 就绪且 DC 多数可达（非协议级保证）"; else warn "Telemt API 或 DC 多数连通性异常"; ((failures+=1)); fi
     wait_backend_links 5 once || :
     config="${TDH_CONFIG_DIR}/telemt.toml"
+    local expected_upstream='^use_middle_proxy = false$' upstream_label="Direct-DC"
+    if [[ $(load_upstream_mode 2>/dev/null || echo direct) == me ]]; then
+      expected_upstream='^use_middle_proxy = true$'
+      upstream_label="Middle-End"
+    fi
     if validate_connection_limit "${BACKEND_MAX_CONNECTIONS:-}" && \
        validate_direct_buffer_budget "${BACKEND_BUFFER_BUDGET_BYTES:-}" && \
        grep -q "^max_connections = ${BACKEND_MAX_CONNECTIONS}$" "$config" && \
        grep -q "^direct_relay_buffer_budget_max_bytes = ${BACKEND_BUFFER_BUDGET_BYTES}$" "$config" && \
-       grep -q '^use_middle_proxy = false$' "$config" && \
+       grep -q "$expected_upstream" "$config" && \
        grep -Fq "tls_domains = [\"${TDH_DOMAIN_B}\"]" "$config" && \
        grep -q '^type = "direct"$' "$config"; then
-      ok "单实例双 SNI / Direct-DC / 连接 ${BACKEND_MAX_CONNECTIONS} / 缓冲 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB"
+      ok "单实例双 SNI / ${upstream_label} / 连接 ${BACKEND_MAX_CONNECTIONS} / 缓冲 $(( BACKEND_BUFFER_BUDGET_BYTES / 1024 / 1024 )) MiB"
     else
       warn "Telemt 架构或容量配置不一致"; ((failures+=1))
     fi
@@ -5545,6 +7552,12 @@ diagnose() {
     if tcp_port_is_bound_only_to "$LOCAL_WG_IP" "$TDH_AGENT_PORT"; then ok "健康代理只监听 WireGuard 地址"; else warn "健康代理监听范围异常"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 127.0.0.1 "$TDH_API_PORT"; then ok "Telemt API 只监听回环地址"; else warn "Telemt API 监听范围异常"; ((failures+=1)); fi
   fi
+  local clock_rc=0
+  check_clock_sync || clock_rc=$?
+  case $clock_rc in
+    0) ok "系统时钟已与 NTP 同步" ;;
+    1) warn "系统时钟未同步或偏移超过 30 秒，FakeTLS 握手可能失败"; ((failures+=1)) ;;
+  esac
   if (( failures == 0 )); then ok "全部本机检查通过。"; else die "发现 $failures 项异常。"; fi
 }
 
@@ -5637,6 +7650,50 @@ def summary(report):
         print(f'  全机 TCP 监听丢包 {drops} 次')
     if stats.get('TcpExt.TCPMemoryPressures') or stats.get('Vm.oom_kill'):
         print('  检测到内存压力，请先检查可用内存。')
+    if hints := attribute_bottlenecks(report):
+        print('\n  瓶颈归因与建议')
+        for hint in hints:
+            print(f'  - {hint}')
+
+
+def attribute_bottlenecks(report):
+    hints = []
+    role = report.get('role', '')
+    cpu = report.get('cpu') or {}
+    steal = cpu.get('steal_percent') or 0
+    busy = cpu.get('busy_percent') or 0
+    hottest = report.get('hottest_cpu_percent') or 0
+    stats = report.get('system_counters_delta') or {}
+    speeds = report.get('tcp_MBps') or {}
+    tcp = report.get('tcp') or {}
+    health = report.get('host_health') or {}
+    if steal >= 5:
+        hints.append(f'宿主机 CPU 争抢偏高（Steal {steal:.1f}%），非脚本参数问题；如持续建议工单或迁移母鸡。')
+    if busy >= 85 or hottest >= 85:
+        if role == 'entry':
+            hints.append('入口单核 CPU 偏高，可运行 a splice on 启用 HAProxy 零拷贝并检查 a wg-offload。')
+        else:
+            hints.append('节点单核 CPU 偏高；1h1g 入口可在晚高峰启用 a route spillover 将部分连接分流至备用后端。')
+    out, retries = stats.get('Tcp.OutSegs') or 0, stats.get('Tcp.RetransSegs') or 0
+    access_retrans = max(
+        (speeds.get(k) or {}).get('retrans') or 0
+        for k in ('user-entry', 'user-direct')
+    )
+    if access_retrans >= 5 or (out >= 100 and retries / out >= 0.02):
+        hints.append('接入段 TCP 重传偏高（晚高峰丢包特征）；建议在入口/单机启用 BBRv3（a bbr-enable），若有大包卡顿可试用 a pmtu on。')
+    backlog = sum((group or {}).get('send_q_bytes') or 0 for group in tcp.values())
+    if backlog >= 4 * 1024 * 1024:
+        hints.append('发送队列积压偏高；单链接中转建议启用 a route spillover 让低延迟主后端优先承载并在高载时自动溢流。')
+    ct_pct = health.get('conntrack_pct')
+    mem_avail = health.get('mem_avail_mb')
+    if ((ct_pct is not None and ct_pct >= 80)
+            or stats.get('TcpExt.TCPMemoryPressures')
+            or stats.get('Vm.oom_kill')
+            or (mem_avail is not None and mem_avail < 128)):
+        hints.append('连接跟踪或内存逼近上限；建议运行 a swap-setup 确认虚拟内存缓冲并检查 a status 连接占用。')
+    if health.get('aes_ni') is False:
+        hints.append('CPU 未检测到 AES-NI 硬件加速指令，高并发吞吐上限可能低于支持 AES-NI 的宿主机。')
+    return hints[:4]
 
 
 if __name__ == '__main__':
@@ -5653,7 +7710,7 @@ speed_report() {
 }
 
 speed_panel() {
-  if [[ $TDH_ROLE == direct ]]; then panel_bbr_status; fi
+  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then panel_bbr_status; fi
   printf '\n'
   printf '正在采样，请稍候…\n'
   speed_report
@@ -5867,7 +7924,7 @@ def interfaces(details=False, only=None):
         if details:
             features = command("ethtool", "-k", name)
             row["offload"] = {k: v == "on" for k, v in re.findall(
-                r"^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|tx-udp-segmentation): (on|off)", features, re.M)} or None
+                r"^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|tx-udp-segmentation|rx-udp-gro-forwarding): (on|off)", features, re.M)} or None
         result[alias] = row
     return result
 
@@ -6074,12 +8131,26 @@ for row in i1.values():
             delta = row[field + "_delta"]
             if delta is not None:
                 rates[field] = round(delta / period / 1e6, 3)
+def host_health():
+    cpuinfo = read("/proc/cpuinfo")
+    aes_ni = bool(re.search(r"(?m)^(?:flags|Features)\s*:.*\baes\b", cpuinfo)) if cpuinfo else None
+    ct_count = integer(read("/proc/sys/net/netfilter/nf_conntrack_count").strip())
+    ct_max = integer(read("/proc/sys/net/netfilter/nf_conntrack_max").strip())
+    ct_pct = round(100 * ct_count / ct_max, 1) if (ct_count is not None and ct_max) else None
+    pmtu = integer(read("/proc/sys/net/ipv4/tcp_mtu_probing").strip())
+    cc_raw = read("/proc/sys/net/ipv4/tcp_congestion_control").strip()
+    cc = cc_raw if re.fullmatch(r"[a-z0-9_]+", cc_raw) else None
+    mem = numeric_fields(read("/proc/meminfo"), {"MemAvailable"})
+    mem_avail = mem["MemAvailable"] // 1024 if "MemAvailable" in mem else None
+    return {"aes_ni": aes_ni, "conntrack_pct": ct_pct, "pmtu_probing": pmtu, "tcp_cc": cc, "mem_avail_mb": mem_avail}
+
 cpu_load = {name: cpu_usage(c0.get(name, values), values) for name, values in c1.items()}
+health = host_health()
 if brief:
     peak_core = max((stats["busy_percent"] for name,stats in cpu_load.items()
                      if name!="cpu" and stats["busy_percent"] is not None),default=None)
     print(json.dumps(dict(role=role, egress_MBps=rates, tcp=links, cpu=cpu_load.get('cpu',{}),
-                          hottest_cpu_percent=peak_core,
+                          hottest_cpu_percent=peak_core, host_health=health,
                           tcp_MBps=socket_rates(tcp0,tcp1,socket_elapsed),
                           system_counters_delta=counter_deltas(n0,n1))))
     sys.exit(0)
@@ -6116,7 +8187,8 @@ report = {"说明": "只读本机采样；null 表示不可用。TCP RTT 为当�
           "cpu": cpu_load, "services": p1, "interfaces": i1, "tcp": sockets(), "wireguard": wg,
           "system_counters_delta": counter_deltas(n0, n1), "pressure_stall_usec_delta": counter_deltas(pressure0, pressure1),
           "vm_counters_total": {k: v for k, v in n1.items() if k.startswith("Vm.")},
-          "sysctl": sysctls, "haproxy": haproxy(), "telemt": stats, "direct_buffer_pressure": None}
+          "sysctl": sysctls, "haproxy": haproxy(), "telemt": stats, "direct_buffer_pressure": None,
+          "host_health": health}
 print(json.dumps(report, ensure_ascii=False, indent=2))
 PY
 }
@@ -6220,8 +8292,9 @@ retain_services() {
     *) die "请先完成正在进行的安装或恢复。" ;;
   esac
   if [[ -e $archive || -L $archive ]]; then
-    trusted_local_directory "$archive" && [[ $(stat -c '%a' -- "$archive") == 700 ]] ||
+    if ! trusted_local_directory "$archive" || [[ $(stat -c '%a' -- "$archive") != 700 ]]; then
       die "保留目录权限或类型异常。"
+    fi
   fi
   # Check the complete file set before changing the phase, moving any file or
   # starting a service. A valid split set can be left by an interrupted move.
@@ -6329,7 +8402,30 @@ uninstall_all() {
     rm -f "$TDH_BIN"
     remove_telemt_account
   fi
-  rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/modules-load.d/90-telemt-dual-hop.conf
+  rm -f /etc/sysctl.d/90-telemt-dual-hop.conf /etc/sysctl.d/91-telemt-dual-hop-pmtu.conf /etc/modules-load.d/90-telemt-dual-hop.conf
+  if [[ -f /etc/systemd/journald.conf.d/90-telemt-dual-hop.conf && ! -L /etc/systemd/journald.conf.d/90-telemt-dual-hop.conf ]] && \
+     grep -Fqx '# Managed by Telemt Dual-Hop' /etc/systemd/journald.conf.d/90-telemt-dual-hop.conf 2>/dev/null; then
+    rm -f -- /etc/systemd/journald.conf.d/90-telemt-dual-hop.conf
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+  fi
+  if [[ -f ${TDH_BASE}/swapfile.managed && -f /swapfile && ! -L /swapfile ]]; then
+    swapoff /swapfile >/dev/null 2>&1 || true
+    if [[ -f /etc/fstab ]]; then
+      local fstab_tmp
+      fstab_tmp=$(mktemp /etc/fstab.XXXXXX)
+      grep -Fvx '/swapfile none swap sw 0 0 # telemt-dual-hop' /etc/fstab >"$fstab_tmp" || true
+      chmod 0644 "$fstab_tmp"
+      mv -fT -- "$fstab_tmp" /etc/fstab
+    fi
+    rm -f -- /swapfile
+  fi
+  if [[ -f ${TDH_BASE}/decoy.managed ]]; then
+    rm -f -- /etc/nginx/sites-enabled/telemt-decoy.conf /etc/nginx/sites-available/telemt-decoy.conf
+    safe_remove_tree /var/www/telemt-decoy
+    if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+      systemctl reload nginx >/dev/null 2>&1 || true
+    fi
+  fi
   restore_tuning
   safe_remove_tree "$TDH_BASE"
   remove_shortcut
@@ -6379,6 +8475,8 @@ import warnings
 BASE = Path('/var/lib/telemt-monitor')
 CFG = BASE / 'settings.json'
 DB = BASE / 'statistics.json'
+STATE_FILE = Path('/etc/telemt-dual-hop/state.env')
+CONNTRACK_DIR = Path('/proc/sys/net/netfilter')
 UNITS = Path('/etc/systemd/system')
 PAM = Path('/etc/pam.d/sshd')
 HOOK = Path('/usr/local/sbin/telemt-monitor-login')
@@ -6797,6 +8895,53 @@ def listener_health(port):
     return ''
 
 
+def direct_capacity_health():
+    try:
+        if not STATE_FILE.is_file() or STATE_FILE.is_symlink():
+            return ''
+        checked(STATE_FILE)
+        match = re.search(r'^BACKEND_MAX_CONNECTIONS=([0-9]+)$', STATE_FILE.read_text(), re.M)
+        if not match:
+            return ''
+        limit = int(match[1])
+        if limit <= 0:
+            return ''
+        used = len(run('ss', '-H', '-nt', 'state', 'established', 'sport = :443').splitlines())
+        if used * 10 >= limit * 9:
+            level = '单机连接已满，新连接可能超时' if used >= limit else '单机连接已使用至少 90%'
+            return f'{level}\n单机 {used}/{limit}'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def host_resource_health():
+    try:
+        ct_count_file = CONNTRACK_DIR / 'nf_conntrack_count'
+        ct_max_file = CONNTRACK_DIR / 'nf_conntrack_max'
+        if ct_count_file.is_file() and ct_max_file.is_file():
+            ct_count = int(ct_count_file.read_text().strip())
+            ct_max = int(ct_max_file.read_text().strip())
+            if ct_max > 0 and ct_count * 100 >= ct_max * 85:
+                return '连接跟踪表接近上限，可能出现丢包或断连'
+    except (OSError, ValueError):
+        pass
+    try:
+        usage = shutil.disk_usage('/')
+        if usage.total > 0 and usage.used * 100 >= usage.total * 92:
+            return '系统盘可用空间不足，请及时清理'
+    except OSError:
+        pass
+    try:
+        ntp = subprocess.run(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, text=True)
+        if ntp.returncode == 0 and ntp.stdout.strip() == 'no':
+            return '系统时钟未同步（NTP），FakeTLS 握手可能失效'
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
 def health(role):
     if role == 'entry':
         if not active('telemt-dual-hop-haproxy.service'):
@@ -6815,7 +8960,9 @@ def health(role):
                 sock.settimeout(remaining)
                 block = sock.recv(8192)
                 if not block:
-                    return entry_health(data.decode().lstrip('# ').splitlines()) or listener_health(443)
+                    return (entry_health(data.decode().lstrip('# ').splitlines())
+                            or listener_health(443)
+                            or host_resource_health())
                 data.extend(block)
             return '入口状态未核实'
     unit = 'telemt-dual-hop-direct' if role=='direct' else 'telemt-dual-hop-telemt'
@@ -6823,7 +8970,9 @@ def health(role):
         return '代理服务未运行'
     if role != 'direct' and not active('telemt-dual-hop-health-agent.service'):
         return '后端健康检查未运行'
-    return listener_health(443 if role == 'direct' else 24431)
+    if role == 'direct':
+        return listener_health(443) or direct_capacity_health() or host_resource_health()
+    return listener_health(24431) or host_resource_health()
 
 
 def observe(cfg, db, verdict, now):
@@ -6866,6 +9015,7 @@ def tick(cfg, db):
     except Exception:
         result = '服务状态未核实'
     observe(cfg,db,result,now)
+    login_paths = []
     for path in sorted(BASE.glob('login.*'))[:8]:
         if cfg.get('login'):
             try:
@@ -6880,13 +9030,14 @@ def tick(cfg, db):
                 pass
             else:
                 enqueue(db,path.name,f"{cfg['name']} · SSH 登录\n用户  {user}\n来源 IP  {host}\n时间  {when}")
-        save(DB,db)
-        path.unlink(missing_ok=True)
+        login_paths.append(path)
     queue = db.get('pending',{})
     for key in list(queue):
         if re.fullmatch(r'limit\d{4}-\d{2}',key) or (key.startswith('login.') and not cfg.get('login')):
             del queue[key]
     save(DB,db)
+    for path in login_paths:
+        path.unlink(missing_ok=True)
     ready = [key for key, job in queue.items() if job['retry'] <= now]
     # A delayed report must not hold up an alert or a recovery message.
     ready.sort(key=lambda key: (not key.startswith('state'), not key.startswith('login.')))
@@ -7751,8 +9902,14 @@ main() {
     entry) init_entry ;;
     direct) install_direct "${@:2}" ;;
     bbr-status) show_bbr_status ;;
+    bbr-enable)
+      load_state || die "尚未安装。"
+      require_current_state
+      [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]] || die "BBRv3 试启动仅适用于入口或单机直连；后端保留原生内核。"
+      [[ $(uname -m) == x86_64 ]] || die "BBRv3 试启动目前仅支持 x86_64。"
+      prepare_bbr_kernel ;;
     bbr-stock-once) boot_stock_once ;;
-    --confirm-bbr) confirm_direct_kernel ;;
+    --confirm-bbr) confirm_bbr_kernel ;;
     backend1) install_backend backend1 ;;
     backend2) install_backend backend2 ;;
     register) register_response ;;
@@ -7790,6 +9947,20 @@ main() {
       (( $# == 2 )) || die "用法：a $1 --maintenance"
       if [[ $1 == connect-refresh ]]; then manage_core refresh-connect "$2"; else manage_core rollback-connect "$2"; fi ;;
     recover) recover_backend "${@:2}" ;;
+    swap-setup) ensure_low_ram_swap ;;
+    pmtu) manage_pmtu "${@:2}" ;;
+    route) manage_entry_route "${@:2}" ;;
+    splice) manage_entry_splice "${@:2}" ;;
+    wg-offload)
+      load_state || die "尚未安装。"
+      require_current_state
+      apply_wg_nic_offload
+      ok "已检查并按支持情况启用 rx-udp-gro-forwarding。" ;;
+    upstream) manage_upstream "${@:2}" ;;
+    stealth) manage_stealth "${@:2}" ;;
+    decoy) manage_decoy "${@:2}" ;;
+    stealth-check) run_stealth_check "${@:2}" ;;
+    entry-migrate) manage_entry_migrate "${@:2}" ;;
     watchdog)
       (( $# == 2 )) || die "用法：a watchdog on|off"
       if ! load_state || [[ $TDH_ROLE != direct ]]; then die "仅适用于单机直连。"; fi
