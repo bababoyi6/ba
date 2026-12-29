@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.5.5"
+readonly TDH_VERSION="2.5.6"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -6103,7 +6103,7 @@ manage_entry_splice() {
 
 manage_stealth() {
   local action=${1:-status} domain="" domain_b="" link_host="" decoy_mode=remote decoy_host=127.0.0.1 decoy_port=8443
-  local unknown_sni=auto maint=0 non_tls=1 tickets=2 timing=1 maxconn dns dns2 decoy_addr=""
+  local unknown_sni=auto maint=0 non_tls=1 tickets=0 timing=1 maxconn dns dns2 decoy_addr=""
   local -a ns_lines=()
   local POLICY_ROUTE_MODE POLICY_SPILLOVER_PCT POLICY_WEIGHT_B1 POLICY_WEIGHT_B2 POLICY_SPLICE_AUTO
   local STEALTH_ACTIVE STEALTH_DOMAIN_A STEALTH_DOMAIN_B STEALTH_LINK_HOST
@@ -7097,7 +7097,7 @@ install_direct() {
     local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
     local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
     local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
-    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=1
     save_stealth_policy
     busy_begin
   fi
@@ -7254,7 +7254,7 @@ install_backend() {
     local STEALTH_DECOY_PORT="${fields[21]:-8443}"
     local STEALTH_DECOY_HOST="$ENTRY_WG_IP"
     local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=1
-    local STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    local STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=1
     if [[ $STEALTH_DECOY_MODE != local_nginx ]]; then STEALTH_DECOY_HOST=127.0.0.1; fi
     info "已从加入码自动同步伪装域名：${STEALTH_DOMAIN_A}（源站模式：${STEALTH_DECOY_MODE}）"
     save_stealth_policy
@@ -7432,7 +7432,7 @@ init_entry() {
     local STEALTH_ACTIVE=1 STEALTH_DOMAIN_A=$opt_domain STEALTH_DOMAIN_B=$opt_domain
     local STEALTH_LINK_HOST=$opt_domain STEALTH_DECOY_MODE=local_nginx STEALTH_DECOY_HOST=127.0.0.1
     local STEALTH_DECOY_PORT=$opt_decoy_port STEALTH_UNKNOWN_SNI_ACTION=auto
-    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=2 STEALTH_TIMING_NORM=1
+    local STEALTH_NON_TLS_FALLBACK=1 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=1
     save_stealth_policy
     busy_begin
   fi
