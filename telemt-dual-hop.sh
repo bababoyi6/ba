@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.4.0"
+readonly TDH_VERSION="2.4.1"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -69,8 +69,8 @@ readonly TDH_WATCH="telemt-dual-hop-direct-watch"
 readonly TDH_BBR_KERNEL="6.18.67-x64v1-xanmod1"
 readonly TDH_BBR_DEB="linux-image-${TDH_BBR_KERNEL}_${TDH_BBR_KERNEL}-0~20261206.g3eb5ab7_amd64.deb"
 readonly TDH_BBR_SHA256="972093d0c6f3149adbbed500dc052e59d624acb114c1fcd7296b4e9f235fcbc7"
-readonly TDH_BBR_GUARD=/etc/default/grub.d/99-telemt-kernel.cfg
-readonly TDH_BBR_UNIT=telemt-dual-hop-kernel.service
+readonly TDH_BBR_GUARD="${TDH_BBR_GUARD:-/etc/default/grub.d/99-telemt-kernel.cfg}"
+readonly TDH_BBR_UNIT="${TDH_BBR_UNIT:-telemt-dual-hop-kernel.service}"
 
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
   readonly C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
@@ -9854,21 +9854,44 @@ fetch_reinstaller() {
     bash -n reinstall.sh
 }
 
+generate_strong_reinstall_password() {
+  local pw attempt=0
+  while (( attempt < 64 )); do
+    attempt=$((attempt + 1))
+    pw=$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9@#%+=_-' | cut -c1-16)
+    if [[ ${#pw} -eq 16 && $pw =~ [A-Z] && $pw =~ [a-z] && $pw =~ [0-9] && $pw =~ [@#%+=_-] ]]; then
+      printf '%s' "$pw"
+      return 0
+    fi
+  done
+  return 1
+}
+
 prepare_reinstallation() (
-  local dir boot
-  if [[ -e $TDH_BBR_GUARD || -e /etc/systemd/system/$TDH_BBR_UNIT ]]; then
-    die "有待完成的内核试启动，请先处理后再重装。"
+  local dir reinstall_pass unit_file reinstall_root
+  unit_file="${TDH_SYSTEMD_DIR:-/etc/systemd/system}/$TDH_BBR_UNIT"
+  reinstall_root="${TDH_REINSTALL_ROOT:-/root}"
+  if [[ -e $TDH_BBR_GUARD || -L $TDH_BBR_GUARD ||
+        -e $TDH_BBR_GUARD.confirming || -L $TDH_BBR_GUARD.confirming ||
+        -e $unit_file || -L $unit_file ]]; then
+    info "检测到待完成的内核试启动，正在自动清理以免阻塞重装…"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl disable "$TDH_BBR_UNIT" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$TDH_BBR_GUARD" "$TDH_BBR_GUARD.confirming" "$unit_file"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
   fi
-  if command -v grub-editenv >/dev/null; then
-    boot=$(grub-editenv list) || die "无法核实下次启动项。"
-    if grep -Eq '^next_entry=.' <<<"$boot"; then die "已有下次启动安排，已取消。"; fi
+  if command -v grub-editenv >/dev/null 2>&1; then
+    grub-editenv - unset next_entry >/dev/null 2>&1 || true
   fi
-  trusted_local_directory /root || die "请先检查 /root 的权限。"
+  trusted_local_directory "$reinstall_root" || die "请先检查 ${reinstall_root} 的权限。"
   if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     apt_get_with_lock_wait update -qq
     apt_get_with_lock_wait install -y --no-install-recommends ca-certificates curl
   fi
-  dir=$(mktemp -d /root/telemt-reinstall.XXXXXXXX) || die "无法建立私有工作目录。"
+  dir=$(mktemp -d "$reinstall_root/telemt-reinstall.XXXXXXXX") || die "无法建立私有工作目录。"
   cd "$dir" || exit 1
   info "正在下载并校验重装工具…"
   if ! fetch_reinstaller; then
@@ -9876,12 +9899,17 @@ prepare_reinstallation() (
     rmdir -- "$dir" || :
     die "下载或校验失败，未运行重装工具。"
   fi
+  reinstall_pass=$(generate_strong_reinstall_password) || {
+    rm -f -- reinstall.sh
+    rmdir -- "$dir" || :
+    die "无法生成随机强密码，未运行重装工具。"
+  }
   warn "重启前取消重装可用：bash $dir/reinstall.sh reset"
-  if ! bash ./reinstall.sh debian 13 </dev/tty; then
+  if ! bash ./reinstall.sh debian 13 --username root --password "$reinstall_pass" </dev/tty; then
     warn "准备未完成。请勿重启，先核对启动项。取消命令：bash $dir/reinstall.sh reset"
     exit 1
   fi
-  ok "工具已返回成功。核对登录信息与备份后，手动重启才会开始重装。"
+  ok "工具已返回成功。请先复制上方显示的 Username: root 与 Password，再手动执行 reboot 开始重装。"
   printf '重启前取消：bash %s/reinstall.sh reset\n' "$dir"
 )
 
@@ -9892,6 +9920,7 @@ reinstall_panel() {
   printf '  本机        %s\n\n' "${machine:-未知}"
   warn "重装会清空系统盘所有分区和密钥，请先备份。"
   printf '  使用 bin456789/reinstall，手动重启后生效。请勿分享登录信息。\n'
+  printf '  自动清理待完成的内核试启动与启动项，默认生成 root + 16 位随机强密码（无需再按回车）。\n'
   confirm_yn '确认重装？' n || { info "已取消，未执行重装。"; return 0; }
   panel_relock_if_interactive
   prepare_reinstallation
