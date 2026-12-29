@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.4.1"
+readonly TDH_VERSION="2.5.0"
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -5460,6 +5460,23 @@ EOF
   systemctl restart systemd-journald >/dev/null 2>&1 || true
 }
 
+ensure_pmtu_probing() {
+  local file=/etc/sysctl.d/91-telemt-dual-hop-pmtu.conf
+  [[ -w /proc/sys/net/ipv4/tcp_mtu_probing ]] || return 0
+  if [[ -f $file && $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo 0) == 1 ]]; then
+    return 0
+  fi
+  cat >"$file" <<'EOF' || { warn "未能写入 PMTU 探测配置，已跳过。"; return 0; }
+# Managed by Telemt Dual-Hop (on-demand PMTU blackhole recovery)
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+EOF
+  chmod 0644 "$file" || true
+  if ! sysctl -p "$file" >/dev/null 2>&1; then
+    warn "PMTU 探测应用失败，已跳过。"
+  fi
+}
+
 manage_pmtu() {
   local action=${1:-status} file=/etc/sysctl.d/91-telemt-dual-hop-pmtu.conf current persisted="未持久化" desc
   case $action in
@@ -6942,6 +6959,7 @@ finish_direct_install() {
     warn "当前内核未提供 BBR/fq，单机服务使用现有 TCP 设置。"
   fi
   ensure_low_ram_swap
+  ensure_pmtu_probing
   configure_journald_limit
   local clock_rc=0
   check_clock_sync || clock_rc=$?
@@ -6961,7 +6979,7 @@ finish_direct_install() {
     info "执行本地伪装站与 6 向量防封锁自检……"
     if ! stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "$expected_domain" \
         --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT"; then
-      warn "部分探测向量存在提醒或异常，服务已启动，稍后可在面板「2. 域名伪装与防封锁中心」复查。"
+      warn "部分探测向量存在提醒或异常，服务已启动，稍后可在面板「5. 故障检查 / 重启服务」复查。"
     fi
   else
     verify_front_tls 127.0.0.1 "$PORT_A" "$expected_domain" || die "单机普通 TLS 回落验证失败。"
@@ -7089,6 +7107,7 @@ finish_backend_install() {
   apply_tuning
   apply_wg_nic_offload
   ensure_low_ram_swap
+  ensure_pmtu_probing
   configure_journald_limit
   local clock_rc=0
   check_clock_sync || clock_rc=$?
@@ -7156,7 +7175,7 @@ show_join_codes() {
 }
 
 init_entry() {
-  local opt_domain="" opt_acme=http01 opt_decoy_port=8443 opt_route="" opt_pct=70 opt_splice=""
+  local opt_domain="" opt_acme=http01 opt_decoy_port=8443 opt_route="" opt_pct=70 opt_splice="" opt_stock_kernel=0
   while (( $# )); do
     case $1 in
       --domain)
@@ -7180,7 +7199,10 @@ init_entry() {
       --splice)
         case ${2:-} in 0|1) opt_splice=$2 ;; *) die "--splice 仅支持 0 或 1。" ;; esac
         shift 2 ;;
-      *) die "用法：a entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1]" ;;
+      --stock-kernel)
+        opt_stock_kernel=1
+        shift ;;
+      *) die "用法：a entry [--domain FQDN] [--acme http01|cf-dns] [--decoy-port PORT] [--route spillover|failover] [--spillover-pct 30-95] [--splice 0|1] [--stock-kernel]" ;;
     esac
   done
   [[ ! -f $TDH_STATE ]] || die "本机已经初始化；请运行管理菜单。"
@@ -7224,6 +7246,9 @@ init_entry() {
   ENROLL_TOKEN_B2=$(rand_hex 32)
   B1_REGISTERED=0 B2_REGISTERED=0
   save_state
+  if (( opt_stock_kernel )); then
+    touch "${TDH_BASE}/no-auto-bbr"
+  fi
   if [[ -n $opt_route || -n $opt_splice ]]; then
     save_entry_policy "${opt_route:-failover}" "$opt_pct" 70 30 "${opt_splice:-0}"
   fi
@@ -7391,6 +7416,7 @@ complete_entry() {
   apply_tuning
   apply_wg_nic_offload
   ensure_low_ram_swap
+  ensure_pmtu_probing
   configure_journald_limit
   local clock_rc=0
   check_clock_sync || clock_rc=$?
@@ -7415,7 +7441,12 @@ complete_entry() {
     info "执行入口本地伪装站与 6 向量防封锁自检……"
     stealth_python stealth-check --host 127.0.0.1 --port "$PORT_A" --domain "${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}" \
       --decoy-host "$STEALTH_DECOY_HOST" --decoy-port "$STEALTH_DECOY_PORT" || \
-      warn "部分探测向量存在提醒，稍后可在面板「2. 域名伪装与防封锁中心」复查。"
+      warn "部分探测向量存在提醒，稍后可在面板「5. 故障检查 / 重启服务」复查。"
+  fi
+  if [[ ! -f ${TDH_BASE}/no-auto-bbr && $(uname -m) == x86_64 ]]; then
+    if ! prepare_bbr_kernel; then
+      warn "BBRv3 内核准备未完成，当前入口服务可用。稍后可用 a bbr-status 核实。"
+    fi
   fi
   show_links
 }
@@ -9736,8 +9767,8 @@ wizard_install_direct() {
   panel_header '单机直连 / 确认安装'
   printf '  公网端口    TCP 443    自动恢复    开启\n'
   printf '  伪装方案    %s\n' "$summary_stealth"
-  printf '  内存优化    低内存自动补 1 GiB Swap + 分级缓冲预算\n\n'
-  printf '  1. %s按推荐配置安装%s（兼容时安排 BBRv3 安全试启动）\n' "$C_GREEN" "$C_RESET"
+  printf '  自动优化    1 GiB Swap · PMTU · 兼容时自动安排 BBRv3\n\n'
+  printf '  1. %s开始安装（推荐）%s\n' "$C_GREEN" "$C_RESET"
   printf '  2. 保留当前内核安装\n\n'
   printf '  0. 返回\n'
   while read_panel_choice '请选择' 0; do
@@ -9753,7 +9784,7 @@ wizard_install_direct() {
 }
 
 wizard_install_entry() {
-  local PANEL_CHOICE detected_ip="" route_args=() summary_stealth='默认 apple.com'
+  local PANEL_CHOICE detected_ip="" summary_stealth='默认 apple.com'
   detected_ip=$(wizard_detect_ipv4 2>/dev/null || true)
   wizard_collect_stealth '中转入口' "$detected_ip" 1
   (( PANEL_EXIT_REQUESTED == 0 )) || return 0
@@ -9763,22 +9794,21 @@ wizard_install_entry() {
     summary_stealth="${WIZ_DOMAIN} + 本地 Nginx (${WIZ_ACME})"
     extra_args=(--domain "$WIZ_DOMAIN" --acme "$WIZ_ACME" --decoy-port "$WIZ_DECOY_PORT")
   fi
-  panel_header '中转入口 / 调度策略确认'
+  panel_header '中转入口 / 确认安装'
   printf '  伪装方案    %s\n' "$summary_stealth"
-  printf '  后端同步    生成的加入码将自动同步域名伪装配置\n\n'
-  printf '  1. %s智能溢流 spillover 70%% + 开启 splice%s（推荐：LA 主扛、NY 自动溢流、单一链接）\n' "$C_GREEN" "$C_RESET"
-  printf '  2. 传统主备 failover 模式\n\n'
+  printf '  后端同步    生成的加入码将自动同步域名伪装配置\n'
+  printf '  自动优化    spillover 70%% + splice · Swap · PMTU · UDP GRO · 兼容时 BBRv3\n\n'
+  printf '  1. %s开始安装（按推荐最优配置）%s\n\n' "$C_GREEN" "$C_RESET"
   printf '  0. 返回\n'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
-      1) route_args=(--route spillover --spillover-pct 70 --splice 1); break ;;
-      2) route_args=(--route failover --splice 0); break ;;
+      1) break ;;
       0|q|Q) return 0 ;;
       *) panel_invalid; continue ;;
     esac
   done
   (( PANEL_EXIT_REQUESTED == 0 )) || return 0
-  run_panel_action init_entry "${extra_args[@]}" "${route_args[@]}"
+  run_panel_action init_entry --route spillover --spillover-pct 70 --splice 1 "${extra_args[@]}"
 }
 
 panel_header() {
@@ -9939,7 +9969,7 @@ menu_fresh() {
     printf '  单机直连仅支持 x86_64\n'
   fi
   printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，社区单链接）\n\n' "$C_CYAN" "$C_RESET"
-  printf '  9. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
+  printf '  8. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
   local default=0
   if [[ $arch == x86_64 ]]; then default=1; fi
   while read_panel_choice '请选择' "$default"; do
@@ -9962,7 +9992,7 @@ menu_fresh() {
           esac
           return 0
         done ;;
-      9) run_panel_action reinstall_panel ;;
+      8) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
     esac
@@ -9992,11 +10022,10 @@ panel_entry_health() {
 }
 
 panel_summary() {
-  local unit role active monitor=未绑定 server='' host_brief decoy_desc="" domain_desc="" policy_desc=""
+  local unit role active monitor=未绑定 server='' host_brief decoy_desc="" domain_desc=""
   local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
   local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
   local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
-  local POLICY_ROUTE_MODE=failover POLICY_SPILLOVER_PCT=70 POLICY_WEIGHT_B1=70 POLICY_WEIGHT_B2=30 POLICY_SPLICE_AUTO=0
   case $TDH_ROLE in
     entry) unit=telemt-dual-hop-haproxy.service role=中转入口 ;;
     direct) unit=$TDH_DIRECT_UNIT role=单机直连 ;;
@@ -10011,9 +10040,6 @@ panel_summary() {
   fi
   if [[ -f ${TDH_BASE}/stealth.conf ]]; then
     load_stealth_policy 2>/dev/null || true
-  fi
-  if [[ $TDH_ROLE == entry && -f ${TDH_BASE}/entry-policy.conf ]]; then
-    load_entry_policy 2>/dev/null || true
   fi
   host_brief=$(panel_host_brief)
   printf '  节点        %s%s    %s%s%s\n' "$role" "${server:+ · $server}" "$C_DIM" "$host_brief" "$C_RESET"
@@ -10041,13 +10067,6 @@ panel_summary() {
   printf '  伪装        %s%s\n' "$domain_desc" "$decoy_desc"
   if [[ $TDH_ROLE == entry ]]; then
     panel_entry_health
-    case $POLICY_ROUTE_MODE in
-      spillover) policy_desc="spillover ${POLICY_SPILLOVER_PCT}%" ;;
-      weighted) policy_desc="weighted ${POLICY_WEIGHT_B1}:${POLICY_WEIGHT_B2}" ;;
-      *) policy_desc="failover 主备" ;;
-    esac
-    if [[ $POLICY_SPLICE_AUTO == 1 ]]; then policy_desc+=" · splice 开"; else policy_desc+=" · splice 关"; fi
-    printf '  策略        %s\n' "$policy_desc"
     panel_bbr_status
   elif [[ $TDH_ROLE == direct ]]; then
     panel_bbr_status
@@ -10061,232 +10080,59 @@ panel_summary() {
   printf '  监控        %s\n\n' "$monitor"
 }
 
-show_stealth_and_decoy_status() {
-  manage_stealth status
+panel_run_health_check() {
+  diagnose
   if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-    printf '\n'
-    manage_decoy status || true
+    local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+    local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+    if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+    if (( STEALTH_ACTIVE )); then
+      printf '\n'
+      run_stealth_check || warn "部分伪装探测项有提醒，请查看上方说明。"
+    fi
   fi
 }
 
-panel_stealth_menu() {
-  local PANEL_CHOICE
-  while (( PANEL_EXIT_REQUESTED == 0 )); do
-    panel_header '域名伪装与防封锁中心'
-    printf '  1. %s一键配置 / 更换自有域名与本地 Nginx 伪装站%s\n' "$C_GREEN" "$C_RESET"
-    printf '  2. 运行 6 向量防封锁主动探测自检\n'
-    printf '  3. 查看伪装域名与证书状态\n'
-    if [[ $TDH_ROLE == entry ]]; then
-      printf '  4. 切换非 TLS 明文平滑回落（热重载不断连）\n'
+panel_restart_service() {
+  load_state || die "尚未安装。"
+  require_current_state
+  if [[ $TDH_ROLE == entry ]]; then
+    local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
+    local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
+    local STEALTH_UNKNOWN_SNI_ACTION=auto STEALTH_NON_TLS_FALLBACK=0 STEALTH_TLS_TICKETS=0 STEALTH_TIMING_NORM=0
+    if [[ -f ${TDH_BASE}/stealth.conf ]]; then load_stealth_policy 2>/dev/null || true; fi
+    haproxy -c -f "$TDH_HAPROXY_CFG" >/dev/null || die "HAProxy 配置校验失败，未重启服务。"
+    warn "正在重启入口 HAProxy 服务，现有连接会短暂断开。"
+    systemctl start wg-quick@tdh1.service wg-quick@tdh2.service || die "WireGuard 隧道启动失败，请检查日志。"
+    systemctl restart telemt-dual-hop-haproxy.service || die "HAProxy 重启失败。"
+    if [[ $STEALTH_DECOY_MODE == local_nginx ]] && systemctl list-unit-files nginx.service >/dev/null 2>&1; then
+      systemctl restart nginx.service || warn "Nginx 伪装站重启失败，请检查 nginx 状态。"
     fi
-    printf '  5. 恢复默认 apple.com 伪装模板\n\n'
-    printf '  0. 返回\n'
-    read_panel_choice '请选择' 0 || return 0
-    case $PANEL_CHOICE in
-      1)
-        if [[ $TDH_ROLE == backend1 || $TDH_ROLE == backend2 ]]; then
-          wizard_collect_stealth '后端伪装同步' '' 0
-          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
-          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT"
-        else
-          local role_name='单机伪装'
-          if [[ $TDH_ROLE == entry ]]; then role_name='入口伪装'; fi
-          wizard_collect_stealth "$role_name" "$ENTRY_PUBLIC_IP" 0
-          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
-          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT"
-        fi ;;
-      2) run_panel_action run_stealth_check ;;
-      3)
-        panel_header '域名与证书状态'
-        run_panel_action show_stealth_and_decoy_status ;;
-      4)
-        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
-        panel_header '非 TLS 明文平滑回落'
-        printf '  1. 开启（推荐：明文 HTTP 探测交给伪装站响应 400）\n  2. 关闭（硬拒绝非 TLS 连接）\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action manage_stealth non-tls-fallback on ;;
-          2) run_panel_action manage_stealth non-tls-fallback off ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      5)
-        if confirm_yn '确认恢复默认 apple.com 伪装模板？' n; then
-          if [[ $TDH_ROLE == entry ]]; then
-            run_panel_action manage_stealth reset
-          else
-            run_panel_action manage_stealth reset --maintenance
-          fi
-        fi ;;
-      0|q|Q) return 0 ;;
-      *) panel_invalid ;;
-    esac
-  done
+    wait_haproxy_backends || die "HAProxy 重启后后端未全部就绪。"
+    ok "入口服务已重启并就绪。"
+  else
+    recover_backend --restart
+  fi
 }
 
-panel_perf_menu() {
-  local PANEL_CHOICE PANEL_LINE
-  while (( PANEL_EXIT_REQUESTED == 0 )); do
-    panel_header '性能与线路优化中心'
-    if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-      printf '  1. BBRv3 加速管理（安全试启动 / 查看状态 / 切回原生）\n'
-    fi
-    printf '  2. 虚拟内存 1 GiB Swap 一键配置（1h1g 防 OOM）\n'
-    if [[ $TDH_ROLE == entry ]]; then
-      printf '  3. 单链接分流策略（spillover / weighted / failover）\n'
-      printf '  4. HAProxy splice 零拷贝开关（热重载）\n'
-    fi
-    printf '  5. PMTU 黑洞探测开关（大包卡死恢复）\n'
-    if [[ $TDH_ROLE != direct ]]; then
-      printf '  6. 网卡 UDP GRO 转发加速（WireGuard）\n'
-    fi
-    if [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]]; then
-      printf '  7. 上游模式切换（Direct-DC / Middle-End，需重启）\n'
-      printf '  8. 核心版本维护（replay1 / 官方 3.5.17 / 回滚）\n'
-    fi
-    printf '\n  0. 返回\n'
-    read_panel_choice '请选择' 0 || return 0
-    case $PANEL_CHOICE in
-      1)
-        [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]] || { panel_invalid; continue; }
-        panel_header 'BBRv3 加速管理'
-        printf '  1. 查看当前内核与 BBR 状态\n  2. 安排 BBRv3 安全试启动（需手动重启生效）\n  3. 下次启动一次原生内核\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action show_bbr_status ;;
-          2) run_panel_action prepare_bbr_kernel ;;
-          3) run_panel_action boot_stock_once ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      2) run_panel_action ensure_low_ram_swap ;;
-      3)
-        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
-        panel_header '单链接分流策略'
-        printf '  1. spillover 70%%（推荐：LA 2G 主扛，超 70%% 溢流 NY 1G）\n  2. failover 主备模式\n  3. weighted 70:30 按权重分流\n  4. 查看当前策略\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action manage_entry_route spillover 70 ;;
-          2) run_panel_action manage_entry_route failover ;;
-          3) run_panel_action manage_entry_route weighted 70 30 ;;
-          4) run_panel_action manage_entry_route status ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      4)
-        [[ $TDH_ROLE == entry ]] || { panel_invalid; continue; }
-        panel_header 'HAProxy splice 零拷贝'
-        printf '  1. 开启 splice-auto（推荐）\n  2. 关闭 splice-auto\n  3. 查看运行状态\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action manage_entry_splice on ;;
-          2) run_panel_action manage_entry_splice off ;;
-          3) run_panel_action manage_entry_splice status ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      5)
-        panel_header 'PMTU 黑洞探测'
-        printf '  1. 开启按需探测\n  2. 关闭探测\n  3. 查看当前状态\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action manage_pmtu on ;;
-          2) run_panel_action manage_pmtu off ;;
-          3) run_panel_action manage_pmtu status ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      6)
-        [[ $TDH_ROLE != direct ]] || { panel_invalid; continue; }
-        run_panel_action apply_wg_nic_offload ;;
-      7)
-        [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]] || { panel_invalid; continue; }
-        panel_header '上游模式切换'
-        printf '  1. 查看当前上游模式\n  2. 切换到 Direct-DC 直连（重启服务）\n  3. 切换到 Middle-End 池（重启服务）\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) run_panel_action manage_upstream status ;;
-          2) if confirm_yn '确认重启 Telemt 并切换为 Direct-DC？' n; then run_panel_action manage_upstream direct --maintenance; fi ;;
-          3) if confirm_yn '确认重启 Telemt 并切换为 Middle-End 池？' n; then run_panel_action manage_upstream me --maintenance; fi ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      8)
-        [[ $TDH_ROLE == direct || $TDH_ROLE == backend* ]] || { panel_invalid; continue; }
-        panel_header '核心版本维护'
-        printf '  1. 切换到 replay1（x86_64 默认推荐，会断开连接）\n  2. 切换到官方 3.5.17 核心（会断开连接）\n  3. 回滚上一次核心切换\n  0. 返回\n'
-        read_panel_choice '请选择' 0 || return 0
-        case $PANEL_CHOICE in
-          1) if confirm_yn '确认重启并切换到 replay1？' n; then run_panel_action manage_core upgrade --maintenance replay1; fi ;;
-          2) if confirm_yn '确认重启并切换到官方 3.5.17？' n; then run_panel_action manage_core upgrade --maintenance; fi ;;
-          3) if confirm_yn '确认回滚上一次核心切换？' n; then run_panel_action manage_core rollback --maintenance; fi ;;
-          0|q|Q) continue ;;
-          *) panel_invalid ;;
-        esac ;;
-      0|q|Q) return 0 ;;
-      *) panel_invalid ;;
-    esac
-  done
-}
-
-panel_diag_menu() {
+panel_health_menu() {
   local PANEL_CHOICE
-  while (( PANEL_EXIT_REQUESTED == 0 )); do
-    panel_header '实时测速与网络诊断'
-    printf '  1. 实时速度与瓶颈自动归因\n'
-    printf '  2. 综合服务与连通性诊断\n'
-    if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-      printf '  3. 普通 TLS 1.3 回落与证书检查\n'
-    fi
-    printf '  4. 只读脱敏性能采样（5 秒）\n\n'
-    printf '  0. 返回\n'
-    read_panel_choice '请选择' 0 || return 0
+  panel_header '故障检查与服务恢复'
+  printf '  1. 一键健康检查\n'
+  printf '  2. 重启代理服务（会短暂断开现有连接）\n\n'
+  printf '  0. 返回\n'
+  while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
-      1) panel_header '网络状态'; run_panel_action speed_panel ;;
-      2) panel_header '综合诊断'; run_panel_action diagnose ;;
-      3)
-        [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]] || { panel_invalid; continue; }
-        panel_header 'TLS 检查'; run_panel_action check_entry_tls ;;
-      4) panel_header '性能采样'; run_panel_action performance_report 5 ;;
+      1) panel_header '一键健康检查'; run_panel_action panel_run_health_check; return 0 ;;
+      2)
+        if confirm_yn '确认重启代理服务（会短暂断开现有连接）？' n; then
+          panel_header '重启代理服务'
+          run_panel_action panel_restart_service
+        fi
+        return 0 ;;
       0|q|Q) return 0 ;;
-      *) panel_invalid ;;
-    esac
-  done
-}
-
-panel_maint_menu() {
-  local PANEL_CHOICE
-  while (( PANEL_EXIT_REQUESTED == 0 )); do
-    panel_header '节点维护与故障恢复'
-    if [[ $TDH_ROLE == entry ]]; then
-      printf '  1. 排空后端 A（vps1）新连接\n'
-      printf '  2. 恢复后端 A（vps1）接收新连接\n'
-      printf '  3. 排空后端 B（vps2）新连接\n'
-      printf '  4. 恢复后端 B（vps2）接收新连接\n'
-    else
-      printf '  1. 恢复缺失服务（不主动断开现有连接）\n'
-      printf '  2. 重启代理服务（会短暂断开当前连接）\n'
-      if [[ $TDH_ROLE == direct ]]; then
-        printf '  3. 开启单机无响应自动恢复（watchdog on）\n'
-        printf '  4. 关闭单机无响应自动恢复（watchdog off）\n'
-      fi
-    fi
-    printf '\n  0. 返回\n'
-    read_panel_choice '请选择' 0 || return 0
-    case $TDH_ROLE:$PANEL_CHOICE in
-      entry:1) run_panel_action backend_maintenance drain 1 ;;
-      entry:2) run_panel_action backend_maintenance resume 1 ;;
-      entry:3) run_panel_action backend_maintenance drain 2 ;;
-      entry:4) run_panel_action backend_maintenance resume 2 ;;
-      *:1) run_panel_action recover_backend ;;
-      *:2)
-        if confirm_yn '确认重启代理服务（会断开现有连接）？' n; then
-          run_panel_action recover_backend --restart
-        fi ;;
-      direct:3) run_panel_action enable_direct_watch ;;
-      direct:4) run_panel_action disable_direct_watch ;;
-      *:0|*:q|*:Q) return 0 ;;
-      *) panel_invalid ;;
+      *) panel_invalid; continue ;;
     esac
   done
 }
@@ -10334,12 +10180,12 @@ menu_existing() {
       kept|restoring) next=(retain_services restore); printf '  1. 使用保留的配置恢复服务\n' ;;
       *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
     esac
-    printf '  8. 完全卸载（删除配置与密钥）\n  9. 重装 Debian 13\n  0. 退出\n'
+    printf '  7. 完全卸载（删除配置与密钥）\n  8. 重装 Debian 13\n  0. 退出\n'
     while read_panel_choice '请选择' 0; do
       case $PANEL_CHOICE in
         1) run_panel_action "${next[@]}" ;;
-        8) run_panel_action uninstall_all ;;
-        9) run_panel_action reinstall_panel ;;
+        7) run_panel_action uninstall_all ;;
+        8) run_panel_action reinstall_panel ;;
         0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
         *) panel_invalid; continue ;;
       esac
@@ -10354,18 +10200,16 @@ menu_existing() {
     panel_summary
     if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
   fi
-  printf '  %s[核心功能]%s\n' "$C_DIM" "$C_RESET"
   printf '  1. %s\n' "$first"
-  printf '  2. 域名伪装与防封锁中心\n'
-  printf '  3. 性能与线路优化中心\n'
-  printf '  4. 实时测速与网络诊断\n\n'
-  printf '  %s[运维与安全]%s\n' "$C_DIM" "$C_RESET"
-  printf '  5. TG Bot 监控\n'
-  printf '  6. 节点维护与故障恢复\n'
-  printf '  7. 检查更新 / 版本回退\n\n'
-  printf '  %s[危险操作]%s\n' "$C_DIM" "$C_RESET"
-  printf '  8. 卸载代理\n'
-  printf '  9. 重装 Debian 13\n\n'
+  printf '  2. 实时测速\n'
+  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+    printf '  3. 配置 / 更换伪装域名\n'
+  fi
+  printf '  4. TG Bot 监控\n'
+  printf '  5. 故障检查 / 重启服务\n'
+  printf '  6. 检查更新\n'
+  printf '  7. 卸载代理\n'
+  printf '  8. 重装 Debian 13\n\n'
   printf '  0. 退出\n'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
@@ -10388,17 +10232,25 @@ menu_existing() {
             printf '  复制下方链接到 Telegram。请妥善保管。\n\n'
             run_panel_action show_links ;;
         esac ;;
-      2) panel_stealth_menu ;;
-      3) panel_perf_menu ;;
-      4) panel_diag_menu ;;
-      5) monitor_panel ;;
-      6) panel_maint_menu ;;
-      7)
+      2) panel_header '网络状态'; run_panel_action speed_panel ;;
+      3)
+        if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
+          local role_name='单机伪装'
+          if [[ $TDH_ROLE == entry ]]; then role_name='入口伪装'; fi
+          wizard_collect_stealth "$role_name" "$ENTRY_PUBLIC_IP" 0
+          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT"
+        else
+          panel_invalid; continue
+        fi ;;
+      4) monitor_panel ;;
+      5) panel_health_menu ;;
+      6)
         panel_header '检查更新'
         printf '  正在核对签名版本…\n\n'
         run_panel_action update_manager ;;
-      8) run_panel_action uninstall_all ;;
-      9) run_panel_action reinstall_panel ;;
+      7) run_panel_action uninstall_all ;;
+      8) run_panel_action reinstall_panel ;;
       0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
       *) panel_invalid; continue ;;
     esac
