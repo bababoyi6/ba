@@ -9,7 +9,8 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.6.0"
+readonly TDH_VERSION="2.7.0"
+# TDH_QUALITY=1
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
 # TDH_IDENTITY_FORMAT=1
@@ -220,6 +221,8 @@ usage() {
   a health-rollback --maintenance           回退上一次健康代理更新
   a connect-refresh --maintenance           备份并应用有界 DC 连接重试
   a connect-rollback --maintenance          恢复上一次 DC 连接配置
+  a tls-refresh --maintenance               清理旧版 TLS 票据，必要时重启本机核心
+  a tls-rollback --maintenance              恢复 TLS 维护前的配置
   a recover                                 启动单机或后端缺失服务并等待就绪
   a recover --restart                       重启单机或后端服务（会断开该节点连接）
   a watchdog on|off                         启用或关闭单机无响应自动恢复
@@ -237,8 +240,11 @@ usage() {
   a stealth-check [--host IP] [--port PORT] [--domain SNI] [--json]
                                             7 向量主动探测与时延一致性自检
   a perf [2-30]                             只读脱敏性能采样（默认 5 秒）
-  a speed                                   查看当前收发速度、连接延迟和重传
-  a tls-check                               入口或单机的普通 TLS 1.3 握手与证书检查
+  a speed                                   查看当前速度、延迟、重传和近 30 分钟变化
+  a probe                                   经本机代理检查线路到 DC1/DC2/DC5 的真实应答
+  a quality [sample|on|off]                 查看近 30 分钟质量、单次采样或开关定时采样
+  a tls-check [--maintenance|--rollback --maintenance]
+                                            TLS 1.3 握手检查或维护窗口清理旧票据
   a monitor                                 打开 Telegram VPS 监控菜单
   a monitor install|status|test|doctor|rename|report|weekly|monthly|uninstall
   a queue status                            查看后端实验队列（默认关闭）
@@ -729,6 +735,7 @@ def discover(base, current):
 
 
 def validate(path, data, current):
+    notices = []
     for field in ('TDH_CONFIG_SCHEMA','TDH_PROTOCOL_VERSION'):
         pattern = rb'^readonly '+field.encode()+rb'="([^"]+)"$'
         original, = re.findall(pattern,current,re.M)
@@ -736,9 +743,14 @@ def validate(path, data, current):
     for name in ('IDENTITY_FORMAT','MONITOR_FORMAT','QUEUE_PROTOCOL','DIRECT_PROTOCOL','DIRECT_WATCH'):
         require('# TDH_'+name+'=1' in data.decode().splitlines())
     for args in (['bash','-n',path],['bash',path,'--self-test'],['bash',path,'--check-local-state']):
-        subprocess.run(args, env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        result = subprocess.run(args, env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                                   'LC_ALL':'C.UTF-8'}, stdin=subprocess.DEVNULL, capture_output=True,
                        check=True, timeout=45)
+        if args[-1] == '--check-local-state' and isinstance(getattr(result,'stdout',None),bytes):
+            for line in result.stdout.decode('utf8','replace').splitlines():
+                if line.startswith('维护提醒：') and line.isprintable() and len(line) <= 160:
+                    notices.append(line)
+    return notices
 
 
 def recover(manager, base):
@@ -771,6 +783,12 @@ def main(action, manager, root, running, expected=''):
     require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode & 0o077)
     sync_dir(root)
     journal = base/'journal'
+    if action == 'direction':
+        tx = json.loads(checked(journal))
+        old, new = checked(base/'before'), checked(manager)
+        require((digest(old),digest(new)) == (tx['old'],tx['new']) and version(new)==running)
+        print('forward' if order(version(new)) > order(version(old)) else 'rollback')
+        return 0
     if journal.exists():
         recover(manager,base)
         print('已恢复中断前的管理器。请重新输入 a。')
@@ -822,7 +840,7 @@ def main(action, manager, root, running, expected=''):
             atomic(receipt,(digest(candidate)+' '+digest(current)).encode())
         atomic(manager,candidate,0o755)
         require(checked(manager)==candidate and checked(root/'state.env')==before)
-        validate(manager,candidate,current)
+        notices = validate(manager,candidate,current)
         journal.unlink()
         sync_dir(base)
     except BaseException:
@@ -830,6 +848,8 @@ def main(action, manager, root, running, expected=''):
             recover(manager,base)
         raise
     print('管理器已切换到 v'+target+'。请重新输入 a。')
+    for notice in notices:
+        print(notice)
     return 0
 
 
@@ -863,14 +883,14 @@ update_manager() {
   if [[ -n ${PANEL_STATE:-} ]]; then panel_relock_if_interactive; else acquire_lock; load_state; require_current_state; fi
   [[ $INSTALL_PHASE == ready ]] || die "状态已变更，请重新检查。"
   manager_transaction apply "$expected"
-  if [[ -x $TDH_MANAGER ]]; then
-    "$TDH_MANAGER" --post-update-migrate >/dev/null 2>&1 || true
-  fi
 }
 
 rollback_manager() {
   [[ ${INSTALL_PHASE:-} == ready ]] || die "请先完成安装。"
   manager_transaction rollback
+  if ! grep -Fxq '# TDH_QUALITY=1' "$TDH_MANAGER" && quality_installed; then
+    quality_timer off
+  fi
 }
 
 direct_manager_guard() {
@@ -1728,13 +1748,13 @@ manage_core() {
   require_current_state
   case $TDH_ROLE in
     direct)
-      [[ $action == upgrade || $action == rollback ]] || die "单机不使用后端健康代理或连接策略迁移。"
+      [[ $action == upgrade || $action == rollback || $action == *-tls ]] || die "单机不使用后端健康代理或连接策略迁移。"
       [[ $target == official || $target == replay1 ]] || die "单机核心维护仅在官方版与 replay1 之间切换。"
       ;;
     backend1|backend2) ;;
     *) die "核心维护适用于中转后端或单机直连。" ;;
   esac
-  if [[ $action == upgrade || $action == *-connect ]]; then
+  if [[ $action == upgrade || $action == *-connect || $action == *-tls ]]; then
     telemt_binary_is_expected || die "现有核心身份未知；拒绝自动维护。"
   fi
   install -d -m 0700 "${TDH_BASE}/core-upgrade"
@@ -2204,6 +2224,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 
 
@@ -2448,7 +2469,73 @@ class ConnectPolicyService:
     def ready(self): return self.backend.ready()
 
 
-def refresh_connect_policy(base, service, rollback_only=False):
+def compatible_tls_config(content):
+    """Only change the explicit legacy setting. Reject ambiguous TOML layouts."""
+    key = 'tls_new_session_tickets'
+    before = tomllib.loads(content.decode())
+    value = before.get('censorship', {}).get(key, 0)
+    if type(value) is not int or value not in (0, 1, 2):
+        raise CoreError('非模板 TLS 票据值，请人工核对')
+    if not value:
+        return content
+    changed, n = re.subn(rb'(?m)^([ \t]*tls_new_session_tickets[ \t]*=[ \t]*)[12]([ \t]*(?:#[^\r\n]*)?\r?$)',
+                         rb'\g<1>0\2', content)
+    before['censorship'][key] = 0
+    if n != 1 or tomllib.loads(changed.decode()) != before:
+        raise CoreError('无法精确定位 TLS 票据设置，已保留原配置')
+    return changed
+
+
+def refresh_tls_policy(base, service, rollback=False):
+    """The live config commits first. A retry can finish the policy without a restart."""
+    base = Path(base)
+    safe_directory(base)
+    policy = base/'stealth.conf'
+    directory = base/'tls-policy'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    safe_directory(directory)
+    if directory.stat().st_mode & 0o077:
+        raise CoreError('TLS 备份目录权限异常')
+    backup = directory/'stealth.previous'
+    def read_policy(path):
+        safe_file(path)
+        if stat.S_IMODE(path.stat().st_mode) != 0o600 or path.stat().st_size > 16384:
+            raise CoreError('隐蔽策略权限或长度异常')
+        data = path.read_bytes()
+        values = re.findall(rb'(?m)^TLS_TICKETS=(.*)$',data)
+        if values and values not in ([b'0'], [b'1'], [b'2']):
+            raise CoreError('隐蔽策略票据设置异常')
+        return data
+
+    current = read_policy(policy) if policy.exists() or policy.is_symlink() else None
+    original = read_policy(backup) if backup.exists() or backup.is_symlink() else current
+    changed = (re.sub(rb'(?m)^TLS_TICKETS=[12]$', b'TLS_TICKETS=0',original)
+               if original is not None else None)
+    if current not in (original,changed):
+        raise CoreError('隐蔽策略已另行修改，请人工核对')
+    if original != changed and not backup.exists():
+        if rollback:
+            raise CoreError('没有可恢复的隐蔽策略备份')
+        atomic_copy(policy,backup,0o600,hashlib.sha256(original).hexdigest())
+
+    result = refresh_connect_policy(base,service,rollback,tls=True)
+    desired = original if rollback else changed
+    if desired != current:
+        try:
+            if read_policy(policy) != current:
+                raise CoreError('隐蔽策略在维护期间变更')
+            with tempfile.TemporaryDirectory(dir=directory) as name:
+                stage = Path(name)/'stealth.conf'
+                durable_file(stage,desired,0o600)
+                atomic_copy(stage,policy,0o600,hashlib.sha256(desired).hexdigest())
+        except (OSError, CoreError):
+            raise CoreError('核心配置已处理，策略同步未完成，请重试相同的 tls 维护命令') from None
+        if result == 'unchanged':
+            return 'policy-only'
+    return result
+
+
+def refresh_connect_policy(base, service, rollback_only=False, *, tls=False):
     target = service.config
     safe_directory(Path(base))
     safe_file(target)
@@ -2457,18 +2544,23 @@ def refresh_connect_policy(base, service, rollback_only=False):
         raise CoreError('custom config ownership or mode; review required')
     if not rollback_only and info.st_size > MAX_CONNECT_CONFIG_BYTES:
         raise CoreError('connect config exceeds 1MiB bound')
-    directory = Path(base)/'connect-policy'
+    directory = Path(base)/('tls-policy' if tls else 'connect-policy')
     if not directory.exists(): directory.mkdir(mode=0o700)
     transaction = CoreTransaction(target, directory, ConnectPolicyService(service),
                                   file_mode=0o640, file_owner=(info.st_uid,info.st_gid))
-    if rollback_only: return transaction.rollback()
+    if rollback_only:
+        if tls and not transaction.journal.exists():
+            if not (directory/'stealth.previous').exists():
+                raise CoreError('没有 TLS 事务可供恢复')
+            return 'unchanged'
+        return transaction.rollback()
     with target.open('rb') as source:
         original = source.read(MAX_CONNECT_CONFIG_BYTES + 1)
     baseline = hashlib.sha256(original).hexdigest()
-    content = bounded_connect_config(original)
+    content = compatible_tls_config(original) if tls else bounded_connect_config(original)
     expected = hashlib.sha256(content).hexdigest()
     if transaction.journal.exists() and transaction.load()['phase'] not in ('committed','recovered'):
-        raise CoreError('unfinished connect transaction; run connect-rollback first')
+        raise CoreError('请先执行 a tls-check --rollback --maintenance' if tls else 'unfinished connect transaction; run connect-rollback first')
     if digest(target) != baseline:
         raise CoreError('config changed while preparing connect policy')
     if expected == baseline:
@@ -2654,7 +2746,7 @@ def rollback(binary, directory, roots, service):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('upgrade', 'rollback', 'refresh-health', 'rollback-health', 'refresh-connect', 'rollback-connect'))
+    parser.add_argument('action', choices=('upgrade', 'rollback', 'refresh-health', 'rollback-health', 'refresh-connect', 'rollback-connect', 'refresh-tls', 'rollback-tls'))
     parser.add_argument('--binary', required=True)
     parser.add_argument('--directory', required=True)
     parser.add_argument('--config', required=True)
@@ -2671,7 +2763,7 @@ def main():
     args = parser.parse_args()
     if args.audited and args.action!='upgrade':
         parser.error('audited package validation is only available for upgrade')
-    if args.direct and args.action not in ('upgrade', 'rollback'):
+    if args.direct and args.action not in ('upgrade', 'rollback','refresh-tls','rollback-tls'):
         parser.error('standalone service supports core upgrade and rollback only')
     if os.geteuid() != 0:
         raise CoreError('root required')
@@ -2682,6 +2774,9 @@ def main():
     service = BackendService(args.binary, args.config, args.work, args.token_file,
                              unit=('telemt-dual-hop-direct.service' if args.direct else 'telemt-dual-hop-telemt.service'),
                              migrate_access=not args.direct)
+    if args.action in ('refresh-tls','rollback-tls'):
+        print('TLS 兼容性维护结果：'+refresh_tls_policy(Path(args.directory).parent,service,args.action=='rollback-tls'))
+        return
     if args.action in ('refresh-connect','rollback-connect'):
         print('连接策略事务结果：'+refresh_connect_policy(Path(args.directory).parent,service,args.action=='rollback-connect'))
         return
@@ -2702,6 +2797,9 @@ if __name__ == '__main__':
 # END GENERATED CORE UPGRADE
 TDH_CORE_UPGRADE_PY
   [[ -z $tmp ]] || rm -rf -- "$tmp"
+  if (( result != 0 )) && [[ $action == *-tls ]]; then
+    die "TLS 维护未完成。请检查 a status，保留 tls-policy 备份，必要时执行 a tls-check --rollback --maintenance。"
+  fi
   (( result == 0 )) || die "核心事务未完成；请保留 core-upgrade 备份并检查状态，必要时执行 core-rollback。"
 }
 
@@ -2838,9 +2936,39 @@ def forced_states(payload, server):
     return states
 
 
-def maintain(action, index, request=exchange):
+def backend_connections(index, *, address=None, port=24431, tables=Path('/proc/net')):
+    """Count the fixed data endpoint across all worker generations in this netns."""
+    host = socket.inet_aton(address or f'10.77.{index}.2')
+    remote = f'{int.from_bytes(host, sys.byteorder):08X}:{port:04X}'
+    mapped = f'{int.from_bytes(bytes.fromhex("0000ffff"), sys.byteorder):08X}'
+    count = 0
+    deadline = time.monotonic() + 3
+    for name, target in (('tcp', remote), ('tcp6', '0'*16 + mapped + remote)):
+        try:
+            table = (tables/name).open(encoding='ascii')
+        except FileNotFoundError:
+            if name == 'tcp6' and not (tables/'if_inet6').exists():
+                continue
+            raise
+        with table:
+            header = next(table, '').split()
+            if len(header) < 4 or header[2] not in ('rem_address', 'remote_address') or header[3] != 'st':
+                raise ValueError('missing TCP table')
+            for line in table:
+                fields = line.split()
+                if (len(fields) < 4 or len(fields[2]) != len(target) or not line.endswith('\n')
+                        or time.monotonic() > deadline):
+                    raise ValueError('incomplete TCP sample')
+                # Exclude TIME_WAIT, CLOSE and LISTEN. Keep handshakes and half-closed flows.
+                if fields[2] == target and fields[3] not in ('06', '07', '0A'):
+                    count += 1
+    return count
+
+
+def maintain(action, index, request=exchange, connections=backend_connections):
     if action not in ('drain', 'resume') or index not in ('1', '2'):
         raise ValueError('fixed action and backend index required')
+    pid = worker_pid(request) if action == 'drain' else None
     rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
     routes = active_telemt_routes(row.get('pxname') for row in rows)
     peer = 'vps'+('2' if index == '1' else '1')
@@ -2862,6 +2990,12 @@ def maintain(action, index, request=exchange):
     if observed != dict.fromkeys(routes, expected):
         raise MaintenanceError('未确认两条线路均进入目标维护状态；请运行 a status 检查后重试原命令')
     if action == 'drain':
+        # Read the potentially slow cross-worker snapshot first. The final
+        # health check must still catch a peer lost during that scan.
+        try:
+            live = connections(index)
+        except (OSError, ValueError, IndexError, MaintenanceError):
+            raise MaintenanceError('无法核实跨进程连接，暂勿维护。请重新排空。') from None
         rows = list(csv.DictReader(io.StringIO(request('show stat').lstrip('# '))))
         remaining = 0
         for backend in routes:
@@ -2873,6 +3007,15 @@ def maintain(action, index, request=exchange):
             if len(targets)!=1 or not (targets[0].get('scur') or '').isdigit():
                 raise MaintenanceError('无法确认剩余连接，暂勿维护。请重试排空或恢复接流。')
             remaining += int(targets[0]['scur'])
+        try:
+            # scur on a reloaded socket excludes surviving workers. Do not add
+            # the counts, as they can describe exactly the same connections.
+            remaining = max(remaining, live)
+            if (not pid or forced_states(request('show servers state'), 'vps'+index) != observed
+                    or worker_pid(request) != pid):
+                raise ValueError('worker changed')
+        except (OSError, ValueError, IndexError, MaintenanceError):
+            raise MaintenanceError('无法核实跨进程连接或排空状态发生变化，暂勿维护。请重新排空。') from None
         if remaining:
             raise MaintenanceError(f'已停止接收新连接，仍有 {remaining} 条连接。请稍后重新排空，暂勿重启。')
         print('两条线路当前连接均为 0，备用后端正常。' if len(routes) == 2 else '全部线路当前连接均为 0，备用后端正常。')
@@ -4533,6 +4676,13 @@ def render_nginx_decoy(domain, cert, key, listens, webroot, http_port=None, extr
             raise ValueError('HTTP 端口无效')
         http_block = f'''
 server {{
+    listen {int(http_port)} default_server;
+    server_name _;
+    server_tokens off;
+    return 444;
+}}
+
+server {{
     listen {int(http_port)};
     server_name {server_names};
     server_tokens off;
@@ -4581,6 +4731,11 @@ server {{
         internal;
     }}
 
+    location /assets/ {{
+        add_header Cache-Control "public, max-age=86400" always;
+        try_files $uri =404;
+    }}
+
     location / {{
         try_files $uri $uri/ =404;
     }}
@@ -4594,6 +4749,13 @@ def render_nginx_acme_http(domain, webroot, http_port=80, extra_domains=None):
     if not 1 <= int(http_port) <= 65535:
         raise ValueError('HTTP 端口无效')
     return f'''# Managed by Telemt Dual-Hop (temporary ACME HTTP-01)
+server {{
+    listen {int(http_port)} default_server;
+    server_name _;
+    server_tokens off;
+    return 444;
+}}
+
 server {{
     listen {int(http_port)};
     server_name {server_names};
@@ -4874,7 +5036,7 @@ footer {{
   </main>
   <footer class="wrap" id="section-3">
     <span>{host_label}</span>
-    <span>Build {build_num} · Static HTTPS Endpoint</span>
+    <span>v{build_num // 100}.{(build_num // 10) % 10}.{build_num % 10} · {brand}</span>
   </footer>
 </body>
 </html>
@@ -5751,9 +5913,12 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = ${somax}
 net.ipv4.tcp_max_syn_backlog = ${syn_backlog}
-net.ipv4.tcp_keepalive_time = 600
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_keepalive_time = 120
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 4
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_ecn = 0
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.ip_local_port_range = 10000 65535
@@ -5918,74 +6083,173 @@ apply_wg_nic_offload() {
   local dev features
   case ${TDH_ROLE:-} in entry|backend1|backend2) ;; *) return 0 ;; esac
   if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
-  command -v ethtool >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 || return 0
-  dev=$(ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  [[ -n $dev ]] || return 0
-  features=$(ethtool -k "$dev" 2>/dev/null || true)
+  if ! command -v ethtool >/dev/null; then
+    [[ ${1:-} != verify ]] && return 0
+    return 1
+  fi
+  dev=$(timeout 2 ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}') || return 1
+  [[ -n $dev ]] || return 1
+  features=$(timeout 2 ethtool -k "$dev" 2>/dev/null) || return 1
+  # Unsupported or fixed features are never changed.
   if grep -Eq '^rx-udp-gro-forwarding:[[:space:]]+(on|off)$' <<<"$features"; then
-    ethtool -K "$dev" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+    if grep -q '^rx-udp-gro-forwarding: on' <<<"$features" && ! grep -q '^rx-gro-list: on' <<<"$features"; then return 0; fi
+    local args=(rx-udp-gro-forwarding on)
+    if grep -qx 'rx-gro-list: on' <<<"$features"; then args+=(rx-gro-list off); fi
+    timeout 2 ethtool -K "$dev" "${args[@]}" >/dev/null 2>&1 || return 1
+    features=$(timeout 2 ethtool -k "$dev" 2>/dev/null) || return 1
+    grep -q '^rx-udp-gro-forwarding: on' <<<"$features" && ! grep -q '^rx-gro-list: on' <<<"$features" || return 1
   fi
 }
 
+offload_dropin() {
+  # A manager rollback to a pre-hook version must not invoke an unknown command.
+  cat <<EOF
+# Managed by Telemt Dual-Hop
+[Service]
+ExecStartPost=-/bin/sh -c 'grep -q -- "--apply-wg-offload)" ${TDH_MANAGER} && exec ${TDH_MANAGER} --apply-wg-offload'
+EOF
+}
+
+managed_offload_file() {
+  local file=$1 hash
+  trusted_local_file "$file" || return 1
+  if cmp -s "$file" <(offload_dropin); then return 0; fi
+  hash=$(sha256sum -- "$file") || return 1
+  [[ ${hash%% *} == 2b02a291b532b7db6543d154afed2b72d1ab4b8ae048270c6cdf8eac5dfb7233 ]] ||
+    cmp -s "$file" <(printf '# Managed by Telemt Dual-Hop\n[Service]\nExecStartPost=-%s --apply-wg-offload\n' "$TDH_MANAGER")
+}
+
 install_wg_offload_dropin() {
-  local iface=$1 dir file
+  local iface=$1 dir file tmp
   [[ $iface =~ ^tdh(-b)?[12]$ ]] || return 0
   if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
   [[ -d /etc/systemd/system ]] || return 0
   dir="/etc/systemd/system/wg-quick@${iface}.service.d"
   file="${dir}/80-telemt-offload.conf"
-  if [[ -L $file ]]; then return 0; fi
-  install -d -o root -g root -m 0755 "$dir" || return 0
-  cat >"$file" <<EOF || return 0
-# Managed by Telemt Dual-Hop
-[Service]
-ExecStartPost=-${TDH_MANAGER} --apply-wg-offload
-EOF
-  chmod 0644 "$file" >/dev/null 2>&1 || true
+  if [[ ! -e $dir && ! -L $dir ]]; then mkdir -m 0755 "$dir" || return 1; fi
+  trusted_local_directory "$dir" || return 1
+  if [[ -e $file || -L $file ]]; then
+    managed_offload_file "$file" || return 1
+    if cmp -s "$file" <(offload_dropin); then return 0; fi
+  fi
+  tmp=$(mktemp "$dir/.tdh-offload.XXXXXX") || return 1
+  if ! { offload_dropin >"$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$file"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  OFFLOAD_CHANGED=1
 }
 
 remove_wg_offload_dropin() {
   local iface=$1 dir file
-  [[ $iface =~ ^tdh(-b)?[12]$ ]] || return 0
   dir="/etc/systemd/system/wg-quick@${iface}.service.d"
   file="${dir}/80-telemt-offload.conf"
-  if [[ -f $file && ! -L $file ]] && grep -Fqx '# Managed by Telemt Dual-Hop' "$file" 2>/dev/null; then
+  if trusted_local_directory "$dir" && managed_offload_file "$file"; then
     rm -f -- "$file"
   fi
   rmdir --ignore-fail-on-non-empty "$dir" 2>/dev/null || true
 }
 
-post_update_migrate() {
-  [[ $(id -u) -eq 0 ]] || return 0
-  load_state || return 0
-  [[ ${INSTALL_PHASE:-} == ready ]] || return 0
-  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
-  case ${TDH_ROLE:-} in
-    entry)
-      if ! command -v ethtool >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        apt_get_with_lock_wait update -qq >/dev/null 2>&1 || true
-        apt_get_with_lock_wait install -y --no-install-recommends ethtool >/dev/null 2>&1 || true
-      fi
-      install_wg_offload_dropin tdh1
-      install_wg_offload_dropin tdh2
-      command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
-      apply_wg_nic_offload
-      apply_live_fq_qdisc ;;
-    backend1|backend2)
-      if ! command -v ethtool >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        apt_get_with_lock_wait update -qq >/dev/null 2>&1 || true
-        apt_get_with_lock_wait install -y --no-install-recommends ethtool >/dev/null 2>&1 || true
-      fi
-      if [[ -n ${WG_INTERFACE:-} ]]; then
-        install_wg_offload_dropin "$WG_INTERFACE"
-      fi
-      command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
-      apply_wg_nic_offload
-      apply_live_fq_qdisc ;;
-    direct)
-      apply_live_fq_qdisc ;;
+tls_maintenance_needed() {
+  [[ $TDH_ROLE != entry ]] || return 0
+  if grep -Eq '"phase": "(prepared|switching)"' "$TDH_BASE/tls-policy/transaction.json" 2>/dev/null; then
+    printf 'rollback-tls'
+  elif { grep -Eq '^TLS_TICKETS=[12]$' "$TDH_BASE/stealth.conf" 2>/dev/null ||
+       grep -Eq '^[[:space:]]*tls_new_session_tickets[[:space:]]*=[[:space:]]*[12]([[:space:]#]|$)' "$TDH_CONFIG_DIR/telemt.toml" 2>/dev/null; }; then
+    printf 'refresh-tls'
+  fi
+}
+
+maintenance_notices() {
+  case $(tls_maintenance_needed) in
+    rollback-tls) printf '维护提醒：TLS 维护中断。维护窗口在面板 5 → 5 恢复，或执行 a tls-check --rollback --maintenance。中转后端先排空。\n' ;;
+    refresh-tls) printf '维护提醒：旧 TLS 票据可能影响握手。维护窗口在面板 5 → 5 修复，或执行 a tls-check --maintenance。中转后端先排空。\n' ;;
   esac
-  return 0
+  if [[ -f $TDH_BASE/manager-update/tuning.pending ]]; then
+    printf '维护提醒：网卡优化未完全核实，检查 ethtool 和自定义网络设置后运行 a wg-offload。代理未重启。\n'
+  fi
+}
+
+refresh_managed_sysctl_tuning() {
+  local file=/etc/sysctl.d/90-telemt-dual-hop.conf tmp
+  [[ $(id -u) -eq 0 ]] || return 0
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  trusted_local_file "$file" || return 0
+  grep -Fqx '# Telemt Dual-Hop conservative tuning' "$file" 2>/dev/null || return 0
+  if grep -Fqx 'net.ipv4.tcp_notsent_lowat = 131072' "$file" 2>/dev/null; then return 0; fi
+  tmp=$(mktemp /etc/sysctl.d/.tdh-sysctl.XXXXXX) || return 0
+  if ! awk '
+    BEGIN { has_fin=0; has_lowat=0; has_ecn=0 }
+    /^net\.ipv4\.tcp_keepalive_time = / { print "net.ipv4.tcp_keepalive_time = 120"; next }
+    /^net\.ipv4\.tcp_keepalive_intvl = / { print "net.ipv4.tcp_keepalive_intvl = 15"; next }
+    /^net\.ipv4\.tcp_keepalive_probes = / { print "net.ipv4.tcp_keepalive_probes = 4"; next }
+    /^net\.ipv4\.tcp_fin_timeout = / { has_fin=1 }
+    /^net\.ipv4\.tcp_notsent_lowat = / { has_lowat=1 }
+    /^net\.ipv4\.tcp_ecn = / { has_ecn=1 }
+    /^net\.ipv4\.tcp_slow_start_after_idle = / {
+      if (!has_fin) { print "net.ipv4.tcp_fin_timeout = 15"; has_fin=1 }
+      if (!has_lowat) { print "net.ipv4.tcp_notsent_lowat = 131072"; has_lowat=1 }
+      if (!has_ecn) { print "net.ipv4.tcp_ecn = 0"; has_ecn=1 }
+    }
+    { print }
+    END {
+      if (!has_fin) print "net.ipv4.tcp_fin_timeout = 15"
+      if (!has_lowat) print "net.ipv4.tcp_notsent_lowat = 131072"
+      if (!has_ecn) print "net.ipv4.tcp_ecn = 0"
+    }
+  ' "$file" >"$tmp"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if chmod 0644 "$tmp" && mv -fT -- "$tmp" "$file"; then
+    sysctl -p "$file" >/dev/null 2>&1 || true
+  else
+    rm -f -- "$tmp"
+  fi
+}
+
+post_update_migrate() {
+  local mode=${1:-update} pending="$TDH_BASE/manager-update/tuning.pending" failed=0 OFFLOAD_CHANGED=0 iface
+  local -a interfaces=()
+  if systemd-detect-virt --container --quiet 2>/dev/null; then
+    if [[ $mode == manual ]]; then info "容器内不修改宿主网卡。"; fi
+    return 0
+  fi
+  refresh_managed_sysctl_tuning
+  case $TDH_ROLE in
+    entry) interfaces=(tdh1 tdh2) ;;
+    backend1|backend2) interfaces=("$WG_INTERFACE") ;;
+    direct) ;;
+    *) return 1 ;;
+  esac
+  # No package installation, custom queue replacement or service restart in a signed update.
+  if [[ $mode == manual && $TDH_ROLE != direct ]] && ! command -v ethtool >/dev/null; then
+    apt_get_with_lock_wait update -qq && apt_get_with_lock_wait install -y --no-install-recommends ethtool || failed=1
+  fi
+  for iface in "${interfaces[@]}"; do
+    install_wg_offload_dropin "$iface" || failed=1
+  done
+  if (( OFFLOAD_CHANGED )) || [[ -f $pending ]]; then
+    timeout 4 systemctl daemon-reload >/dev/null 2>&1 || failed=1
+  fi
+  if (( ! failed )); then apply_wg_nic_offload verify || failed=1; fi
+  # A live queue may hold traffic. Only explicit maintenance may replace a stock root.
+  local dev qdisc
+  dev=$(timeout 2 ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}') || dev=''
+  qdisc=$(timeout 2 tc qdisc show dev "$dev" 2>/dev/null) || qdisc=''
+  if [[ $mode == manual ]] && grep -Eq '^qdisc (fq_codel|pfifo_fast) 0: root([[:space:]]|$)' <<<"$qdisc"; then
+    timeout 3 tc qdisc replace dev "$dev" root fq >/dev/null 2>&1 || failed=1
+    qdisc=$(timeout 2 tc qdisc show dev "$dev" 2>/dev/null) || qdisc=''
+  fi
+  grep -Eq '^qdisc (fq|mq|noqueue) .* root([[:space:]]|$)' <<<"$qdisc" || failed=1
+  if (( failed )); then
+    if [[ ! -d $TDH_BASE/manager-update ]]; then install -d -m 0700 "$TDH_BASE/manager-update"; fi
+    printf 'pending\n' | write_private_file "$pending" 0600
+    if [[ $mode == manual ]]; then die "网卡优化尚未完全核实，已保留自定义配置。"; fi
+  else
+    if [[ -f $pending ]]; then rm -f -- "$pending"; fi
+    if [[ $mode == manual ]]; then ok "已按网卡支持情况核对卸载设置，队列状态请用 a perf 查看。"; fi
+  fi
 }
 
 manage_upstream() {
@@ -7639,7 +7903,7 @@ finish_backend_install() {
   write_health_agent "$LOCAL_WG_IP" "$WG_INTERFACE"
   open_firewall_backend
   apply_tuning
-  apply_wg_nic_offload
+  apply_wg_nic_offload || warn "网卡卸载未核实，稍后运行 a wg-offload。"
   install_wg_offload_dropin "$WG_INTERFACE"
   ensure_low_ram_swap
   ensure_pmtu_probing
@@ -7913,11 +8177,12 @@ haproxy_all_telemt_up() {
   [[ -S /run/telemt-dual-hop/haproxy.sock ]] || return 1
   printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
     awk -F, '
-      ($1=="telemt_a" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
+      $1=="telemt_a_spillover" { spill=1 }
+      ($1=="telemt_a" || $1=="telemt_a_spillover" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
         if (++seen[$1,$2] == 1 && $18 == "UP") up++
         count++
       }
-      END { exit !(count == 4 && up == 4) }
+      END { exit !(count == 4+2*spill && up == count) }
     '
 }
 
@@ -7991,7 +8256,7 @@ complete_entry() {
   open_firewall_entry
   save_state
   apply_tuning
-  apply_wg_nic_offload
+  apply_wg_nic_offload || warn "网卡卸载未核实，稍后运行 a wg-offload。"
   install_wg_offload_dropin tdh1
   install_wg_offload_dropin tdh2
   ensure_low_ram_swap
@@ -8006,7 +8271,7 @@ complete_entry() {
   systemctl daemon-reload
   systemctl enable --now telemt-dual-hop-haproxy.service
   systemctl is-active --quiet telemt-dual-hop-haproxy.service || die "HAProxy 未成功启动。"
-  wait_haproxy_backends || die "HAProxy 未将四条逻辑主备路径全部判定为 UP。"
+  wait_haproxy_backends || die "HAProxy 未将全部主备路径全部判定为 UP。"
   tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A" || die "入口 TCP $PORT_A 未能仅在 IPv4 地址监听。"
   entry_capacity || die "入口暂时无法接收新连接，请检查 a status。"
   INSTALL_PHASE=ready
@@ -8123,7 +8388,8 @@ entry_capacity() {
         cap=$7
       }
       $1=="tdh_hello" && $2=="BACKEND" { parser++ }
-      $2=="BACKEND" && ($1=="telemt_a" || $1=="telemt_b" || $1=="tls_fallback_unknown") {
+      $1=="telemt_a_spillover" { spill=1 }
+      $2=="BACKEND" && ($1=="telemt_a" || $1=="telemt_a_spillover" || $1=="telemt_b" || $1=="tls_fallback_unknown") {
         if (++rows[$1]==1 && $5 ~ /^[0-9]+$/) { routed+=$5; valid++ }
         else invalid=1
       }
@@ -8138,7 +8404,7 @@ entry_capacity() {
           printf "  默认回落    %d/%s\n",fallback,cap ~ /^[1-9][0-9]*$/ ? cap : "未设上限"
           printf "  连接保护    %s\n",parser==1 && cap ~ /^[1-9][0-9]*$/ ? "已启用" : "未核实"
         }
-        if (!invalid && valid==3 && used+0>routed)
+        if (!invalid && valid==3+spill && used+0>routed)
           printf "  未分流估计  %d\n",used-routed
         exit full
       }' || failed=1
@@ -8169,7 +8435,7 @@ status_entry() {
   printf '\nHAProxy 后端：\n'
   if [[ -S /run/telemt-dual-hop/haproxy.sock ]] && command -v socat >/dev/null; then
     if printf 'show stat\n' | timeout 3 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null | \
-       awk -F, '$1=="telemt_a" || $1=="telemt_b" || $1=="telemt_health" || $1=="tls_fallback_unknown" {
+       awk -F, '$1=="telemt_a" || $1=="telemt_a_spillover" || $1=="telemt_b" || $1=="telemt_health" || $1=="tls_fallback_unknown" {
          print $1, $2, $18, "当前连接", $5, "排队", $3
          seen++
        } END {exit !seen}'; then
@@ -8212,6 +8478,8 @@ show_status() {
     ready) phase='已完成安装' ;;
   esac
   printf '  配置        %s\n' "$phase"
+  quality_last_check
+  maintenance_notices
   if [[ $TDH_ROLE == entry ]]; then status_entry; else status_backend; fi
 }
 
@@ -8220,6 +8488,7 @@ diagnose() {
   load_state || die "尚未安装。"
   require_current_state
   title "Telemt Dual-Hop 诊断"
+  maintenance_notices
   if [[ $TDH_ROLE == entry ]]; then
     for unit in wg-quick@tdh1.service wg-quick@tdh2.service telemt-dual-hop-haproxy.service; do
       if systemctl is-active --quiet "$unit"; then ok "$unit"; else warn "$unit"; ((failures+=1)); fi
@@ -8239,7 +8508,7 @@ diagnose() {
     fi
     if health_agent_is_up 10.77.1.2 "$TDH_AGENT_PORT"; then ok "VPS1 双线路 Telemt 就绪"; else warn "VPS1 Telemt 未就绪"; ((failures+=1)); fi
     if health_agent_is_up 10.77.2.2 "$TDH_AGENT_PORT"; then ok "VPS2 双线路 Telemt 就绪"; else warn "VPS2 Telemt 未就绪"; ((failures+=1)); fi
-    if haproxy_all_telemt_up; then ok "HAProxy 四条逻辑主备路径"; else warn "HAProxy 主备路径状态"; ((failures+=1)); fi
+    if haproxy_all_telemt_up; then ok "HAProxy 全部主备路径"; else warn "HAProxy 主备路径状态"; ((failures+=1)); fi
     if ! entry_capacity; then warn "入口无法确认有可用连接名额"; ((failures+=1)); fi
     if tcp_port_is_bound_only_to 0.0.0.0 "$PORT_A"; then ok "双 SNI 公网端口 $PORT_A 只监听 IPv4"; else warn "入口端口 $PORT_A 的监听范围异常"; ((failures+=1)); fi
     local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
@@ -8359,7 +8628,14 @@ diagnose() {
     0) ok "系统时钟已与 NTP 同步" ;;
     1) warn "系统时钟未同步或偏移超过 30 秒，FakeTLS 握手可能失败"; ((failures+=1)) ;;
   esac
-  if (( failures == 0 )); then ok "全部本机检查通过。"; else die "发现 $failures 项异常。"; fi
+  if (( failures == 0 )); then
+    ok "全部本机检查通过。"
+  elif [[ ${1:-} == --panel ]]; then
+    warn "本机检查发现 $failures 项异常。"
+    return 1
+  else
+    die "发现 $failures 项异常。"
+  fi
 }
 
 check_entry_tls() {
@@ -8484,29 +8760,36 @@ def attribute_bottlenecks(report):
     tcp = report.get('tcp') or {}
     health = report.get('host_health') or {}
     if steal >= 5:
-        hints.append(f'宿主机 CPU 争抢偏高（Steal {steal:.1f}%），非脚本参数问题；如持续建议工单或迁移母鸡。')
+        hints.append(f'虚拟机等待 CPU 的比例偏高（Steal {steal:.1f}%），请跨时段复测宿主机负载。')
     if busy >= 85 or hottest >= 85:
-        if role == 'entry':
-            hints.append('入口单核 CPU 偏高，可运行 a splice on 启用 HAProxy 零拷贝并检查 a wg-offload。')
-        else:
-            hints.append('节点单核 CPU 偏高；1h1g 入口可在晚高峰启用 a route spillover 将部分连接分流至备用后端。')
+        detail = '整机' if busy >= 85 else '单核'
+        hints.append(f'{detail} CPU 使用率偏高，请用 a perf 核实繁忙进程。')
     out, retries = stats.get('Tcp.OutSegs') or 0, stats.get('Tcp.RetransSegs') or 0
-    access_retrans = max(
-        (speeds.get(k) or {}).get('retrans') or 0
-        for k in ('user-entry', 'user-direct')
-    )
-    if access_retrans >= 5 or (out >= 100 and retries / out >= 0.02):
-        hints.append('接入段 TCP 重传偏高（晚高峰丢包特征）；建议在入口/单机启用 BBRv3（a bbr-enable），若有大包卡顿可试用 a pmtu on。')
-    backlog = sum((group or {}).get('send_q_bytes') or 0 for group in tcp.values())
-    if backlog >= 4 * 1024 * 1024:
-        hints.append('发送队列积压偏高；单链接中转建议启用 a route spillover 让低延迟主后端优先承载并在高载时自动溢流。')
+    segments = {
+        'direct': {'user-direct':'用户到单机', 'direct-upstream':'单机到上游'},
+        'entry': {'user-entry':'用户到入口', 'entry-backend-1':'入口到后端 1',
+                  'entry-backend-2':'入口到后端 2', 'entry-backend':'入口到后端'},
+        'backend1': {'backend-entry':'后端到入口', 'backend-upstream':'后端到上游'},
+        'backend2': {'backend-entry':'后端到入口', 'backend-upstream':'后端到上游'},
+    }.get(role, {})
+    if 'entry-backend-1' in tcp or 'entry-backend-2' in tcp:
+        segments.pop('entry-backend', None)
+    for key, label in segments.items():
+        count = (speeds.get(key) or {}).get('retrans') or 0
+        queued = (tcp.get(key) or {}).get('send_q_bytes') or 0
+        if count >= 5:
+            hints.append(f'{label}持续连接新增 {count} 次重传，请对照该段延迟和传输量复测。')
+        if queued >= 4 * 1024 * 1024:
+            hints.append(f'{label}待发送 {queued/1048576:.1f} MiB，请检查对端接收和队列是否持续增长。')
+    if out >= 100 and retries / out >= 0.02:
+        hints.append('全机 TCP 重传占比较高，含其他进程流量，无法据此定位代理线路。')
     ct_pct = health.get('conntrack_pct')
     mem_avail = health.get('mem_avail_mb')
     if ((ct_pct is not None and ct_pct >= 80)
             or stats.get('TcpExt.TCPMemoryPressures')
             or stats.get('Vm.oom_kill')
             or (mem_avail is not None and mem_avail < 128)):
-        hints.append('连接跟踪或内存逼近上限；建议运行 a swap-setup 确认虚拟内存缓冲并检查 a status 连接占用。')
+        hints.append('连接跟踪或内存承压，请用 a status 核对连接占用并检查可用内存。')
     if health.get('aes_ni') is False:
         hints.append('CPU 未检测到 AES-NI 硬件加速指令，高并发吞吐上限可能低于支持 AES-NI 的宿主机。')
     return hints[:4]
@@ -8522,7 +8805,714 @@ TDH_SPEED_PY
 }
 
 speed_report() {
-  performance_report 3 brief | speed_summary
+  local report
+  report=$(performance_report 3 brief) || return 1
+  speed_summary <<<"$report" || return 1
+  if [[ ! -e $TDH_BASE/manager-update/journal && -f $TDH_STATE ]] &&
+     grep -Fxq 'INSTALL_PHASE=ready' "$TDH_STATE"; then
+    quality_runtime speed <<<"$report" || warn "本次测速完成，近期记录无法读写。"
+  fi
+}
+
+quality_runtime() {
+  python3 -I - "$1" "$TDH_BASE/quality" "$TDH_ROLE" 3<&0 <<'TDH_QUALITY_PY'
+"""Local, role-specific 30-minute quality window. Store numeric aggregates only."""
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import stat
+from statistics import median
+import sys
+import tempfile
+import time
+
+LABELS = {'user-direct':'用户到单机', 'direct-upstream':'单机到上游',
+          'user-entry':'用户到入口','entry-backend-1':'入口到后端 1',
+          'entry-backend-2':'入口到后端 2','backend-entry':'后端到入口',
+          'backend-upstream':'后端到上游'}
+PATHS = {'direct':('user-direct','direct-upstream'),
+         'entry':('user-entry','entry-backend-1','entry-backend-2'),
+         'backend1':('backend-entry','backend-upstream'),
+         'backend2':('backend-entry','backend-upstream')}
+STAGES = {'connect':'本机连接失败','handshake':'握手认证失败','reply':'应答无效或断开',
+          'connect_timeout':'本机连接超时','handshake_timeout':'握手超时',
+          'reply_timeout':'应答超时','local':'本机加密组件不可用','ok':'通过'}
+WINDOW = 1800
+LIMIT = 120
+
+
+def number(value,maximum=2**53):
+    if type(value) in (int,float) and 0<=value<=maximum and math.isfinite(value):
+        return value
+    return None
+
+
+def sample(report,role):
+    if report.get('role')!=role:
+        raise ValueError()
+    cpu = report.get('cpu') or {}
+    health = report.get('host_health') or {}
+    result = dict(busy=number(cpu.get('busy_percent'),100),steal=number(cpu.get('steal_percent'),100),
+                  core=number(report.get('hottest_cpu_percent'),100),mem=number(health.get('mem_avail_mb')),
+                  ct=number(health.get('conntrack_pct')),paths={})
+    for path in PATHS[role]:
+        group = report['tcp'].get(path,{})
+        count = number(group.get('count'))
+        if not count:
+            continue
+        rates = report.get('tcp_MBps',{}).get(path,{})
+        result['paths'][path] = dict(n=count,rtt=number(group.get('rtt_ms_median')),
+            queue=number(group.get('send_q_bytes')),retry=number(rates.get('retrans')),
+            rx=number(rates.get('rx_bytes')),tx=number(rates.get('tx_bytes')))
+    return result
+
+
+def probes(values,role):
+    if role not in ('direct','entry') or not isinstance(values,list) or len(values) not in (3,6):
+        raise ValueError()
+    if role=='direct' and len(values)!=3:
+        raise ValueError()
+    result = []
+    for row,(line,dc) in zip(values,[('A',1),('A',2),('A',5),('B',1),('B',2),('B',5)]):
+        if (row['line']!=line or type(row['dc']) is not int or row['dc']!=dc or row['stage'] not in STAGES
+                or number(row['ms'],60000) is None):
+            raise ValueError()
+        result.append(dict(line=line,dc=dc,stage=row['stage'],ms=row['ms'],
+                           hello_ms=number(row.get('hello_ms'),60000)))
+        if 'retried' in row:
+            if row['retried'] is not True:
+                raise ValueError()
+            result[-1]['retried'] = True
+    return result
+
+
+def check_summary(rows):
+    failed = [r for r in rows if r['stage']!='ok']
+    if not failed:
+        if any(r.get('retried') for r in rows):
+            return '首次检查有波动，复查已全部通过。若频繁出现，请对照测速记录检查延迟和重传。'
+        return '全部应答通过。仅覆盖本机代理至受测 DC，公网接入和其他 DC 仍需客户端验证。'
+    if any(r['stage']=='local' for r in failed):
+        return '本机无法完成检查，请核对 OpenSSL。'
+    lines = {r['line'] for r in failed}
+    dcs = {r['dc'] for r in failed}
+    if len(rows)==6 and len(lines)==1:
+        line = next(iter(lines))
+        other = 'B' if line=='A' else 'A'
+        scope = '三个 DC 均' if len(failed)==3 else ','.join(f'DC{r["dc"]}' for r in failed)+' '
+        return f'线路 {line} {scope}失败。线路 {other} 三项通过，可优先使用。请检查线路 {line} 的配置和路由。'
+    if any(r['stage'].startswith('connect') for r in failed):
+        return '本机连接未成功，请先核对代理监听。'
+    if len(rows)==6 and len(failed)==2 and len(dcs)==1 and len(lines)==2:
+        return f'两条线路到 DC{next(iter(dcs))} 均失败，其余 DC 通过。请复查该 DC 的上游连接。'
+    if any(r['stage'].startswith('handshake') for r in failed):
+        return '握手未通过，请检查域名、节点时间和各后端 a status 中的 TLS 维护提醒。'
+    return '握手已通过，未收到完整有效应答。请复测对应 DC 并检查上游连接。'
+
+
+def show_check(rows):
+    print('  MTProxy 业务检查 · 本机入口')
+    for r in rows:
+        detail = f"握手 {r['hello_ms']} ms  " if r['hello_ms'] is not None else ''
+        retry = ('（复查恢复）' if r['stage']=='ok' else '（复查仍失败）') if r.get('retried') else ''
+        print(f"  {r['line']}  DC{r['dc']}    {STAGES[r['stage']]}    {detail}耗时 {r['ms']} ms{retry}")
+    print('  '+check_summary(rows))
+
+
+def validate_event(row,role):
+    """Do not copy arbitrary fields forward or display untrusted data as metrics."""
+    if type(row['at']) is not int:
+        raise ValueError()
+    if 'checks' in row:
+        if set(row)!={'at','checks'} or probes(row['checks'],role)!=row['checks']:
+            raise ValueError()
+        return
+    if set(row)!={'at','paths','busy','core','steal','mem','ct'}:
+        raise ValueError()
+    for key in ('busy','core','steal','mem','ct'):
+        if row[key] is not None and number(row[key]) is None:
+            raise ValueError()
+    for path,group in row['paths'].items():
+        if path not in PATHS[role] or set(group)!={'n','queue','retry','rtt','rx','tx'}:
+            raise ValueError()
+        if not group['n'] or any(v is not None and number(v) is None for v in group.values()):
+            raise ValueError()
+
+
+def history(directory,role,now,event=None):
+    if role not in PATHS:
+        raise ValueError()
+    if event is None and not directory.exists() and not directory.is_symlink():
+        return []
+    if event is not None:
+        directory.mkdir(mode=0o700,exist_ok=True)
+    if directory.resolve()!=directory:
+        raise ValueError()
+    fd = os.open(directory,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid!=os.geteuid() or info.st_mode & 0o077:
+            raise ValueError()
+        fcntl.flock(fd,(fcntl.LOCK_EX if event else fcntl.LOCK_SH)|fcntl.LOCK_NB)
+        target = directory/'window.json'
+        rows = []
+        if target.exists() or target.is_symlink():
+            info = target.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1
+                    or info.st_mode & 0o077 or info.st_size>256*1024):
+                raise ValueError()
+            stored = json.loads(target.read_bytes())
+            if (stored['schema']!=1 or stored['role'] not in PATHS
+                    or not isinstance(stored['rows'],list) or len(stored['rows'])>LIMIT+31):
+                raise ValueError()
+            if stored['role']==role:
+                for row in stored['rows']:
+                    validate_event(row,role)
+                    if 0<=now-row['at']<WINDOW:
+                        rows.append(row)
+        if event is not None:
+            # One passive observation per minute, separate quota for manual business checks.
+            if 'paths' in event:
+                rows = [r for r in rows if 'paths' not in r or r['at']//60!=now//60]
+            item = dict(event,at=now)
+            validate_event(item,role)
+            rows.append(item)
+            rows = sorted([r for r in rows if 'paths' in r][-31:]+
+                          [r for r in rows if 'checks' in r][-LIMIT:],key=lambda r:r['at'])
+            raw = json.dumps(dict(schema=1,role=role,rows=rows),separators=(',',':'),allow_nan=False).encode()
+            if len(raw)>256*1024:
+                raise ValueError()
+            with tempfile.NamedTemporaryFile(dir=directory,delete=False) as temp:
+                try:
+                    temp.write(raw)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                    os.replace(temp.name,target)
+                    os.fsync(fd)
+                finally:
+                    Path(temp.name).unlink(missing_ok=True)
+        return rows
+    finally:
+        os.close(fd)
+
+
+def percentile(values):
+    return sorted(values)[math.ceil(len(values)*.95)-1]
+
+
+def last_check(rows,now):
+    latest = next((r for r in reversed(rows) if 'checks' in r),None)
+    if not latest:
+        return
+    checks = latest['checks']
+    passed = sum(r['stage']=='ok' for r in checks)
+    age = (now-latest['at'])//60
+    hint = '，用 a probe 或面板 5 → 4 复查' if passed<len(checks) else (
+        '，复查后恢复' if any(c.get('retried') for c in checks) else '')
+    print(f'  业务检查    {age} 分钟前，应答通过 {passed}/{len(checks)}'+hint)
+
+
+def summarize(rows,role,now,brief=False):
+    samples = [r for r in rows if 'paths' in r]
+    checks = [r for r in rows if 'checks' in r]
+    if brief and len(samples)<2 and not checks:
+        return
+    print(f'  最近 30 分钟 · {len(samples)} 个采样分钟 · {len(checks)} 次手动业务检查')
+    if not rows:
+        print('  暂无记录。运行 a quality sample 或测速时会自动采样，可用 a quality on 或面板 5 → 3 开启定时采样。')
+        return
+    if checks:
+        latest = checks[-1]
+        age = (now-latest['at'])//60
+        bad = sum(any(r['stage']!='ok' for r in item['checks']) for item in checks)
+        recovered = sum(all(r['stage']=='ok' for r in item['checks']) and
+                        any(r.get('retried') for r in item['checks']) for item in checks)
+        print(f'  业务异常 {bad}/{len(checks)} 次，复查恢复 {recovered} 次，最近检查在 {age} 分钟前')
+        if brief and any(r['stage']!='ok' for r in latest['checks']):
+            print('  '+check_summary(latest['checks']))
+        if not brief:
+            for line in 'AB':
+                group = [r for event in checks for r in event['checks'] if r['line']==line]
+                times = [r['ms'] for r in group if r['stage']=='ok']
+                if group:
+                    tail = f'，成功耗时 P95 {percentile(times):.0f} ms' if len(times)>=5 else ''
+                    print(f'  线路 {line}    应答通过 {len(times)}/{len(group)}{tail}')
+    if not samples:
+        return
+    if not brief:
+        print(f"  最近采样 {(now-samples[-1]['at'])//60} 分钟前，缺失的分钟不计入统计。")
+    hints = []
+    for path in PATHS[role]:
+        group = [(r['at'],r['paths'][path]) for r in samples if path in r['paths']]
+        rtts = [(t,p['rtt']) for t,p in group if p['rtt'] is not None]
+        values = [v for _,v in rtts]
+        recent = [v for t,v in rtts if now-t<300]
+        past = [v for t,v in rtts if now-t>=300]
+        label = LABELS[path]
+        if brief and len(values)>=2 and rtts[-1][0]==now:
+            print(f'  {label}    本次 RTT {values[-1]:.1f} ms    此前 {len(values)-1} 次中位 {median(values[:-1]):.1f} ms')
+        if not brief and group:
+            detail = f'RTT 中位 {median(values):.1f} ms' if values else '无 RTT 样本'
+            if len(values)>=5:
+                detail += f'，P95 {percentile(values):.1f} ms'
+            retries = [p['retry'] for _,p in group if p['retry'] is not None]
+            if retries:
+                detail += f'，{len(retries)} 个窗口共重传 {sum(retries):.0f} 次'
+            queued = [p['queue'] for _,p in group if p['queue'] is not None]
+            if queued:
+                detail += f'，峰值排队 {max(queued)/1048576:.2f} MiB'
+            print(f'  {label}（{len(group)} 次）  {detail}')
+            peaks = []
+            for field,direction in [('rx','收'),('tx','发')]:
+                rates = [p[field] for _,p in group if p[field] is not None]
+                if rates:
+                    peaks.append(f'{direction} {max(rates):.2f} MB/s')
+            if peaks:
+                print('    持续连接采样峰值  '+'  '.join(peaks))
+        issues = []
+        if len(past)>=5 and len(recent)>=3 and median(recent)>=max(1.5*median(past),median(past)+20):
+            issues.append(f'近 5 分钟 RTT 中位数由 {median(past):.0f} 升至 {median(recent):.0f} ms')
+        latest = [p for t,p in group if now-t<300]
+        if sum((p['retry'] or 0)>=5 for p in latest)>=3:
+            issues.append('至少 3 个窗口有多次重传')
+        if sum((p['queue'] or 0)>=4194304 for p in latest)>=3:
+            issues.append('至少 3 个窗口排队达到 4 MiB')
+        if issues:
+            hints.append(label+'，'+'，'.join(issues)+'。')
+    if not any(r['paths'] for r in samples):
+        print('  未采到活跃代理连接，无法评估链路延迟。')
+    recent = [r for r in samples if now-r['at']<300]
+    if sum(r['mem'] is not None and r['mem']<128 for r in recent)>=3:
+        hints.append('近 5 分钟至少 3 次可用内存低于 128 MiB，请检查内存占用和系统日志。')
+    for key,limit,label in [('steal',5,'虚拟机 CPU 等待'),('busy',85,'整机 CPU 使用率'),
+                            ('core',90,'最忙单核使用率'),('ct',80,'连接跟踪占用')]:
+        values = [r[key] for r in samples if r[key] is not None]
+        if not brief and values:
+            print(f'  {label}    中位 {median(values):.1f}%    峰值 {max(values):.1f}%')
+        if sum((r[key] or 0)>=limit for r in recent)>=3:
+            hints.append(f'{label}近 5 分钟至少 3 次达到 {limit}%，请对照 a perf 检查本机资源。')
+    for hint in hints:
+        print('  关注  '+hint)
+    if not brief:
+        print('  RTT 按每次连接中位数统计。重传仅覆盖采样窗口中的持续连接，不能外推整段时间。')
+
+
+def main(action,directory,role):
+    now = int(time.time())
+    event = None
+    if action in ('tick','sample','speed','probe'):
+        with os.fdopen(3) as stream:
+            data = json.load(stream)
+        if action=='probe':
+            event = dict(checks=probes(data,role))
+            show_check(event['checks'])
+        else:
+            if action=='speed':
+                role = data['role']
+            event = sample(data,role)
+    elif action not in ('show','last'):
+        raise ValueError()
+    try:
+        rows = history(directory,role,now,event)
+    except (OSError,KeyError,TypeError,ValueError,AttributeError,RecursionError):
+        if action!='probe':
+            raise
+        print('  本次结果未保存，请检查本机质量记录。',file=sys.stderr)
+    if action=='probe':
+        return int(any(r['stage']!='ok' for r in event['checks']))
+    if action=='last':
+        last_check(rows,now)
+        return 0
+    if action!='tick':
+        summarize(rows,role,now,action=='speed')
+    return 0
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main(sys.argv[1],Path(sys.argv[2]),sys.argv[3]))
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError,RecursionError):
+        sys.exit('本机质量样本或记录无法核实，已保留原文件。')
+TDH_QUALITY_PY
+}
+
+entry_probe_listener() {
+  local master listeners pid
+  master=$(timeout 2 systemctl show telemt-dual-hop-haproxy.service -p MainPID --value) || return 1
+  [[ $master =~ ^[1-9][0-9]*$ && /proc/$master/exe -ef /usr/sbin/haproxy ]] || return 1
+  listeners=$(timeout 2 ss -H -ltnp 'sport = :443') || return 1
+  [[ $listeners != *$'\n'* && $(awk '{print $4}' <<<"$listeners") == 0.0.0.0:443 ]] || return 1
+  [[ $listeners =~ pid=([0-9]+), ]] || return 1
+  pid=${BASH_REMATCH[1]}
+  [[ /proc/$pid/exe -ef /usr/sbin/haproxy ]] || return 1
+  [[ $pid == "$master" || $(awk '/^PPid:/{print $2}' "/proc/$pid/status") == "$master" ]]
+}
+
+probe_routes() {
+  local domain_a domain_b
+  load_stealth_policy
+  domain_a=${STEALTH_DOMAIN_A:-$TDH_DOMAIN_A}
+  domain_b=$TDH_DOMAIN_B
+  if (( STEALTH_ACTIVE )) && [[ -n $STEALTH_LINK_HOST || -n $STEALTH_DOMAIN_A ]]; then
+    domain_b=${STEALTH_DOMAIN_B:-$domain_a}
+  fi
+  printf '%s %s\n' "$domain_a" "$SECRET_A"
+  if [[ $TDH_ROLE == entry && $domain_b != "$domain_a" ]]; then
+    printf '%s %s\n' "$domain_b" "$SECRET_B"
+  fi
+}
+
+business_check() {
+  local result
+  case $TDH_ROLE in
+    direct) telemt_listener_is_owned 0.0.0.0 443 || die "无法确认单机代理监听，请先运行 a diagnose。" ;;
+    entry) entry_probe_listener || die "无法确认入口监听归属，请先运行 a diagnose。" ;;
+    *) die "后端只接受入口转发。请在入口运行 a probe 或在入口面板 5 → 4 检查。" ;;
+  esac
+  # Secrets pass over a private pipe, never argv, environment or the history file.
+  result=$(probe_routes | timeout -k 1 12 python3 -I - 3<&0 <<'TDH_PROBE_PY'
+"""One bounded MTProxy interoperability check, through the managed local listener only."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as c
+import hashlib
+import hmac
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import sys
+import time
+
+
+class TransportError(Exception):
+    pass
+
+
+def ctr(material, secret, data):
+    """One AES-256-CTR stream using Debian's OpenSSL 3 EVP. Never pass keys to a CLI."""
+    if len(material) != 48 or len(secret) != 16 or not 0 < len(data) <= 32768:
+        raise TransportError()
+    key = hashlib.sha256(material[:32] + secret).digest()
+    try:
+        lib = c.CDLL('libcrypto.so.3')
+        ptr = c.c_void_p
+        for name, result, args in (
+            ('EVP_CIPHER_CTX_new', ptr, []), ('EVP_CIPHER_CTX_free', None, [ptr]),
+            ('EVP_aes_256_ctr', ptr, []),
+            ('EVP_EncryptInit_ex2', c.c_int, [ptr, ptr, ptr, ptr, ptr]),
+            ('EVP_EncryptUpdate', c.c_int, [ptr, ptr, c.POINTER(c.c_int), ptr, c.c_int]),
+            ('EVP_EncryptFinal_ex', c.c_int, [ptr, ptr, c.POINTER(c.c_int)]),
+        ):
+            fn = getattr(lib,name)
+            fn.restype,fn.argtypes = result,args
+        ctx = lib.EVP_CIPHER_CTX_new()
+        if not ctx:
+            raise TransportError()
+        try:
+            out = c.create_string_buffer(len(data)+32)
+            n,tail = c.c_int(),c.c_int()
+            cipher = lib.EVP_aes_256_ctr()
+            if (not cipher or lib.EVP_EncryptInit_ex2(ctx,cipher,key,material[32:],None) != 1
+                    or lib.EVP_EncryptUpdate(ctx,out,c.byref(n),data,len(data)) != 1
+                    or n.value != len(data)
+                    or lib.EVP_EncryptFinal_ex(ctx,c.byref(out,n.value),c.byref(tail)) != 1
+                    or tail.value):
+                raise TransportError()
+            return out.raw[:n.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
+    except (OSError,AttributeError,c.ArgumentError):
+        raise TransportError() from None
+
+
+class Connection:
+    def __init__(self,sock,deadline):
+        self.sock,self.deadline = sock,deadline
+
+    def budget(self):
+        remaining = self.deadline-time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        self.sock.settimeout(remaining)
+
+    def read(self,size):
+        data = bytearray()
+        while len(data)<size:
+            self.budget()
+            chunk = self.sock.recv(size-len(data))
+            if not chunk:
+                raise EOFError()
+            data.extend(chunk)
+        return bytes(data)
+
+    def send(self,data):
+        self.budget()
+        self.sock.sendall(data)
+
+    def record(self,kind):
+        header = self.read(5)
+        size, = struct.unpack('!H',header[3:])
+        if header[:3] != bytes([kind,3,3]) or not 0 < size <= 16640:
+            raise ValueError()
+        return header+self.read(size)
+
+
+def handshake(conn,domain,secret):
+    out = ssl.MemoryBIO()
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(ssl.MemoryBIO(),out,server_hostname=domain)
+    try:
+        client.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    hello = bytearray(out.read())
+    if len(hello)<43 or hello[0]!=22 or hello[5]!=1:
+        raise TransportError()
+    hello[11:43] = bytes(32)
+    digest = bytearray(hmac.digest(secret,hello,'sha256'))
+    digest[28:] = bytes(a^b for a,b in zip(digest[28:],struct.pack('<I',int(time.time()))))
+    hello[11:43] = digest
+    conn.send(hello)
+    # Match the desktop client's three-record boundary, independent of recv fragmentation.
+    first = conn.record(22)
+    if len(first)<43 or first[5]!=2 or conn.record(20)!=b'\x14\x03\x03\x00\x01\x01':
+        raise ValueError()
+    flight = first[:11]+bytes(32)+first[43:]+b'\x14\x03\x03\x00\x01\x01'+conn.record(23)
+    if not hmac.compare_digest(first[11:43],hmac.digest(secret,digest+flight,'sha256')):
+        raise ValueError()
+
+
+def record(data):
+    return struct.pack('!BBBH',23,3,3,len(data))+data
+
+
+def check_reply(frame,nonce):
+    if len(frame)<72 or frame[:8] != bytes(8):
+        raise ValueError()
+    size, = struct.unpack_from('<I',frame,16)
+    body = frame[20:20+size]
+    if (size%4 or len(body)!=size or len(frame)-20-size>15
+            or body[:4]!=struct.pack('<I',0x05162463)
+            or not hmac.compare_digest(body[4:20],nonce)):
+        raise ValueError()
+    # Validate the TL envelope without inspecting pq or constructing an authorization key.
+    if len(body)<37 or not 1<=body[36]<=16:
+        raise ValueError()
+    pos = (37+body[36]+3)&~3
+    if pos+8>size:
+        raise ValueError()
+    vector,count = struct.unpack_from('<II',body,pos)
+    if vector!=0x1cb5c415 or not 1<=count<=64 or pos+8+8*count!=size:
+        raise ValueError()
+
+
+def round_trip(conn,secret,dc):
+    raw = bytearray(os.urandom(64))
+    raw[0],raw[4:8],raw[56:62] = 0xaa,b'\x01\x02\x03\x04',b'\xdd'*4+struct.pack('<h',dc)
+    material = bytes(raw[8:56])
+    nonce = os.urandom(16)
+    msg_id = int(time.time()*2**32)&~3
+    body = struct.pack('<QQII',0,msg_id,20,0xbe7e8ef1)+nonce
+    wire = ctr(material,secret,bytes(raw)+struct.pack('<I',len(body))+body)
+    conn.send(b'\x14\x03\x03\x00\x01\x01'+record(raw[:56]+wire[56:64])+record(wire[64:]))
+    # The first reply is small. Bound records, total ciphertext and wall time independently.
+    encrypted = b''
+    for _ in range(16):
+        encrypted += conn.record(23)[5:]
+        if len(encrypted)>32768:
+            raise ValueError()
+        if len(encrypted)<4:
+            continue
+        clear = ctr(material[::-1],secret,encrypted)
+        length, = struct.unpack_from('<I',clear)
+        if not 72<=length<=4096:
+            raise ValueError()
+        if len(clear)>=length+4:
+            check_reply(clear[4:4+length],nonce)
+            return
+    raise ValueError()
+
+
+def probe(task,deadline=None):
+    line,domain,secret,dc = task
+    start = time.monotonic()
+    phase = 'connect'
+    row = dict(line=line,dc=dc)
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            conn = Connection(sock,min(start+8,deadline) if deadline is not None else start+8)
+            conn.budget()
+            sock.connect(('127.0.0.1',443))
+            phase = 'handshake'
+            handshake(conn,domain,secret)
+            row['hello_ms'] = round((time.monotonic()-start)*1000)
+            phase = 'reply'
+            round_trip(conn,secret,dc)
+            phase = 'ok'
+    except TimeoutError:
+        phase += '_timeout'
+    except TransportError:
+        phase = 'local'
+    except (ValueError,EOFError,OSError,struct.error):
+        pass
+    return dict(row,stage=phase,ms=round((time.monotonic()-start)*1000))
+
+
+def run(source):
+    tasks = []
+    lines = source.read(1024).splitlines()
+    if len(lines) not in (1,2):
+        raise ValueError()
+    for line,pair in zip('AB',lines):
+        domain,secret = pair.split()
+        if not re.fullmatch('[a-z0-9.-]{1,253}',domain) or not re.fullmatch('[0-9a-f]{32}',secret):
+            raise ValueError()
+        tasks.extend((line,domain,bytes.fromhex(secret),dc) for dc in (1,2,5))
+    deadline = time.monotonic()+10
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rows = list(pool.map(probe,tasks))
+        retry = [i for i,r in enumerate(rows) if r['stage'] not in ('ok','local')]
+        if retry and deadline-time.monotonic()>1:
+            time.sleep(.2)
+            second = pool.map(lambda i:probe(tasks[i],deadline),retry)
+            for i,row in zip(retry,second):
+                rows[i] = dict(row,retried=True)
+        return rows
+
+
+if __name__=='__main__':
+    try:
+        with os.fdopen(3,encoding='ascii') as source:
+            print(json.dumps(run(source)))
+    except Exception:
+        sys.exit('无法执行本机业务检查，请核对配置和 OpenSSL。')
+TDH_PROBE_PY
+  ) || die "业务检查未完成，请确认本机配置和 OpenSSL。"
+  quality_runtime probe <<<"$result"
+}
+
+quality_unit() {
+  if [[ $1 == service ]]; then
+    cat <<EOF
+# Telemt Dual-Hop local quality v1
+[Unit]
+Description=Telemt local aggregate sample
+ConditionPathExists=$TDH_STATE
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/grep -Fxq INSTALL_PHASE=ready $TDH_STATE
+ExecCondition=/usr/bin/grep -Fxq "# TDH_QUALITY=1" $TDH_MANAGER
+ExecStart=$TDH_MANAGER --quality-tick
+TimeoutStartSec=20s
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$TDH_BASE/quality
+MemoryMax=96M
+TasksMax=16
+EOF
+  else
+    cat <<'EOF'
+# Telemt Dual-Hop local quality v1
+[Unit]
+Description=Telemt local quality timer
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=3s
+[Install]
+WantedBy=timers.target
+EOF
+  fi
+}
+
+quality_installed() {
+  [[ -e /etc/systemd/system/telemt-quality.timer || -e /etc/systemd/system/telemt-quality.service ]]
+}
+
+quality_last_check() {
+  if [[ -f $TDH_BASE/quality/window.json && ( $TDH_ROLE == entry || $TDH_ROLE == direct ) ]]; then
+    quality_runtime last || warn "上次业务检查记录无法核实。"
+  fi
+}
+
+quality_timer() {
+  local action=$1 suffix path dir=/etc/systemd/system
+  for suffix in service timer; do
+    path="$dir/telemt-quality.$suffix"
+    if [[ -e $path || -L $path ]]; then
+      if ! trusted_local_file "$path" || ! cmp -s "$path" <(quality_unit "$suffix"); then
+        die "同名质量采样单元不属于当前模板，已保留，请人工核对。"
+      fi
+    fi
+    if [[ -e /run/systemd/system/telemt-quality.$suffix || -e /usr/lib/systemd/system/telemt-quality.$suffix ||
+          -e $path.d || -e /run/systemd/system/telemt-quality.$suffix.d ]]; then
+      die "检测到同名服务或外部覆盖配置，已保留。"
+    fi
+  done
+  if [[ $action == off ]]; then
+    if ! quality_installed; then
+      info "未开启定时采样。"
+      return 0
+    fi
+    if [[ -f $dir/telemt-quality.timer ]]; then systemctl disable --now telemt-quality.timer; fi
+    if [[ -f $dir/telemt-quality.service ]]; then systemctl stop telemt-quality.service; fi
+    rm -f -- "$dir/telemt-quality."{timer,service}
+    systemctl daemon-reload
+    ok "已停止定时采样，保留本机近期记录。"
+    return 0
+  fi
+  if [[ ! -e $TDH_BASE/quality ]]; then mkdir -m 0700 -- "$TDH_BASE/quality"; fi
+  trusted_local_directory "$TDH_BASE/quality" && [[ $(stat -c %a "$TDH_BASE/quality") == 700 ]] ||
+    die "质量记录目录权限异常。"
+  for suffix in service timer; do
+    quality_unit "$suffix" | write_private_file "$dir/telemt-quality.$suffix" 0644
+  done
+  systemctl daemon-reload
+  if ! systemctl enable --now telemt-quality.timer || ! systemctl is-active --quiet telemt-quality.timer; then
+    die "定时器未启动，请检查 telemt-quality.timer，修复后重试 a quality on 或用 a quality off 撤销。"
+  fi
+  ok "已开启每分钟 3 秒本机采样。不主动连接 Telegram，不发送通知。"
+}
+
+quality_command() {
+  local action=${1:-show}
+  case $action in
+    show)
+      if quality_installed; then
+        if systemctl is-active --quiet telemt-quality.timer; then
+          printf '  本机定时采样    已开启\n'
+        else
+          printf '  本机定时采样    未运行，请检查 telemt-quality.timer\n'
+        fi
+      else
+        printf '  本机定时采样    未开启（a quality on）\n'
+      fi
+      quality_runtime show ;;
+    sample|tick) performance_report 3 brief | quality_runtime "$action" ;;
+    on|off) quality_timer "$action" ;;
+    *) die "用法：a quality [sample|on|off]" ;;
+  esac
+}
+
+panel_quality_view() {
+  quality_command show
+  printf '\n'
+  if quality_installed && systemctl is-active --quiet telemt-quality.timer 2>/dev/null; then
+    if confirm_yn '是否关闭每分钟定时采样（保留现有记录）？' n; then
+      quality_timer off
+    fi
+  else
+    if confirm_yn '是否开启每分钟 3 秒本机定时采样（不连 Telegram）？' n; then
+      quality_timer on
+    fi
+  fi
 }
 
 speed_panel() {
@@ -8863,7 +9853,7 @@ def haproxy():
         return [{k: r[k] for k in ("pxname", "svname", "status") if k in r} |
                 {k: integer(r.get(k, "")) for k in ("qcur", "qmax", "scur", "smax", "slim", "bin", "bout",
                  "econ", "eresp", "wretr", "wredis", "chkfail", "chkdown", "downtime", "qtime", "ctime", "rtime", "ttime")}
-                for r in rows if r.get("pxname") in ("mtp_tls", "telemt_a", "telemt_b", "telemt_health", "tls_fallback_unknown")
+                for r in rows if r.get("pxname") in ("mtp_tls", "telemt_a", "telemt_a_spillover", "telemt_b", "telemt_health", "tls_fallback_unknown")
                 and r.get("svname") in ("FRONTEND", "BACKEND", "vps1", "vps2", "apple_unknown", "apple_a", "apple_b")
                 and re.fullmatch(r"[A-Z0-9 /()+_-]{1,40}|DOWN \(agent\)", r.get("status", ""))]
     except (OSError, ValueError, UnicodeError):
@@ -9154,6 +10144,7 @@ retain_services() {
     restore:kept|restore:restoring) INSTALL_PHASE=restoring; save_state ;;
   esac
   if [[ $action == keep ]]; then
+    if quality_installed; then systemctl stop telemt-quality.timer telemt-quality.service; fi
     if [[ $KEEP_MONITOR == 1 ]]; then monitor_command stop; fi
     if [[ $KEEP_WATCH == 1 ]]; then systemctl disable --now "$TDH_WATCH.timer"; fi
     for item in "${units[@]}" "${tunnels[@]}"; do
@@ -9184,6 +10175,7 @@ retain_services() {
   esac
   if [[ $KEEP_WATCH == 1 ]]; then systemctl enable --now "$TDH_WATCH.timer"; fi
   if [[ $KEEP_MONITOR == 1 ]]; then monitor_command start; fi
+  if quality_installed && systemctl is-enabled --quiet telemt-quality.timer; then systemctl start telemt-quality.timer; fi
   KEEP_WATCH=0 KEEP_MONITOR=0
   INSTALL_PHASE=ready
   save_state
@@ -9196,6 +10188,7 @@ uninstall_all() {
   read -r -p "输入 UNINSTALL 确认卸载本脚本创建的服务：" confirm </dev/tty || true
   [[ $confirm == UNINSTALL ]] || { warn "已取消。"; return 0; }
   panel_relock_if_interactive
+  if quality_installed; then quality_timer off; fi
   if [[ -e /var/lib/telemt-monitor/settings.json ]]; then monitor_command purge; fi
   if queue_is_configured; then manage_queue disable --maintenance; fi
   if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
@@ -9678,19 +10671,22 @@ ENTRY_FULL = '入口连接已满，新连接可能超时'
 
 
 def entry_health(rows):
+    active = {'telemt_a', 'telemt_b'}
     routes = {}
     totals = {}
     frontend = None
     for row in csv.DictReader(rows):
         name, server = row.get('pxname'), row.get('svname')
-        if server == 'BACKEND' and name in ('telemt_a', 'telemt_b', 'tls_fallback_unknown'):
+        if name == 'telemt_a_spillover':
+            active.add(name)
+        if server == 'BACKEND' and (name in active or name == 'tls_fallback_unknown'):
             value = row.get('scur') or ''
             totals[name] = int(value) if name not in totals and re.fullmatch('[0-9]{1,9}', value) else None
         if (name, server) == ('mtp_tls', 'FRONTEND'):
             if frontend is not None:
                 return '入口状态未核实'
             frontend = row
-        if name in ('telemt_a', 'telemt_b') and server in ('vps1', 'vps2'):
+        if name in active and server in ('vps1', 'vps2'):
             if (name, server) in routes:
                 return '后端状态未核实'
             routes[name,server] = row.get('status') == 'UP'
@@ -9700,9 +10696,9 @@ def entry_health(rows):
     if limit <= 0 or frontend.get('status') != 'OPEN':
         return '入口监听异常'
     missing = [name for key,name in [('vps1','A'),('vps2','B')]
-               if not all(routes.get((route,key)) for route in ('telemt_a','telemt_b'))]
+               if not all(routes.get((route,key)) for route in active)]
     issue = ''
-    if len(routes) != 4:
+    if len(routes) != 2 * len(active):
         issue = '后端状态未核实'
     elif missing:
         issue = '后端 '+ '、'.join(missing) + ' 异常或维护中' + ('，另一台仍可接流' if len(missing)==1 else '')
@@ -9711,8 +10707,9 @@ def entry_health(rows):
     if used * 10 >= limit * 9:
         level = ENTRY_FULL if used >= limit else ENTRY_HIGH
         detail = f'入口 {used}/{limit}'
-        if len(totals) == 3 and None not in totals.values():
-            detail += (f"  A {totals['telemt_a']}  B {totals['telemt_b']}"
+        if len(totals) == len(active)+1 and None not in totals.values():
+            line_a = totals['telemt_a'] + totals.get('telemt_a_spillover', 0)
+            detail += (f"  A {line_a}  B {totals['telemt_b']}"
                        f"  默认回落 {totals['tls_fallback_unknown']}")
             # HAProxy samples the rows sequentially. Avoid a negative estimate.
             if used >= sum(totals.values()):
@@ -10881,13 +11878,15 @@ panel_entry_health() {
   if [[ -S /run/telemt-dual-hop/haproxy.sock ]] &&
       summary=$(printf 'show stat\n' | timeout 2 socat - UNIX-CONNECT:/run/telemt-dual-hop/haproxy.sock 2>/dev/null |
         awk -F, '
-          ($1=="telemt_a" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
+          $1=="telemt_a_spillover" { spill=1 }
+          ($1=="telemt_a" || $1=="telemt_a_spillover" || $1=="telemt_b") && ($2=="vps1" || $2=="vps2") {
+            if (++rows[$1,$2]>1) invalid[$2]=1
             seen[$2]++
             if ($18 ~ /^UP( |$)/) up[$2]++
           }
           function health(name) {
-            if (seen[name]!=2) return "未核实"
-            return up[name]==2 ? "正常" : "请检查"
+            if (invalid[name] || seen[name]!=2+spill) return "未核实"
+            return up[name]==2+spill ? "正常" : "请检查"
           }
           END {print health("vps1"), health("vps2")}'); then
     printf '  后端 A      %s\n  后端 B      %s\n' "${summary% *}" "${summary#* }"
@@ -10942,6 +11941,8 @@ panel_summary() {
   else
     domain_desc="${TDH_DOMAIN_A}（默认模板）"
   fi
+  quality_last_check
+  maintenance_notices
   printf '  伪装        %s%s\n' "$domain_desc" "$decoy_desc"
   if [[ $TDH_ROLE == entry ]]; then
     panel_entry_health
@@ -10959,7 +11960,7 @@ panel_summary() {
 }
 
 panel_run_health_check() {
-  diagnose
+  diagnose --panel || true
   if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
     local STEALTH_ACTIVE=0 STEALTH_DOMAIN_A="" STEALTH_DOMAIN_B="" STEALTH_LINK_HOST=""
     local STEALTH_DECOY_MODE=none STEALTH_DECOY_HOST=127.0.0.1 STEALTH_DECOY_PORT=8443
@@ -10998,14 +11999,35 @@ panel_restart_service() {
 }
 
 panel_health_menu() {
-  local PANEL_CHOICE
+  local PANEL_CHOICE tls_need=''
+  tls_need=$(tls_maintenance_needed || true)
   panel_header '故障检查与服务恢复'
   printf '  1. 一键健康检查\n'
-  printf '  2. 重启代理服务（会短暂断开现有连接）\n\n'
+  printf '  2. 重启代理服务（会短暂断开现有连接）\n'
+  printf '  3. 查看最近 30 分钟的线路质量\n'
+  if [[ $TDH_ROLE == entry || $TDH_ROLE == direct ]]; then
+    printf '  4. 经本机代理检查 Telegram 应答\n'
+  fi
+  case $tls_need in
+    refresh-tls) printf '  5. 修复旧版 TLS 票据（维护窗口）\n' ;;
+    rollback-tls) printf '  5. 恢复中断的 TLS 维护\n' ;;
+  esac
+  printf '\n'
   printf '  0. 返回\n'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE in
       1) panel_header '一键健康检查'; run_panel_action panel_run_health_check; return 0 ;;
+      3) panel_header '线路质量'; run_panel_action panel_quality_view; return 0 ;;
+      4)
+        if [[ $TDH_ROLE == backend* ]]; then panel_invalid; continue; fi
+        panel_header 'Telegram 应答检查'; run_panel_action business_check; return 0 ;;
+      5)
+        if [[ -z $tls_need ]]; then panel_invalid; continue; fi
+        if confirm_yn '确认执行 TLS 维护（必要时会重启本机核心，中转后端需先排空）？' n; then
+          panel_header 'TLS 兼容性维护'
+          run_panel_action manage_core "$tls_need" --maintenance
+        fi
+        return 0 ;;
       2)
         if confirm_yn '确认重启代理服务（会短暂断开现有连接）？' n; then
           panel_header '重启代理服务'
@@ -11207,8 +12229,8 @@ main() {
   case ${1:-} in
     -h|--help) usage; return ;;
     --self-test) self_test; return ;;
-    --apply-wg-offload) load_state || return 0; apply_wg_nic_offload; apply_live_fq_qdisc; return 0 ;;
-    --post-update-migrate) post_update_migrate; return ;;
+    --apply-wg-offload) validate_runtime_paths; require_root; load_state || return 0; apply_wg_nic_offload; return 0 ;;
+    --post-update-migrate) return 0 ;; # Pre-2.6.1 interactive updater calls again after commit.
     version|--version|-v) printf 'Telemt Dual-Hop %s\n' "$TDH_VERSION"; return ;;
   esac
   validate_runtime_paths
@@ -11220,13 +12242,42 @@ main() {
     [[ $INSTALL_PHASE == ready ]] || die "本机安装未完成。"
     # Signed v2.2.4/v2.2.5 managers call this again after replacing the file.
     # The staging path is read-only; only the installed update can migrate.
-    if [[ $TDH_ROLE == entry && ${BASH_SOURCE[0]} == "$TDH_MANAGER" &&
+    if [[ ${BASH_SOURCE[0]} == "$TDH_MANAGER" &&
           -f $TDH_BASE/manager-update/journal ]]; then
-      backend_maintenance upgrade-protection ''
+      local direction
+      direction=$(manager_transaction direction) || die "无法核实更新事务。"
+      if [[ $direction == forward ]]; then
+        if [[ $TDH_ROLE == entry ]]; then backend_maintenance upgrade-protection ''; fi
+        post_update_migrate
+        maintenance_notices
+      fi
     fi
     return
   fi
   if [[ ${1:-} == --monitor-tick ]]; then monitor_command tick; return; fi
+  if [[ ${1:-} == --quality-tick ]]; then
+    [[ ! -e $TDH_BASE/manager-update/journal && -f $TDH_STATE ]] || return 0
+    load_state || return 0
+    require_current_state
+    [[ $INSTALL_PHASE == ready ]] || return 0
+    quality_command tick
+    return
+  fi
+  if [[ ${1:-} == probe || ${1:-} == quality ]]; then
+    [[ ! -e $TDH_BASE/manager-update/journal ]] || die "管理器更新未完成，请先输入 a 恢复。"
+    acquire_lock
+    load_state || die "尚未安装。"
+    require_current_state
+    [[ $INSTALL_PHASE == ready ]] || die "请先完成安装。"
+    if [[ $1 == probe ]]; then
+      (( $# == 1 )) || die "用法：a probe"
+      if ! business_check; then exit 1; fi
+    else
+      (( $# <= 2 )) && [[ ${2:-show} != tick ]] || die "用法：a quality [sample|on|off]"
+      quality_command "${2:-show}"
+    fi
+    return
+  fi
   if [[ ${1:-} == --monitor-legacy-hook ]]; then monitor_command legacy-hook; return; fi
   if [[ ${1:-} == --direct-watch ]]; then
     direct_watch
@@ -11300,8 +12351,15 @@ main() {
     links) show_links ;;
     diagnose) diagnose ;;
     tls-check)
-      (( $# == 1 )) || die "用法：a tls-check"
-      check_entry_tls ;;
+      if (( $# == 1 )); then
+        check_entry_tls
+      elif (( $# == 2 )) && [[ $2 == --maintenance ]]; then
+        manage_core refresh-tls "$2"
+      elif (( $# == 3 )) && [[ $2 == --rollback && $3 == --maintenance ]]; then
+        manage_core rollback-tls "$3"
+      else
+        die "用法：a tls-check。需要修复旧票据时请参考 a status 的维护提醒。"
+      fi ;;
     update|upgrade|u) update_manager "${@:2}" ;;
     update-rollback) rollback_manager ;;
     core-upgrade|core-rollback)
@@ -11325,6 +12383,9 @@ main() {
     health-refresh|health-rollback)
       (( $# == 2 )) || die "用法：a $1 --maintenance"
       if [[ $1 == health-refresh ]]; then manage_core refresh-health "$2"; else manage_core rollback-health "$2"; fi ;;
+    tls-refresh|tls-rollback)
+      (( $# == 2 )) && [[ $2 == --maintenance ]] || die "用法：a $1 --maintenance"
+      if [[ $1 == tls-refresh ]]; then manage_core refresh-tls "$2"; else manage_core rollback-tls "$2"; fi ;;
     connect-refresh|connect-rollback)
       (( $# == 2 )) || die "用法：a $1 --maintenance"
       if [[ $1 == connect-refresh ]]; then manage_core refresh-connect "$2"; else manage_core rollback-connect "$2"; fi ;;
@@ -11336,8 +12397,8 @@ main() {
     wg-offload)
       load_state || die "尚未安装。"
       require_current_state
-      post_update_migrate
-      ok "已检查并按支持情况启用 rx-udp-gro-forwarding（含开机持久化）及当前网卡 fq 队列。" ;;
+      post_update_migrate manual
+      maintenance_notices ;;
     upstream) manage_upstream "${@:2}" ;;
     stealth) manage_stealth "${@:2}" ;;
     decoy) manage_decoy "${@:2}" ;;
