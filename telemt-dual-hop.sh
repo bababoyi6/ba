@@ -9,7 +9,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly TDH_VERSION="2.7.0"
+readonly TDH_VERSION="2.7.1"
 # TDH_QUALITY=1
 # TDH_MONITOR_FORMAT=1
 # TDH_SSH_LOGIN_HOOK=2
@@ -4653,7 +4653,14 @@ def _normalize_server_names(domain, extra_domains=None):
 
 
 def render_nginx_decoy(domain, cert, key, listens, webroot, http_port=None, extra_domains=None):
-    server_names = _normalize_server_names(domain, extra_domains)
+    all_domains = [validate_domain(domain)]
+    for item in extra_domains or ():
+        if not item:
+            continue
+        cleaned = validate_domain(item)
+        if cleaned not in all_domains:
+            all_domains.append(cleaned)
+    server_names = ' '.join(all_domains)
     cert = validate_safe_path(cert, '证书')
     key = validate_safe_path(key, '私钥')
     webroot = validate_safe_path(webroot, '静态站点目录')
@@ -4670,6 +4677,48 @@ def render_nginx_decoy(domain, cert, key, listens, webroot, http_port=None, extr
         validated_listens.append(f'{host}:{int(port_str)}')
     default_listens = '\n'.join(f'    listen {addr} ssl default_server;' for addr in validated_listens)
     site_listens = '\n'.join(f'    listen {addr} ssl;' for addr in validated_listens)
+    https_blocks = []
+    for idx, d in enumerate(all_domains):
+        doc_root = webroot if idx == 0 else f'{webroot}/sites/{d}'
+        sites_guard = '\n    location ^~ /sites/ {\n        return 404;\n    }\n' if idx == 0 else ''
+        https_blocks.append(f'''server {{
+{site_listens}
+    http2 on;
+    server_name {d};
+
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519:prime256v1:secp384r1;
+    ssl_session_tickets on;
+    ssl_session_timeout 1d;
+
+    gzip on;
+    gzip_types text/plain text/css application/json image/svg+xml;
+
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    root {doc_root};
+    index index.html;
+
+    error_page 404 /404.html;
+    location = /404.html {{
+        internal;
+    }}
+{sites_guard}
+    location /assets/ {{
+        add_header Cache-Control "public, max-age=86400" always;
+        try_files $uri =404;
+    }}
+
+    location / {{
+        try_files $uri $uri/ =404;
+    }}
+}}''')
+    https_section = '\n\n'.join(https_blocks)
     http_block = ''
     if http_port is not None:
         if not 1 <= int(http_port) <= 65535:
@@ -4703,43 +4752,7 @@ server {{
     ssl_reject_handshake on;
 }}
 
-server {{
-{site_listens}
-    http2 on;
-    server_name {server_names};
-
-    ssl_certificate {cert};
-    ssl_certificate_key {key};
-    ssl_protocols TLSv1.3;
-    ssl_ecdh_curve X25519:prime256v1:secp384r1;
-    ssl_session_tickets on;
-    ssl_session_timeout 1d;
-
-    gzip on;
-    gzip_types text/plain text/css application/json image/svg+xml;
-
-    server_tokens off;
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    add_header X-Content-Type-Options nosniff always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-
-    root {webroot};
-    index index.html;
-
-    error_page 404 /404.html;
-    location = /404.html {{
-        internal;
-    }}
-
-    location /assets/ {{
-        add_header Cache-Control "public, max-age=86400" always;
-        try_files $uri =404;
-    }}
-
-    location / {{
-        try_files $uri $uri/ =404;
-    }}
-}}
+{https_section}
 {http_block}'''
 
 
@@ -4772,7 +4785,7 @@ server {{
 '''
 
 
-def _decoy_archetype(domain):
+def _decoy_archetype(domain, exclude_arch=None, exclude_palette=None):
     import hashlib
     digest = hashlib.sha256(domain.encode('ascii')).digest()
     palettes = [
@@ -4855,19 +4868,26 @@ def _decoy_archetype(domain):
             ],
         },
     ]
-    return archetypes[digest[0] % len(archetypes)], palettes[digest[1] % len(palettes)], int(digest[2] % 900 + 100)
+    prefix = domain.split('.', 1)[0].lower()
+    if prefix in ('status', 'health', 'uptime', 'monitor', 'ping'):
+        arch_idx = 0
+    elif prefix in ('docs', 'doc', 'dev', 'api', 'sdk', 'ref', 'wiki', 'help', 'guide'):
+        arch_idx = 1
+    elif prefix in ('blog', 'notes', 'news', 'post', 'log', 'eng', 'journal', 'www'):
+        arch_idx = 2
+    elif prefix in ('portal', 'app', 'cloud', 'infra', 'console', 'cdn', 'static', 'assets', 'hub'):
+        arch_idx = 3
+    else:
+        arch_idx = digest[0] % len(archetypes)
+    pal_idx = digest[1] % len(palettes)
+    if exclude_arch is not None and arch_idx == exclude_arch:
+        arch_idx = (arch_idx + 1) % len(archetypes)
+    if exclude_palette is not None and pal_idx == exclude_palette:
+        pal_idx = (pal_idx + 1) % len(palettes)
+    return archetypes[arch_idx], palettes[pal_idx], int(digest[2] % 900 + 100), arch_idx, pal_idx
 
 
-def write_decoy_site(domain, webroot, extra_domains=None):
-    domain = validate_domain(domain)
-    webroot = validate_safe_path(webroot, '静态站点目录')
-    all_names = [domain]
-    for item in extra_domains or ():
-        if item:
-            cleaned = validate_domain(item)
-            if cleaned not in all_names:
-                all_names.append(cleaned)
-    arch, palette, build_num = _decoy_archetype(domain)
+def _write_single_decoy_site(domain, target_dir, arch, palette, build_num):
     fg, accent, bg, border, muted = palette
     host_label = domain
     parent_parts = domain.split('.')
@@ -5061,21 +5081,45 @@ footer {{
 '''
     robots_txt = 'User-agent: *\nDisallow: /internal/\nAllow: /\n'
 
-    assets_dir = os.path.join(webroot, 'assets')
+    assets_dir = os.path.join(target_dir, 'assets')
     os.makedirs(assets_dir, mode=0o755, exist_ok=True)
-    os.chmod(webroot, 0o755)
+    os.chmod(target_dir, 0o755)
     os.chmod(assets_dir, 0o755)
     files = {
-        os.path.join(webroot, 'index.html'): index_html,
-        os.path.join(webroot, '404.html'): not_found_html,
-        os.path.join(webroot, 'robots.txt'): robots_txt,
-        os.path.join(webroot, 'favicon.svg'): favicon,
+        os.path.join(target_dir, 'index.html'): index_html,
+        os.path.join(target_dir, '404.html'): not_found_html,
+        os.path.join(target_dir, 'robots.txt'): robots_txt,
+        os.path.join(target_dir, 'favicon.svg'): favicon,
         os.path.join(assets_dir, 'style.css'): css,
     }
     for path, content in files.items():
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(content)
         os.chmod(path, 0o644)
+
+
+def write_decoy_site(domain, webroot, extra_domains=None):
+    domain = validate_domain(domain)
+    webroot = validate_safe_path(webroot, '静态站点目录')
+    extra_list = []
+    for item in extra_domains or ():
+        if not item:
+            continue
+        cleaned = validate_domain(item)
+        if cleaned != domain and cleaned not in extra_list:
+            extra_list.append(cleaned)
+    arch, palette, build_num, primary_arch_idx, primary_pal_idx = _decoy_archetype(domain)
+    _write_single_decoy_site(domain, webroot, arch, palette, build_num)
+    if extra_list:
+        sites_root = os.path.join(webroot, 'sites')
+        os.makedirs(sites_root, mode=0o755, exist_ok=True)
+        os.chmod(sites_root, 0o755)
+        for extra in extra_list:
+            sub_dir = os.path.join(sites_root, extra)
+            e_arch, e_palette, e_build, _, _ = _decoy_archetype(
+                extra, exclude_arch=primary_arch_idx, exclude_palette=primary_pal_idx
+            )
+            _write_single_decoy_site(extra, sub_dir, e_arch, e_palette, e_build)
     return arch['kind']
 
 
@@ -6161,9 +6205,11 @@ tls_maintenance_needed() {
 }
 
 maintenance_notices() {
+  local path='5 → 5'
+  if [[ $TDH_ROLE == backend* ]]; then path='4 → 4'; fi
   case $(tls_maintenance_needed) in
-    rollback-tls) printf '维护提醒：TLS 维护中断。维护窗口在面板 5 → 5 恢复，或执行 a tls-check --rollback --maintenance。中转后端先排空。\n' ;;
-    refresh-tls) printf '维护提醒：旧 TLS 票据可能影响握手。维护窗口在面板 5 → 5 修复，或执行 a tls-check --maintenance。中转后端先排空。\n' ;;
+    rollback-tls) printf '维护提醒：TLS 维护中断。维护窗口在面板 %s 恢复，或执行 a tls-check --rollback --maintenance。中转后端先排空。\n' "$path" ;;
+    refresh-tls) printf '维护提醒：旧 TLS 票据可能影响握手。维护窗口在面板 %s 修复，或执行 a tls-check --maintenance。中转后端先排空。\n' "$path" ;;
   esac
   if [[ -f $TDH_BASE/manager-update/tuning.pending ]]; then
     printf '维护提醒：网卡优化未完全核实，检查 ethtool 和自定义网络设置后运行 a wg-offload。代理未重启。\n'
@@ -6208,6 +6254,69 @@ refresh_managed_sysctl_tuning() {
   fi
 }
 
+refresh_managed_decoy_site() {
+  local domain port acme_mode domain_b="" webroot=/var/www/telemt-decoy cert_dir="${TDH_BASE}/decoy"
+  local site_avail=/etc/nginx/sites-available/telemt-decoy.conf site_en=/etc/nginx/sites-enabled/telemt-decoy.conf
+  local cand backup need_refresh=0
+  local -a listen_args=() extra_http=() extra_domain_args=()
+  [[ $(id -u) -eq 0 ]] || return 0
+  case ${TDH_ROLE:-} in entry|direct) ;; *) return 0 ;; esac
+  if systemd-detect-virt --container --quiet 2>/dev/null; then return 0; fi
+  command -v nginx >/dev/null 2>&1 || return 0
+  trusted_local_file "${TDH_BASE}/decoy.managed" || return 0
+  [[ -f ${cert_dir}/fullchain.pem && -f ${cert_dir}/privkey.pem ]] || return 0
+  trusted_local_file "$site_avail" || return 0
+  [[ $(head -n 1 "$site_avail" 2>/dev/null || true) == '# Managed by Telemt Dual-Hop' ]] || return 0
+  read -r domain port acme_mode domain_b <"${TDH_BASE}/decoy.managed" || return 0
+  [[ -n $domain && $port =~ ^[0-9]+$ ]] || return 0
+  case $acme_mode in http01|cf-dns) ;; *) return 0 ;; esac
+  listen_args=(--listen "127.0.0.1:${port}")
+  if [[ $TDH_ROLE == entry ]]; then
+    if timeout 2 ip -4 addr show dev tdh1 2>/dev/null | grep -Fq '10.77.1.1/'; then
+      listen_args+=(--listen "10.77.1.1:${port}")
+    fi
+    if timeout 2 ip -4 addr show dev tdh2 2>/dev/null | grep -Fq '10.77.2.1/'; then
+      listen_args+=(--listen "10.77.2.1:${port}")
+    fi
+  fi
+  if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
+  if [[ -n $domain_b && $domain_b != "$domain" ]]; then extra_domain_args=(--extra-domain "$domain_b"); fi
+  cand=$(mktemp "${TDH_BASE}/.decoy-cand.XXXXXX") || return 0
+  if ! stealth_python render-nginx-decoy --domain "$domain" --cert "${cert_dir}/fullchain.pem" \
+       --key "${cert_dir}/privkey.pem" "${listen_args[@]}" --webroot "$webroot" \
+       "${extra_http[@]}" "${extra_domain_args[@]}" >"$cand" 2>/dev/null; then
+    rm -f -- "$cand"
+    return 0
+  fi
+  if ! cmp -s "$cand" "$site_avail"; then need_refresh=1; fi
+  if [[ -n $domain_b && $domain_b != "$domain" && ! -f ${webroot}/sites/${domain_b}/index.html ]]; then
+    need_refresh=1
+  fi
+  if (( ! need_refresh )); then
+    rm -f -- "$cand"
+    return 0
+  fi
+  (umask 022; stealth_python render-decoy-site --domain "$domain" --webroot "$webroot" "${extra_domain_args[@]}" >/dev/null) || true
+  backup=$(mktemp "${TDH_BASE}/.decoy-bak.XXXXXX") || { rm -f -- "$cand"; return 0; }
+  if ! cp -p -- "$site_avail" "$backup"; then
+    rm -f -- "$cand" "$backup"
+    return 0
+  fi
+  if chmod 0644 "$cand" && mv -fT -- "$cand" "$site_avail"; then
+    if [[ ! -L $site_en ]]; then ln -sfT -- "$site_avail" "$site_en" || true; fi
+    if timeout 5 nginx -t >/dev/null 2>&1; then
+      timeout 5 systemctl reload nginx.service >/dev/null 2>&1 || true
+    else
+      mv -fT -- "$backup" "$site_avail" || true
+      rm -f -- "$backup"
+      return 0
+    fi
+  else
+    rm -f -- "$cand"
+  fi
+  rm -f -- "$backup"
+}
+
 post_update_migrate() {
   local mode=${1:-update} pending="$TDH_BASE/manager-update/tuning.pending" failed=0 OFFLOAD_CHANGED=0 iface
   local -a interfaces=()
@@ -6216,6 +6325,7 @@ post_update_migrate() {
     return 0
   fi
   refresh_managed_sysctl_tuning
+  refresh_managed_decoy_site
   case $TDH_ROLE in
     entry) interfaces=(tdh1 tdh2) ;;
     backend1|backend2) interfaces=("$WG_INTERFACE") ;;
@@ -8204,6 +8314,7 @@ sync_entry_decoy_listeners() {
   [[ -n $domain && $port =~ ^[0-9]+$ ]] || return 0
   if [[ $acme_mode == http01 ]]; then extra_http=(--http-port 80); fi
   if [[ -n $domain_b && $domain_b != "$domain" ]]; then extra_domain_args=(--extra-domain "$domain_b"); fi
+  (umask 022; stealth_python render-decoy-site --domain "$domain" --webroot "$webroot" "${extra_domain_args[@]}" >/dev/null)
   install -d -m 0755 /etc/systemd/system/nginx.service.d
   cat >/etc/systemd/system/nginx.service.d/90-telemt-wg.conf <<'EOF'
 [Unit]
@@ -9021,7 +9132,8 @@ def summarize(rows,role,now,brief=False):
         return
     print(f'  最近 30 分钟 · {len(samples)} 个采样分钟 · {len(checks)} 次手动业务检查')
     if not rows:
-        print('  暂无记录。运行 a quality sample 或测速时会自动采样，可用 a quality on 或面板 5 → 3 开启定时采样。')
+        menu = 4 if role.startswith('backend') else 5
+        print(f'  暂无记录。运行 a quality sample 或测速时会自动采样，可用 a quality on 或面板 {menu} → 3 开启定时采样。')
         return
     if checks:
         latest = checks[-1]
@@ -11829,7 +11941,7 @@ reinstall_panel() {
 }
 
 menu_fresh() {
-  local PANEL_CHOICE arch host_brief
+  local PANEL_CHOICE arch host_brief relay_choice=2 reinstall_choice=3 default=1
   arch=$(uname -m)
   host_brief=$(panel_host_brief)
   panel_header '安装向导'
@@ -11837,38 +11949,44 @@ menu_fresh() {
   printf '  请选择要部署的模式：\n\n'
   if [[ $arch == x86_64 ]]; then
     printf '  1. 一台服务器       %s单机直连%s（推荐自有域名伪装）\n' "$C_GREEN" "$C_RESET"
+    printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，双线路独立链接 + 自动容灾）\n\n' "$C_CYAN" "$C_RESET"
+    printf '  3. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
   else
-    printf '  单机直连仅支持 x86_64\n'
+    relay_choice=1 reinstall_choice=2 default=0
+    printf '  （单机直连仅支持 x86_64）\n\n'
+    printf '  1. 三台服务器       %s中转集群%s（入口 + 双后端，双线路独立链接 + 自动容灾）\n\n' "$C_CYAN" "$C_RESET"
+    printf '  2. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
   fi
-  printf '  2. 三台服务器       %s中转集群%s（入口 + 双后端，双线路独立链接 + 自动容灾）\n\n' "$C_CYAN" "$C_RESET"
-  printf '  8. 重装 Debian 13   清空系统盘\n  0. 退出\n\n'
-  local default=0
-  if [[ $arch == x86_64 ]]; then default=1; fi
   while read_panel_choice '请选择' "$default"; do
-    case $PANEL_CHOICE in
-      1)
-        [[ $arch == x86_64 ]] || { panel_invalid; continue; }
-        wizard_install_direct ;;
-      2)
-        panel_header '三机中转'
-        printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
-          '  1. 安装入口       域名伪装向导 + 生成加入码' '  2. 安装后端 A     粘贴 A 加入码（自动同步伪装）' \
-          '  3. 安装后端 B     粘贴 B 加入码（自动同步伪装）' '' '  0. 返回'
-        while read_panel_choice '请选择' 0; do
-          case $PANEL_CHOICE in
-            1) wizard_install_entry ;;
-            2) run_panel_action install_backend backend1 ;;
-            3) run_panel_action install_backend backend2 ;;
-            0|q|Q) return 0 ;;
-            *) panel_invalid; continue ;;
-          esac
-          return 0
-        done ;;
-      8) run_panel_action reinstall_panel ;;
-      0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
-      *) panel_invalid; continue ;;
-    esac
-    return 0
+    if [[ $arch == x86_64 && $PANEL_CHOICE == 1 ]]; then
+      wizard_install_direct
+      return 0
+    elif [[ $PANEL_CHOICE == "$relay_choice" ]]; then
+      panel_header '三机中转'
+      printf '%s\n' '  顺序        入口 → 后端 A、B → 回入口录入回执' '' \
+        '  1. 安装入口       域名伪装向导 + 生成加入码' '  2. 安装后端 A     粘贴 A 加入码（自动同步伪装）' \
+        '  3. 安装后端 B     粘贴 B 加入码（自动同步伪装）' '' '  0. 返回'
+      while read_panel_choice '请选择' 0; do
+        case $PANEL_CHOICE in
+          1) wizard_install_entry ;;
+          2) run_panel_action install_backend backend1 ;;
+          3) run_panel_action install_backend backend2 ;;
+          0|q|Q) return 0 ;;
+          *) panel_invalid; continue ;;
+        esac
+        return 0
+      done
+      return 0
+    elif [[ $PANEL_CHOICE == "$reinstall_choice" ]]; then
+      run_panel_action reinstall_panel
+      return 0
+    elif [[ $PANEL_CHOICE == 0 || $PANEL_CHOICE == q || $PANEL_CHOICE == Q ]]; then
+      PANEL_EXIT_REQUESTED=1
+      return 0
+    else
+      panel_invalid
+      continue
+    fi
   done
 }
 
@@ -11999,7 +12117,8 @@ panel_restart_service() {
 }
 
 panel_health_menu() {
-  local PANEL_CHOICE tls_need=''
+  local PANEL_CHOICE tls_need='' tls_choice=5
+  if [[ $TDH_ROLE == backend* ]]; then tls_choice=4; fi
   tls_need=$(tls_maintenance_needed || true)
   panel_header '故障检查与服务恢复'
   printf '  1. 一键健康检查\n'
@@ -12009,8 +12128,8 @@ panel_health_menu() {
     printf '  4. 经本机代理检查 Telegram 应答\n'
   fi
   case $tls_need in
-    refresh-tls) printf '  5. 修复旧版 TLS 票据（维护窗口）\n' ;;
-    rollback-tls) printf '  5. 恢复中断的 TLS 维护\n' ;;
+    refresh-tls) printf '  %s. 修复旧版 TLS 票据（维护窗口）\n' "$tls_choice" ;;
+    rollback-tls) printf '  %s. 恢复中断的 TLS 维护\n' "$tls_choice" ;;
   esac
   printf '\n'
   printf '  0. 返回\n'
@@ -12019,10 +12138,19 @@ panel_health_menu() {
       1) panel_header '一键健康检查'; run_panel_action panel_run_health_check; return 0 ;;
       3) panel_header '线路质量'; run_panel_action panel_quality_view; return 0 ;;
       4)
-        if [[ $TDH_ROLE == backend* ]]; then panel_invalid; continue; fi
-        panel_header 'Telegram 应答检查'; run_panel_action business_check; return 0 ;;
+        if [[ $TDH_ROLE == entry || $TDH_ROLE == direct ]]; then
+          panel_header 'Telegram 应答检查'; run_panel_action business_check; return 0
+        elif [[ -n $tls_need ]]; then
+          if confirm_yn '确认执行 TLS 维护（必要时会重启本机核心，中转后端需先排空）？' n; then
+            panel_header 'TLS 兼容性维护'
+            run_panel_action manage_core "$tls_need" --maintenance
+          fi
+          return 0
+        else
+          panel_invalid; continue
+        fi ;;
       5)
-        if [[ -z $tls_need ]]; then panel_invalid; continue; fi
+        if [[ $TDH_ROLE == backend* || -z $tls_need ]]; then panel_invalid; continue; fi
         if confirm_yn '确认执行 TLS 维护（必要时会重启本机核心，中转后端需先排空）？' n; then
           panel_header 'TLS 兼容性维护'
           run_panel_action manage_core "$tls_need" --maintenance
@@ -12051,13 +12179,13 @@ panel_pairing() {
       '  用对应加入码安装后，回这里录入回执。' '' \
       '  1. 查看未用加入码（过期会更新）' '  2. 录入后端回执'
   else
-    printf '  3. 重试启用入口\n'
+    printf '  1. 重试启用入口\n'
   fi
   printf '  0. 返回\n'
   while read_panel_choice '请选择' 0; do
     case $PANEL_CHOICE:$B1_REGISTERED:$B2_REGISTERED in
       0:*|q:*|Q:*) return 0 ;;
-      3:1:1) run_panel_action complete_entry ;;
+      1:1:1) run_panel_action complete_entry ;;
       *:1:1) panel_invalid; continue ;;
       1:*) run_panel_action show_join_codes ;;
       2:*) run_panel_action register_response ;;
@@ -12083,12 +12211,12 @@ menu_existing() {
       kept|restoring) next=(retain_services restore); printf '  1. 使用保留的配置恢复服务\n' ;;
       *) next=(continue_install); printf '  1. 继续未完成的安装，沿用原密钥\n' ;;
     esac
-    printf '  7. 完全卸载（删除配置与密钥）\n  8. 重装 Debian 13\n  0. 退出\n'
+    printf '  2. 完全卸载（删除配置与密钥）\n  3. 重装 Debian 13\n  0. 退出\n'
     while read_panel_choice '请选择' 0; do
       case $PANEL_CHOICE in
         1) run_panel_action "${next[@]}" ;;
-        7) run_panel_action uninstall_all ;;
-        8) run_panel_action reinstall_panel ;;
+        2) run_panel_action uninstall_all ;;
+        3) run_panel_action reinstall_panel ;;
         0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
         *) panel_invalid; continue ;;
       esac
@@ -12103,11 +12231,40 @@ menu_existing() {
     panel_summary
     if [[ $TDH_ROLE == backend* ]]; then first='查看配对回执'; fi
   fi
+  if [[ $TDH_ROLE == backend* ]]; then
+    printf '  1. %s\n' "$first"
+    printf '  2. 实时测速\n'
+    printf '  3. TG Bot 监控\n'
+    printf '  4. 故障检查 / 重启服务\n'
+    printf '  5. 检查更新\n'
+    printf '  6. 卸载代理\n'
+    printf '  7. 重装 Debian 13\n\n'
+    printf '  0. 退出\n'
+    while read_panel_choice '请选择' 0; do
+      case $PANEL_CHOICE in
+        1)
+          panel_header '后端回执'
+          printf '  复制下方回执，回入口录入。\n\n'
+          run_panel_action backend_response_again ;;
+        2) panel_header '网络状态'; run_panel_action speed_panel ;;
+        3) monitor_panel ;;
+        4) panel_health_menu ;;
+        5)
+          panel_header '检查更新'
+          printf '  正在核对签名版本…\n\n'
+          run_panel_action update_manager ;;
+        6) run_panel_action uninstall_all ;;
+        7) run_panel_action reinstall_panel ;;
+        0|q|Q) PANEL_EXIT_REQUESTED=1 ;;
+        *) panel_invalid; continue ;;
+      esac
+      return 0
+    done
+    return 0
+  fi
   printf '  1. %s\n' "$first"
   printf '  2. 实时测速\n'
-  if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-    printf '  3. 配置 / 更换伪装域名\n'
-  fi
+  printf '  3. 配置 / 更换伪装域名\n'
   printf '  4. TG Bot 监控\n'
   printf '  5. 故障检查 / 重启服务\n'
   printf '  6. 检查更新\n'
@@ -12118,10 +12275,6 @@ menu_existing() {
     case $PANEL_CHOICE in
       1)
         case $TDH_ROLE in
-          backend*)
-            panel_header '后端回执'
-            printf '  复制下方回执，回入口录入。\n\n'
-            run_panel_action backend_response_again ;;
           entry)
             if [[ $B1_REGISTERED == 1 && $B2_REGISTERED == 1 ]]; then
               panel_header '代理链接'
@@ -12137,15 +12290,11 @@ menu_existing() {
         esac ;;
       2) panel_header '网络状态'; run_panel_action speed_panel ;;
       3)
-        if [[ $TDH_ROLE == direct || $TDH_ROLE == entry ]]; then
-          local role_name='单机伪装' dual_flag=0
-          if [[ $TDH_ROLE == entry ]]; then role_name='入口伪装' dual_flag=1; fi
-          wizard_collect_stealth "$role_name" "$ENTRY_PUBLIC_IP" 0 "$dual_flag"
-          (( PANEL_EXIT_REQUESTED == 0 )) || return 0
-          [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT" "$WIZ_DOMAIN_B"
-        else
-          panel_invalid; continue
-        fi ;;
+        local role_name='单机伪装' dual_flag=0
+        if [[ $TDH_ROLE == entry ]]; then role_name='入口伪装' dual_flag=1; fi
+        wizard_collect_stealth "$role_name" "$ENTRY_PUBLIC_IP" 0 "$dual_flag"
+        (( PANEL_EXIT_REQUESTED == 0 )) || return 0
+        [[ $WIZ_STEALTH_MODE != custom ]] || run_panel_action apply_stealth_wizard_existing "$WIZ_DOMAIN" "$WIZ_ACME" "$WIZ_DECOY_PORT" "$WIZ_DOMAIN_B" ;;
       4) monitor_panel ;;
       5) panel_health_menu ;;
       6)
