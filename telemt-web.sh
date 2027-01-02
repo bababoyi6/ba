@@ -5,7 +5,7 @@
 #               -> Private unique decoy site (zero shared templates)
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.0'
+readonly TDH_WEB_VERSION='3.0.1'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -35,6 +35,8 @@ TDH_WEB_UNIT_NAME='telemt-web.service'
 TDH_WEB_NGINX_MAP="${TDH_WEB_NGINX_MAP:-/etc/nginx/conf.d/00-telemt-web-map.conf}"
 TDH_WEB_NGINX_SITE="${TDH_WEB_NGINX_SITE:-/etc/nginx/sites-available/telemt-web.conf}"
 TDH_WEB_NGINX_ENABLED="${TDH_WEB_NGINX_ENABLED:-/etc/nginx/sites-enabled/telemt-web.conf}"
+TDH_WEB_NGINX_DEFAULT="${TDH_WEB_NGINX_DEFAULT:-/etc/nginx/sites-enabled/default}"
+TDH_WEB_DEPLOY_HOOK="${TDH_WEB_DEPLOY_HOOK:-/etc/letsencrypt/renewal-hooks/deploy/telemt-web-reload.sh}"
 TDH_WEB_DECOY_DIR="${TDH_WEB_DECOY_DIR:-/var/www/telemt-web-decoy}"
 TDH_WEB_SYSCTL_FILE="${TDH_WEB_SYSCTL_FILE:-/etc/sysctl.d/90-telemt-web.conf}"
 TDH_WEB_MODULES_FILE="${TDH_WEB_MODULES_FILE:-/etc/modules-load.d/telemt-web.conf}"
@@ -4623,7 +4625,7 @@ render_and_apply_nginx() {
   install -m 0644 -- "$site_tmp" "$TDH_WEB_NGINX_SITE"
   rm -f -- "$map_tmp" "$site_tmp"
   ln -sfn -- "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_ENABLED"
-  rm -f -- /etc/nginx/sites-enabled/default
+  rm -f -- "$TDH_WEB_NGINX_DEFAULT"
   if ! nginx -t; then
     if [[ -n $old_site ]]; then
       mv -f -- "$old_site" "$TDH_WEB_NGINX_SITE"
@@ -4708,6 +4710,12 @@ write_acme_port80_hooks() {
   cat >"${TDH_WEB_HOOKS_DIR}/acme-port80-open.sh" <<'HOOK'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -e /etc/nginx/sites-enabled/default ]]; then
+  rm -f -- /etc/nginx/sites-enabled/default
+  if systemctl is-active --quiet nginx && nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx >/dev/null 2>&1 || true
+  fi
+fi
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
   ufw delete deny 80/tcp >/dev/null 2>&1 || true
   ufw allow 80/tcp >/dev/null 2>&1 || true
@@ -4730,28 +4738,70 @@ HOOK
 }
 
 write_deploy_reload_hook() {
-  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-  cat > /etc/letsencrypt/renewal-hooks/deploy/telemt-web-reload.sh <<'HOOK'
+  mkdir -p -- "$(dirname -- "$TDH_WEB_DEPLOY_HOOK")"
+  cat >"$TDH_WEB_DEPLOY_HOOK" <<'HOOK'
 #!/usr/bin/env bash
-nginx -t && systemctl reload nginx
+set -euo pipefail
+if systemctl is-active --quiet nginx; then
+  nginx -t && systemctl reload nginx
+fi
 HOOK
-  chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/telemt-web-reload.sh
+  chmod 0755 -- "$TDH_WEB_DEPLOY_HOOK"
+}
+
+free_port80_for_acme() {
+  rm -f -- "$TDH_WEB_NGINX_DEFAULT"
+  local busy='' i=0
+  if command -v ss >/dev/null 2>&1; then
+    busy=$(ss -H -tln 'sport = :80' 2>/dev/null || true)
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx; then
+    if [[ ! -e $TDH_WEB_NGINX_ENABLED ]]; then
+      info "释放默认 Nginx 对 TCP 80 端口的占用……"
+      systemctl stop nginx
+    elif [[ -n $busy ]]; then
+      if nginx -t >/dev/null 2>&1; then
+        systemctl reload nginx
+      fi
+    fi
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    for (( i = 0; i < 10; i++ )); do
+      busy=$(ss -H -tln 'sport = :80' 2>/dev/null || true)
+      if [[ -z $busy ]]; then
+        return 0
+      fi
+      sleep 0.5
+    done
+    busy=$(ss -H -tlnp 'sport = :80' 2>/dev/null || true)
+    if [[ -n $busy ]]; then
+      warn "当前仍占用 TCP 80 端口的进程："
+      printf '%s\n' "$busy" >&2
+      die "TCP 80 端口仍被其他进程占用，请先停止该进程后重试。"
+    fi
+  fi
+  return 0
 }
 
 issue_http01_cert() {
   local target_domain=$1
   write_acme_port80_hooks
   write_deploy_reload_hook
+  free_port80_for_acme
   info "正在通过 HTTP-01 自动签发 ECDSA P-384 证书：${target_domain}（验证期间临时开放 TCP 80，完成后立即关闭）……"
-  certbot certonly \
+  if ! certbot certonly \
     --standalone --preferred-challenges http \
     --pre-hook "${TDH_WEB_HOOKS_DIR}/acme-port80-open.sh" \
     --post-hook "${TDH_WEB_HOOKS_DIR}/acme-port80-close.sh" \
-    --deploy-hook /etc/letsencrypt/renewal-hooks/deploy/telemt-web-reload.sh \
+    --deploy-hook "$TDH_WEB_DEPLOY_HOOK" \
     --non-interactive --agree-tos --register-unsafely-without-email \
+    --keep-until-expiring \
     --cert-name "${target_domain}" \
     --key-type ecdsa --elliptic-curve secp384r1 \
-    -d "${target_domain}"
+    -d "${target_domain}"; then
+    "${TDH_WEB_HOOKS_DIR}/acme-port80-close.sh" >/dev/null 2>&1 || true
+    die "HTTP-01 证书签发失败，TCP 80 已重新关闭。请检查域名解析与上方 Certbot 日志。"
+  fi
   WEB_CERT_PATH="/etc/letsencrypt/live/${target_domain}/fullchain.pem"
   WEB_KEY_PATH="/etc/letsencrypt/live/${target_domain}/privkey.pem"
 }
@@ -5095,6 +5145,7 @@ cmd_install() {
       --dns-cloudflare-credentials "$TDH_WEB_CF_INI" \
       --dns-cloudflare-propagation-seconds 30 \
       --non-interactive --agree-tos --register-unsafely-without-email \
+      --keep-until-expiring \
       --cert-name "${WEB_ROOT_DOMAIN}" \
       --key-type ecdsa --elliptic-curve secp384r1 \
       -d "*.${WEB_ROOT_DOMAIN}"
@@ -5413,7 +5464,7 @@ cmd_cert() {
       printf '证书模式：%s\n' "$cm_label"
       if [[ -n $WEB_CERT_PATH && -f $WEB_CERT_PATH ]]; then
         openssl x509 -in "$WEB_CERT_PATH" -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null || true
-        if [[ -x /etc/letsencrypt/renewal-hooks/deploy/telemt-web-reload.sh ]]; then
+        if [[ -x $TDH_WEB_DEPLOY_HOOK ]]; then
           ok "自动续期钩子已就绪。"
         else
           warn "缺少续期 reload 钩子。"
@@ -5423,9 +5474,14 @@ cmd_cert() {
       fi ;;
     renew)
       require_root
+      write_deploy_reload_hook
+      if [[ $WEB_CERT_MODE == http01 ]]; then
+        write_acme_port80_hooks
+        free_port80_for_acme
+      fi
       local cname=${WEB_DOMAIN}
       if [[ $WEB_CERT_MODE == cf-wildcard ]]; then cname=${WEB_ROOT_DOMAIN}; fi
-      certbot renew --cert-name "${cname}" --deploy-hook 'nginx -t && systemctl reload nginx' ;;
+      certbot renew --cert-name "${cname}" --deploy-hook "$TDH_WEB_DEPLOY_HOOK" ;;
     *)
       die "用法：a cert [status|renew]" ;;
   esac
