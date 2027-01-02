@@ -5,7 +5,7 @@
 #               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.4'
+readonly TDH_WEB_VERSION='3.0.5'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -552,7 +552,7 @@ middle_proxy_pool_size = {pool_size}'''
     carrier = cfg.get('carrier', 'https')
     if carrier not in ALLOWED_CARRIERS:
         raise ValueError(f'未知载体：{carrier}')
-    carriers = cfg.get('carriers', ['websocket-lanes', 'websocket', 'https-lanes'])
+    carriers = cfg.get('carriers', ['https-lanes', 'https', 'websocket', 'websocket-lanes'])
     if carriers is False:
         carriers_toml = 'false'
     else:
@@ -563,7 +563,7 @@ middle_proxy_pool_size = {pool_size}'''
                 raise ValueError(f'未知候选载体：{c}')
         carriers_toml = '[' + ', '.join(f'"{c}"' for c in carriers) + ']'
 
-    aggr = cfg.get('carrier_negotiation_aggressiveness', 'balanced')
+    aggr = cfg.get('carrier_negotiation_aggressiveness', 'aggressive')
     if aggr not in ALLOWED_AGGRESSIVENESS:
         raise ValueError(f'未知协商策略：{aggr}')
 
@@ -581,6 +581,9 @@ middle_proxy_pool_size = {pool_size}'''
     long_poll_secs = int(cfg.get('long_poll_secs', 25))
     if not (5 <= long_poll_secs <= 120):
         raise ValueError('long_poll_secs 须在 5-120 秒之间')
+    probe_coalesce_ms = int(cfg.get('carrier_probe_coalesce_ms', 5))
+    if not (0 <= probe_coalesce_ms <= 10):
+        raise ValueError('carrier_probe_coalesce_ms 须在 0-10 ms 之间')
 
     max_conns = int(cfg.get('max_connections', limits['max_streams_global']))
     limits_lines = '\n'.join(f'{k} = {v}' for k, v in limits.items())
@@ -653,7 +656,7 @@ stream_first_byte_secs = 30
 long_poll_secs = {long_poll_secs}
 bridge_request_secs = 10
 bridge_retry_secs = 90
-bridge_recovery_secs = 15
+carrier_probe_coalesce_ms = {probe_coalesce_ms}
 lane_open_wait_secs = 2
 carrier_health_secs = 30
 websocket_upgrade_secs = 5
@@ -661,7 +664,7 @@ websocket_open_secs = 15
 websocket_write_secs = 30
 websocket_backpressure_secs = 30
 websocket_eviction_secs = 1
-carrier_negotiation_deadlines_secs = [3, 5, 8, 12]
+carrier_negotiation_deadlines_secs = [2, 4, 7, 11]
 carrier_learning_secs = 600
 bootstrap_lifetime_secs = 120
 reconnect_grace_secs = 120
@@ -880,6 +883,7 @@ def render_nginx_web_site(
     proxy_timeout_secs=90,
     ssl_buffer_size='4k',
     enable_default_reject=True,
+    enable_brotli=False,
 ):
     """Render TLS 443 site enforcing all 7 Nginx Iron Rules (NO port 80, NO access_log)."""
     domain = _validate_fqdn(domain)
@@ -943,11 +947,20 @@ server {{
 }}
 '''
 
+    brotli_block = ''
+    if enable_brotli:
+        brotli_block = '''    brotli on;
+    brotli_comp_level 5;
+    brotli_min_length 256;
+    brotli_types text/html text/css application/javascript image/svg+xml text/plain;
+'''
+
     return f'''# Managed by Telemt WEB v3.0
 # TCP 80 stays closed; ACME certificates renew via ephemeral HTTP-01 hook or DNS-01.
 {default_block}server {{
     listen 443 ssl;
     http2 on;
+    http2_max_concurrent_streams 256;
     server_name {domain};
 
     access_log off;
@@ -957,6 +970,12 @@ server {{
     keepalive_timeout 75s;
     keepalive_requests 10000;
 
+    gzip on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 256;
+    gzip_types text/plain text/css application/javascript image/svg+xml;
+{brotli_block}
     ssl_certificate     {cert_path};
     ssl_certificate_key {key_path};
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -965,8 +984,8 @@ server {{
     ssl_prefer_server_ciphers off;
     ssl_buffer_size {ssl_buffer_size};
     ssl_session_cache shared:TelemtWebSSL:10m;
-    ssl_session_timeout 1d;
-    ssl_session_tickets off;
+    ssl_session_timeout 1h;
+    ssl_session_tickets on;
 
     client_max_body_size {max_body_mb}m;
 
@@ -1325,6 +1344,7 @@ def main(argv=None):
     p_site.add_argument('--max-body-mb', type=int, default=2)
     p_site.add_argument('--proxy-timeout', type=int, default=90)
     p_site.add_argument('--ssl-buffer-size', default='4k')
+    p_site.add_argument('--brotli', action='store_true')
 
     p_aud = sub.add_parser('audit-decoy')
     p_aud.add_argument('--webroot', required=True)
@@ -1347,7 +1367,7 @@ def main(argv=None):
                 args.domain, args.cert, args.key,
                 decoy_port=args.decoy_port, decoy_webroot=args.decoy_webroot,
                 max_body_mb=args.max_body_mb, proxy_timeout_secs=args.proxy_timeout,
-                ssl_buffer_size=args.ssl_buffer_size,
+                ssl_buffer_size=args.ssl_buffer_size, enable_brotli=args.brotli,
             ))
             return 0
         if args.cmd == 'audit-decoy':
@@ -3009,6 +3029,7 @@ def _make_tls_socket(host, port, domain, cafile=None, timeout=8.0):
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_alpn_protocols(['http/1.1'])
     raw = socket.create_connection((host, port), timeout=timeout)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     raw.settimeout(timeout)
     try:
         return ctx.wrap_socket(raw, server_hostname=domain)
@@ -4721,6 +4742,10 @@ render_and_apply_nginx() {
   fi
   map_tmp=$(mktemp)
   site_tmp=$(mktemp)
+  local -a brotli_args=()
+  if [[ -f /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so ]] && compgen -G '/etc/nginx/modules-enabled/*brotli*.conf' >/dev/null 2>&1; then
+    brotli_args=(--brotli)
+  fi
   py_nginx_web render-map --telemt-port "$WEB_PORT" --keepalive 64 >"$map_tmp"
   if [[ -n $decoy_root ]]; then
     py_nginx_web render-site \
@@ -4730,7 +4755,7 @@ render_and_apply_nginx() {
       --decoy-port "$WEB_DECOY_PORT" \
       --decoy-webroot "$decoy_root" \
       --proxy-timeout 90 \
-      --ssl-buffer-size 4k >"$site_tmp"
+      --ssl-buffer-size 4k "${brotli_args[@]}" >"$site_tmp"
   else
     py_nginx_web render-site \
       --domain "$WEB_DOMAIN" \
@@ -4738,7 +4763,7 @@ render_and_apply_nginx() {
       --key "$WEB_KEY_PATH" \
       --decoy-port "$WEB_DECOY_PORT" \
       --proxy-timeout 90 \
-      --ssl-buffer-size 4k >"$site_tmp"
+      --ssl-buffer-size 4k "${brotli_args[@]}" >"$site_tmp"
   fi
   if [[ -f $TDH_WEB_NGINX_SITE ]]; then
     old_site=$(mktemp)
@@ -5258,7 +5283,7 @@ cmd_install() {
   case $cert_mode in http01|cf-wildcard|manual) ;; *) die "未知证书模式：${cert_mode}" ;; esac
   WEB_CERT_MODE=$cert_mode
 
-  local -a pkgs=(curl ca-certificates nginx certbot openssl python3 chrony nftables)
+  local -a pkgs=(curl ca-certificates nginx libnginx-mod-http-brotli-filter certbot openssl python3 chrony nftables)
   if [[ $WEB_CERT_MODE == cf-wildcard ]]; then
     pkgs+=(python3-certbot-dns-cloudflare)
   fi
