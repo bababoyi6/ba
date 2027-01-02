@@ -2,20 +2,20 @@
 # Telemt WEB v3.2 — Standalone Native Telegram WEB Proxy Manager (Debian 13 x86_64)
 # Architecture: HTTP-01 (default, zero token, ephemeral TCP 80) or CF DNS-01 wildcard
 #               -> Nginx (X25519/P-256, 2h rolling tickets, H2 GOAWAY, zero 502 race)
-#               -> Loopback Telemt 3.5.18+tdh.web3 (zero caps, core.env patch controls)
+#               -> Loopback Telemt 3.5.18+tdh.web4 (zero caps, core.env patch controls)
 #               -> Hardened MiddleProxy/Direct DC -> 3-tier unique/mirror decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.2.0'
-readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web3'
+readonly TDH_WEB_VERSION='3.2.1'
+readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web4'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
 readonly TDH_WEB_CORE_COMMIT='70e3eccf4f67c69ff7c43c59b5d8000c1a14c046'
-# Pinned M3 GitHub Actions CI build (run 53321050940) for 3.5.18+tdh.web3
+# Pinned M3 GitHub Actions CI build (run 53325359108) for 3.5.18+tdh.web4
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_SHA256='9562769fb6bc05367df5dde53f23624281ef1d9be1f2ac2f7a9592a1b5743dd0'
+readonly TDH_WEB_CORE_SHA256='614e5a57fc6170fba50c7dcebbde772eb82f96243f3c5304f4286e4ff31ea7b0'
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_ARCHIVE_SHA256='4d67713e17d2246923d9fe53039b9c7453c3e9246d0797b26ed210fbc4ed4484'
+readonly TDH_WEB_CORE_ARCHIVE_SHA256='0f186085db699341b0539a3b6154839a670b7d015bee10b38901321f2a460c5b'
 
 TDH_WEB_DIR="${TDH_WEB_DIR:-/etc/telemt-web}"
 TDH_WEB_STATE="${TDH_WEB_STATE:-${TDH_WEB_DIR}/state.env}"
@@ -27,7 +27,7 @@ TDH_WEB_API_TOKEN="${TDH_WEB_API_TOKEN:-${TDH_WEB_DIR}/api.token}"
 TDH_WEB_CF_TOKEN="${TDH_WEB_CF_TOKEN:-${TDH_WEB_DIR}/cf.token}"
 TDH_WEB_CF_INI="${TDH_WEB_CF_INI:-${TDH_WEB_DIR}/cloudflare.ini}"
 TDH_WEB_HOOKS_DIR="${TDH_WEB_HOOKS_DIR:-${TDH_WEB_DIR}/hooks}"
-TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web3/telemt-3.5.18-tdh.web3-x86_64-linux-gnu-install.tar.gz}"
+TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web4/telemt-3.5.18-tdh.web4-x86_64-linux-gnu-install.tar.gz}"
 TDH_WEB_SCRIPT_URL="${TDH_WEB_SCRIPT_URL:-https://raw.githubusercontent.com/bababoyi6/ba/main/telemt-web.sh}"
 TDH_WEB_QUALITY_DIR="${TDH_WEB_QUALITY_DIR:-${TDH_WEB_DIR}/quality}"
 TDH_WEB_BACKUP_DIR="${TDH_WEB_BACKUP_DIR:-${TDH_WEB_DIR}/backups}"
@@ -55,6 +55,12 @@ TDH_WEB_TICKET_SCRIPT="${TDH_WEB_TICKET_SCRIPT:-/usr/local/bin/telemt-web-rotate
 TDH_WEB_TICKET_SERVICE="${TDH_WEB_TICKET_SERVICE:-/etc/systemd/system/telemt-web-ticket-rotate.service}"
 TDH_WEB_TICKET_TIMER="${TDH_WEB_TICKET_TIMER:-/etc/systemd/system/telemt-web-ticket-rotate.timer}"
 TDH_WEB_BBR_KERNEL='6.18.67-x64v1-xanmod1'
+TDH_WEB_BBR_DEB="linux-image-${TDH_WEB_BBR_KERNEL}_${TDH_WEB_BBR_KERNEL}-0~20261206.g3eb5ab7_amd64.deb"
+TDH_WEB_BBR_SHA256='972093d0c6f3149adbbed500dc052e59d624acb114c1fcd7296b4e9f235fcbc7'
+TDH_WEB_BBR_GUARD="${TDH_WEB_BBR_GUARD:-/etc/default/grub.d/99-telemt-web-kernel.cfg}"
+TDH_WEB_BBR_UNIT_NAME='telemt-web-bbr-confirm.service'
+TDH_WEB_BBR_UNIT="${TDH_WEB_BBR_UNIT:-/etc/systemd/system/${TDH_WEB_BBR_UNIT_NAME}}"
+TDH_WEB_BBR_STOCK_FILE="${TDH_WEB_BBR_STOCK_FILE:-${TDH_WEB_DIR}/stock-kernel}"
 
 # Runtime state defaults
 WEB_PUBLIC_IP=''
@@ -997,6 +1003,7 @@ def render_nginx_web_site(
     ssl_session_timeout='4h',
     keepalive_time='30m',
     keepalive_requests=2000,
+    base_path='',
 ):
     """Render TLS 443 site enforcing Nginx Iron Rules (NO port 80, NO access_log, zero 502 race)."""
     domain = _validate_fqdn(domain)
@@ -1019,6 +1026,13 @@ def render_nginx_web_site(
         raise ValueError('keepalive_requests 须在 100-100000 之间')
     if decoy_mirror_url and decoy_webroot:
         raise ValueError('decoy_mirror_url 与 decoy_webroot 不能同时指定')
+    bp = str(base_path or '').strip('/')
+    if bp:
+        if not re.fullmatch(r'[A-Za-z0-9._/-]+', bp) or '..' in bp.split('/'):
+            raise ValueError(f'base_path 格式无效：{base_path!r}')
+        bridge_loc = f'/{bp}/'
+    else:
+        bridge_loc = '/'
 
     ecdh_curve = 'auto' if enable_pq_tls else 'X25519:prime256v1:secp384r1'
     default_block = ''
@@ -1103,7 +1117,7 @@ server {{
     brotli_block = ''
     if enable_brotli:
         brotli_block = '''    brotli on;
-    brotli_comp_level 5;
+    brotli_comp_level 9;
     brotli_min_length 256;
     brotli_types text/css application/javascript image/svg+xml text/plain;
 '''
@@ -1142,7 +1156,7 @@ server {{
 
     gzip on;
     gzip_proxied any;
-    gzip_comp_level 6;
+    gzip_comp_level 9;
     gzip_min_length 256;
     gzip_types text/plain text/css application/javascript image/svg+xml;
 {brotli_block}
@@ -1158,6 +1172,26 @@ server {{
     ssl_session_tickets on;
 {ticket_lines}
     client_max_body_size {max_body_mb}m;
+
+    location = {bridge_loc} {{
+        proxy_pass http://telemt_web;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $telemt_connection_upgrade;
+
+        proxy_socket_keepalive on;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout {proxy_timeout_secs}s;
+        proxy_read_timeout {proxy_timeout_secs}s;
+        proxy_request_buffering off;
+        proxy_buffering on;
+        proxy_buffer_size 16k;
+        proxy_buffers 4 16k;
+        proxy_busy_buffers_size 32k;
+        proxy_next_upstream off;
+    }}
 
     location / {{
         proxy_pass http://telemt_web;
@@ -1258,10 +1292,17 @@ def generate_unique_starter_site(webroot, site_title='', seed_hex=None, archetyp
         return f'{rng.choice(pool_c)} {rng.choice(pool_d)}'
 
     def _entry_note():
-        verbs = ('recorded', 'compared', 'adjusted', 'cataloged', 'measured', 'mapped', 'reviewed', 'archived')
-        adj = ('quiet', 'seasonal', 'ambient', 'compact', 'direct', 'coastal', 'early', 'warm', 'dry', 'level')
-        nouns = ('lighting', 'timing', 'surface', 'grain', 'balance', 'spacing', 'interval', 'weight', 'draft', 'tone')
-        return f'Brief {rng.choice(adj)} notes {rng.choice(verbs)} around {rng.choice(nouns)} and {rng.choice(nouns)} variance.'
+        verbs = ('recorded', 'compared', 'adjusted', 'cataloged', 'measured', 'mapped', 'reviewed', 'archived', 'observed', 'refined')
+        adj = ('quiet', 'seasonal', 'ambient', 'compact', 'direct', 'coastal', 'early', 'warm', 'dry', 'level', 'steady', 'muted')
+        nouns = ('lighting', 'timing', 'surface', 'grain', 'balance', 'spacing', 'interval', 'weight', 'draft', 'tone', 'shadow', 'texture')
+        places = ('workshop', 'desk', 'corridor', 'courtyard', 'north window', 'shelf', 'notebook', 'veranda', 'table', 'hall')
+        sents = [
+            f'Brief {rng.choice(adj)} notes {rng.choice(verbs)} around {rng.choice(nouns)} and {rng.choice(nouns)} variance near the {rng.choice(places)}.',
+            f'Over several {rng.choice(adj)} mornings, small shifts in {rng.choice(nouns)} altered how each {rng.choice(nouns)} settled under changing skies.',
+            f'When {rng.choice(nouns)} was held steady, comparing {rng.choice(adj)} drafts side by side made {rng.choice(nouns)} easier to read without extra contrast.',
+            f'These observations remain provisional: every {rng.choice(places)} introduces subtle {rng.choice(nouns)} and {rng.choice(nouns)} habits worth logging before the next cycle.',
+        ]
+        return ' '.join(sents)
 
     pfx = ''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=rng.randint(3, 5)))
     css_dir = rng.choice(['static', 'assets', 'style', 'ui', 'pub', 'media'])
@@ -1321,8 +1362,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:Georgia,"Iowan Old Style",
 .{pfx}-foot{{margin-top:40px;font-family:-apple-system,sans-serif;font-size:0.8rem;color:{muted}}}
 '''
         articles = [
-            (_entry_title(), f'{year}-0{rng.randint(1,9)}-{rng.randint(10,28)}', f'{rng.randint(2,7)} min', _entry_note())
-            for _ in range(4)
+            (_entry_title(), f'{year}-0{rng.randint(1,9)}-{rng.randint(10,28)}', f'{rng.randint(3,8)} min', _entry_note(), _entry_note())
+            for _ in range(28)
         ]
         rng.shuffle(articles)
         shell = lambda body: f'''<div class="{pfx}-col">
@@ -1334,13 +1375,13 @@ body{{margin:0;background:{bg};color:{fg};font-family:Georgia,"Iowan Old Style",
 <footer class="{pfx}-foot">{esc_title} &middot; {year} &middot; Plain static HTML</footer>
 </div>'''
         list_html = '\n'.join(
-            f'<article class="{pfx}-entry"><time>{d} &middot; {rt}</time><h2><a href="/essays.html">{html.escape(t)}</a></h2><p>{html.escape(s)}</p></article>'
-            for t, d, rt, s in articles[:3]
+            f'<article class="{pfx}-entry"><time>{d} &middot; {rt}</time><h2><a href="/essays.html">{html.escape(t)}</a></h2><p>{html.escape(s)}</p><p>{html.escape(s2)}</p></article>'
+            for t, d, rt, s, s2 in articles[:22]
         )
         pages['index.html'] = wrap_doc(title, shell(list_html))
         pages['essays.html'] = wrap_doc(f'Index — {title}', shell('<h2>Published Essays</h2>' + '\n'.join(
             f'<article class="{pfx}-entry"><time>{d}</time><h2>{html.escape(t)}</h2><p>{html.escape(s)}</p></article>'
-            for t, d, _, s in articles
+            for t, d, _, s, _ in articles
         )))
         pages['reading.html'] = wrap_doc(f'Reading — {title}', shell('<h2>Reading Shelf</h2><ul><li>The Elements of Typographic Style</li><li>Invisible Cities</li><li>A Pattern Language</li></ul>'))
         pages['colophon.html'] = wrap_doc(f'Colophon — {title}', shell('<p>Typeset in local serif fonts with zero external requests, cookies, or trackers.</p>'))
@@ -1365,11 +1406,11 @@ body{{margin:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSyst
         shades = ['#d8e2dc', '#cad2c5', '#84a98c', '#52796f', '#e5e5e5', '#b7b7a4', '#a5a58d', '#6b705c']
         rng.shuffle(shades)
         plates_data = [
-            (_entry_title(), f'Edition of {rng.choice([10,12,15,20,25])} &middot; {year}')
-            for _ in range(3)
+            (_entry_title(), f'Edition of {rng.choice([10,12,15,20,25])} &middot; {year}', _entry_note())
+            for _ in range(24)
         ]
         plates = []
-        for idx, (label, meta) in enumerate(plates_data):
+        for idx, (label, meta, desc) in enumerate(plates_data):
             c1, c2 = shades[idx % len(shades)], shades[(idx + 3) % len(shades)]
             plates.append(
                 f'<figure class="{pfx}-plate" style="margin:0">'
@@ -1377,7 +1418,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSyst
                 f'<rect width="320" height="200" fill="{c1}"/>'
                 f'<polygon points="{rng.randint(20,120)},200 320,{rng.randint(40,140)} 320,200" fill="{c2}"/>'
                 f'<circle cx="{rng.randint(60,240)}" cy="{rng.randint(40,110)}" r="{rng.randint(20,38)}" fill="{bg}" opacity="0.72"/>'
-                f'</svg><figcaption class="{pfx}-cap"><span>{html.escape(label)}</span><span>{meta}</span></figcaption></figure>'
+                f'</svg><figcaption class="{pfx}-cap"><span>{html.escape(label)}</span><span>{meta}</span></figcaption>'
+                f'<p style="font-size:0.8rem;color:{muted};margin:8px 0 0">{html.escape(desc)}</p></figure>'
             )
         shell = lambda body: f'''<header class="{pfx}-bar">
 <a class="{pfx}-mark" href="/">{esc_title}</a>
@@ -1407,11 +1449,11 @@ body{{margin:0;background:{bg};color:{fg};font-family:ui-sans-serif,system-ui,-a
 @media(max-width:720px){{.{pfx}-grid{{grid-template-columns:1fr}}.{pfx}-side{{border-right:none;border-bottom:1px solid {border};padding:18px 20px}}}}
 '''
         batches = [
-            (f'B-{rng.randint(100, 999)}', _entry_title(), f'{rng.randint(60, 82)}% ratio', f'{rng.randint(8, 36)}h cycle')
-            for _ in range(3)
+            (f'B-{rng.randint(100, 999)}', _entry_title(), f'{rng.randint(60, 82)}% ratio', f'{rng.randint(8, 36)}h cycle', _entry_note())
+            for _ in range(28)
         ]
         rng.shuffle(batches)
-        rows = '\n'.join(f'<tr><td><code>{b}</code></td><td>{n}</td><td>{m}</td><td>{t}</td></tr>' for b, n, m, t in batches)
+        rows = '\n'.join(f'<tr><td><code>{b}</code></td><td>{n}</td><td>{m}</td><td>{t}</td><td>{d}</td></tr>' for b, n, m, t, d in batches)
         shell = lambda body: f'''<div class="{pfx}-grid">
 <aside class="{pfx}-side">
 <a class="{pfx}-logo" href="/">{esc_title}</a>
@@ -1419,8 +1461,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:ui-sans-serif,system-ui,-a
 </aside>
 <main class="{pfx}-body">{body}</main>
 </div>'''
-        pages['index.html'] = wrap_doc(title, shell(f'<span class="{pfx}-tag">SEASON {year}</span><h1>{esc_title}</h1><p>Small-batch fermentation schedules, hydration ratios, and seasonal roast logs.</p><table class="{pfx}-tbl"><thead><tr><th>Batch</th><th>Item</th><th>Ratio</th><th>Timing</th></tr></thead><tbody>{rows}</tbody></table>'))
-        pages['batches.html'] = wrap_doc(f'Batches — {title}', shell(f'<h1>Recent Batches</h1><table class="{pfx}-tbl"><thead><tr><th>Batch</th><th>Item</th><th>Ratio</th><th>Timing</th></tr></thead><tbody>{rows}</tbody></table>'))
+        pages['index.html'] = wrap_doc(title, shell(f'<span class="{pfx}-tag">SEASON {year}</span><h1>{esc_title}</h1><p>Small-batch fermentation schedules, hydration ratios, and seasonal roast logs.</p><table class="{pfx}-tbl"><thead><tr><th>Batch</th><th>Item</th><th>Ratio</th><th>Timing</th><th>Notes</th></tr></thead><tbody>{rows}</tbody></table>'))
+        pages['batches.html'] = wrap_doc(f'Batches — {title}', shell(f'<h1>Recent Batches</h1><table class="{pfx}-tbl"><thead><tr><th>Batch</th><th>Item</th><th>Ratio</th><th>Timing</th><th>Notes</th></tr></thead><tbody>{rows}</tbody></table>'))
         pages['notes.html'] = wrap_doc(f'Notes — {title}', shell('<h1>Method Notes</h1><p>Ambient kitchen temperature shifts bulk fermentation faster than flour blend changes. Log dough temp at mix.</p>'))
         pages['about.html'] = wrap_doc(f'About — {title}', shell('<p>Maintained offline as a personal kitchen reference. No accounts or analytics.</p>'))
         pages['404.html'] = wrap_doc(f'404 — {title}', shell('<p>Entry missing. <a href="/">Go back</a>.</p>'))
@@ -1439,18 +1481,18 @@ body{{margin:0;background:{bg};color:{fg};font-family:"Helvetica Neue",Arial,san
 .{pfx}-note{{color:{muted};font-size:0.84rem;margin-top:18px}}
 '''
         items = [
-            (f'REC-{rng.randint(100, 999)}', _entry_title(), f'0{rng.randint(1,9)}:{rng.randint(10,59)}', rng.choice(['Stereo Pair', 'Omni Pair', 'Mid-Side', 'Contact Mic']))
-            for _ in range(4)
+            (f'REC-{rng.randint(100, 999)}', _entry_title(), f'0{rng.randint(1,9)}:{rng.randint(10,59)}', rng.choice(['Stereo Pair', 'Omni Pair', 'Mid-Side', 'Contact Mic']), _entry_note())
+            for _ in range(28)
         ]
         rng.shuffle(items)
-        trs = '\n'.join(f'<tr><td><code>{c}</code></td><td>{n}</td><td>{d}</td><td>{m}</td></tr>' for c, n, d, m in items)
+        trs = '\n'.join(f'<tr><td><code>{c}</code></td><td>{n}</td><td>{d}</td><td>{m}</td><td>{nt}</td></tr>' for c, n, d, m, nt in items)
         shell = lambda body: f'''<header class="{pfx}-hdr"><div class="{pfx}-hdr-in">
 <a class="brand" href="/">{esc_title}</a>
 <nav><a href="/">Ledger</a><a href="/catalog.html">Catalog</a><a href="/equipment.html">Gear</a><a href="/info.html">Info</a></nav>
 </div></header>
 <main class="{pfx}-wrap">{body}<p class="{pfx}-note">{esc_title} &middot; Static catalog snapshot {year}</p></main>'''
-        pages['index.html'] = wrap_doc(title, shell(f'<h1>Field Recording Index</h1><table class="{pfx}-ledger"><thead><tr><th>ID</th><th>Title</th><th>Length</th><th>Rig</th></tr></thead><tbody>{trs}</tbody></table>'))
-        pages['catalog.html'] = wrap_doc(f'Catalog — {title}', shell(f'<h1>Full Tape &amp; Digital Catalog</h1><table class="{pfx}-ledger"><thead><tr><th>ID</th><th>Title</th><th>Length</th><th>Rig</th></tr></thead><tbody>{trs}</tbody></table>'))
+        pages['index.html'] = wrap_doc(title, shell(f'<h1>Field Recording Index</h1><table class="{pfx}-ledger"><thead><tr><th>ID</th><th>Title</th><th>Length</th><th>Rig</th><th>Field Note</th></tr></thead><tbody>{trs}</tbody></table>'))
+        pages['catalog.html'] = wrap_doc(f'Catalog — {title}', shell(f'<h1>Full Tape &amp; Digital Catalog</h1><table class="{pfx}-ledger"><thead><tr><th>ID</th><th>Title</th><th>Length</th><th>Rig</th><th>Field Note</th></tr></thead><tbody>{trs}</tbody></table>'))
         pages['equipment.html'] = wrap_doc(f'Gear — {title}', shell('<h1>Field Rig</h1><ul><li>Dual cardioid condenser pair</li><li>Compact handheld recorder</li><li>Windscreen blimp and fur cover</li></ul>'))
         pages['info.html'] = wrap_doc(f'Info — {title}', shell('<p>Non-commercial ambient sound log stored as plain HTML tables.</p>'))
         pages['404.html'] = wrap_doc(f'404 — {title}', shell('<p>Catalog item not found. <a href="/">Return to ledger</a>.</p>'))
@@ -1535,6 +1577,7 @@ def main(argv=None):
     p_site.add_argument('--pq-tls', action='store_true')
     p_site.add_argument('--brotli', action='store_true')
     p_site.add_argument('--http3', action='store_true')
+    p_site.add_argument('--base-path', default='')
 
     p_aud = sub.add_parser('audit-decoy')
     p_aud.add_argument('--webroot', required=True)
@@ -1566,6 +1609,7 @@ def main(argv=None):
                 ticket_key_files=args.ticket_key or None,
                 decoy_mirror_url=args.decoy_mirror,
                 ssl_session_cache_mb=args.ssl_cache_mb,
+                base_path=args.base_path,
             ))
             return 0
         if args.cmd == 'audit-decoy':
@@ -3082,7 +3126,6 @@ def audit_web_endpoint(
             raw1.settimeout(timeout)
             with ctx_ka.wrap_socket(raw1, server_hostname=domain) as tls1:
                 cipher_name = (tls1.cipher() or ('',))[0]
-                first_session = getattr(tls1, 'session', None)
                 ka_req = f'HEAD / HTTP/1.1\r\nHost: {domain}\r\nConnection: keep-alive\r\nUser-Agent: Mozilla/5.0\r\n\r\n'.encode('latin-1')
                 tls1.sendall(ka_req)
                 buf1 = bytearray()
@@ -3111,6 +3154,8 @@ def audit_web_endpoint(
                             st2 = int(p2[1])
                 except (OSError, ssl.SSLError):
                     pass
+                # Capture TLS 1.3 session AFTER reading responses so post-handshake NewSessionTicket is stored
+                first_session = getattr(tls1, 'session', None)
         if first_session is not None:
             try:
                 with socket.create_connection((host, port), timeout=timeout) as raw2:
@@ -3777,7 +3822,7 @@ def waterfall_probe(
     t_tcp = time.monotonic()
     ctx = ssl.create_default_context(cafile=cafile)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+    ctx.set_alpn_protocols(['http/1.1'])
     tcp_ms, tls_ms, tls_ver, tls_cipher, tls_resumed = -1, -1, '', '', False
     try:
         raw = socket.create_connection((host, port), timeout=timeout)
@@ -3788,6 +3833,17 @@ def waterfall_probe(
             tls_ms = round((time.monotonic() - t_tls) * 1000)
             tls_ver = tls.version() or ''
             tls_cipher = (tls.cipher() or ('',))[0]
+            # Read one tiny HEAD response so TLS 1.3 post-handshake NewSessionTicket arrives before capture
+            try:
+                tls.sendall(f'HEAD / HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\nUser-Agent: Mozilla/5.0\r\n\r\n'.encode('latin-1'))
+                _rb = bytearray()
+                while b'\r\n\r\n' not in _rb and len(_rb) < 8192:
+                    _c = tls.recv(2048)
+                    if not _c:
+                        break
+                    _rb.extend(_c)
+            except (OSError, ssl.SSLError):
+                pass
             sess = getattr(tls, 'session', None)
         if sess is not None:
             try:
@@ -3816,14 +3872,34 @@ def waterfall_probe(
                 token = info['token']
                 if not bridge_stats:
                     total_wire = info['bridge_gzip_bytes'] + info['bridge_header_bytes']
+                    br_wire = -1
+                    br_enc = ''
+                    try:
+                        _, br_hdrs, br_raw = _https_call(
+                            host, port, domain, 'GET', f'{base}?bridge={cap}',
+                            headers={'Accept-Encoding': 'br'},
+                            cafile=cafile, timeout=timeout,
+                        )
+                        br_enc = (br_hdrs.get('content-encoding') or '').lower()
+                        if br_enc == 'br':
+                            br_wire = len(br_raw)
+                    except (ProbeError, OSError, ssl.SSLError):
+                        pass
+                    total_br = (br_wire + info['bridge_header_bytes']) if br_wire > 0 else -1
                     bridge_stats = {
                         'bridge_ms': info['bridge_ms'],
                         'raw_bytes': info['bridge_raw_bytes'],
                         'gzip_bytes': info['bridge_gzip_bytes'],
+                        'br_bytes': br_wire,
                         'header_bytes': info['bridge_header_bytes'],
                         'total_wire_bytes': total_wire,
+                        'total_wire_br_bytes': total_br,
                         'fits_iw10_1360': total_wire <= 13080,
                         'fits_iw10_1440': total_wire <= 13880,
+                        'fits_iw10_1500': total_wire <= 14480,
+                        'fits_iw10_1360_br': (0 < total_br <= 13080),
+                        'fits_iw10_1440_br': (0 < total_br <= 13880),
+                        'fits_iw10_1500_br': (0 < total_br <= 14480),
                     }
                 pkt, material, nonce = build_mtproto_req_pq(secret_bytes, dc, ctr_fn=ctr_fn)
                 if carrier == 'https':
@@ -3959,7 +4035,13 @@ def main(argv=None):
         print(f"WEB 全链路瀑布诊断（{res['domain']}）")
         print(f"  传输层：TCP={tr.get('tcp_ms')}ms  TLS={tr.get('tls_ms')}ms ({tr.get('tls_version')} / {tr.get('tls_cipher')} / 复用={tr.get('tls_resumed')})")
         if br:
-            print(f"  桥接页：raw={br.get('raw_bytes')}B  gzip={br.get('gzip_bytes')}B  headers={br.get('header_bytes')}B  IW10(1360)={br.get('fits_iw10_1360')}")
+            br_txt = f"{br.get('br_bytes')}B" if (br.get('br_bytes') or -1) > 0 else 'N/A'
+            print(
+                f"  桥接页：raw={br.get('raw_bytes')}B  gzip={br.get('gzip_bytes')}B  br={br_txt}  "
+                f"headers={br.get('header_bytes')}B  "
+                f"IW10(1360/1440/1500 gz={br.get('fits_iw10_1360')}/{br.get('fits_iw10_1440')}/{br.get('fits_iw10_1500')} "
+                f"br={br.get('fits_iw10_1360_br')}/{br.get('fits_iw10_1440_br')}/{br.get('fits_iw10_1500_br')})"
+            )
         for r in res.get('carriers') or []:
             if r['stage'] == 'ok':
                 print(f"  [通过] {r['carrier']} DC{r['dc']}: bridge={r['bridge_ms']}ms session={r['session_ms']}ms up/ws={r['up_open_ms']}ms resPQ={r['first_res_pq_ms']}ms total={r['total_ms']}ms")
@@ -4460,6 +4542,18 @@ def _extract_error_counters(web_status_obj):
     return out
 
 
+def _count_nginx_502(err_log_path='/var/log/nginx/telemt-web.error.log'):
+    count = 0
+    try:
+        with open(err_log_path, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                if ' 502 ' in line or 'upstream prematurely closed' in line:
+                    count += 1
+    except OSError:
+        pass
+    return count
+
+
 def _check_ntp_synced():
     try:
         r = subprocess.run(
@@ -4692,6 +4786,7 @@ def run_tick(
         cert_days = check_cert_days_left(cert_path, now=ts)
         disk_pct = _check_disk_usage_pct()
         mem_pct, swap_pct = _check_mem_and_swap_pct()
+        nginx_502 = _count_nginx_502()
         ntp_ok = _check_ntp_synced()
         dc_probe_ok = None
     else:
@@ -4705,11 +4800,13 @@ def run_tick(
         disk_pct = float(probes.get('disk_pct', 0.0))
         mem_pct = float(probes.get('mem_pct', 0.0))
         swap_pct = float(probes.get('swap_pct', 0.0))
+        nginx_502 = int(probes.get('nginx_502', 0))
         ntp_ok = bool(probes.get('ntp_ok', True))
         dc_probe_ok = probes.get('dc_probe_ok')
 
     local_ok = bool(nginx_ok and telemt_ok and api_ready)
     err_counters = _extract_error_counters(web_status)
+    err_counters['http_502'] = max(err_counters.get('http_502', 0), nginx_502)
     active_sessions, active_streams, leaks = _extract_counts_and_leaks(
         web_status, sessions_obj, active_ips_obj, leak_threshold
     )
@@ -4725,6 +4822,9 @@ def run_tick(
         'leaks': leaks,
         'cert_days': cert_days,
         'disk_pct': disk_pct,
+        'mem_pct': mem_pct,
+        'swap_pct': swap_pct,
+        'nginx_502': nginx_502,
         'ntp_ok': ntp_ok,
         'sent': 0,
     }
@@ -5481,9 +5581,11 @@ tmp="\$(mktemp "\$dir/.ticket.XXXXXX")"
 openssl rand 80 >"\$tmp"
 chmod 0640 -- "\$tmp"
 if getent group www-data >/dev/null 2>&1; then chown root:www-data "\$tmp" 2>/dev/null || true; fi
-if [[ -f "\$dir/ticket-1.key" ]]; then cp -f -- "\$dir/ticket-1.key" "\$dir/ticket-2.key"; fi
-if [[ -f "\$dir/ticket-0.key" ]]; then cp -f -- "\$dir/ticket-0.key" "\$dir/ticket-1.key"; fi
+if [[ -f "\$dir/ticket-1.key" ]]; then cp -af -- "\$dir/ticket-1.key" "\$dir/ticket-2.key"; chmod 0640 -- "\$dir/ticket-2.key"; fi
+if [[ -f "\$dir/ticket-0.key" ]]; then cp -af -- "\$dir/ticket-0.key" "\$dir/ticket-1.key"; chmod 0640 -- "\$dir/ticket-1.key"; fi
 mv -f -- "\$tmp" "\$dir/ticket-0.key"
+chmod 0640 -- "\$dir/ticket-0.key"
+if getent group www-data >/dev/null 2>&1; then chown root:www-data "\$dir/ticket-0.key" "\$dir/ticket-1.key" "\$dir/ticket-2.key" 2>/dev/null || true; fi
 if systemctl is-active --quiet nginx && nginx -t >/dev/null 2>&1; then
   systemctl reload nginx
 fi
@@ -5534,6 +5636,9 @@ render_and_apply_nginx() {
   fi
   if (( WEB_PQ_TLS )); then
     site_args+=(--pq-tls)
+  fi
+  if [[ -n ${WEB_BASE_PATH:-} ]]; then
+    site_args+=(--base-path "$WEB_BASE_PATH")
   fi
   local tki
   for tki in 0 1 2; do
@@ -6047,6 +6152,201 @@ install_self() {
     fi
   fi
   ln -sfn -- "$TDH_WEB_SELF" "$TDH_WEB_SHORTCUT"
+}
+
+wait_telemt_ready() {
+  local max_secs=${1:-15} i=0
+  while (( i < max_secs * 4 )); do
+    if python3 -I -c "import socket; s=socket.create_connection(('127.0.0.1', ${WEB_PORT}), 0.25); s.close()" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.25
+    i=$(( i + 1 ))
+  done
+  return 1
+}
+
+bbr_socket_version() {
+  timeout 3 python3 -I - <<'PY'
+import socket
+with socket.socket() as listener, socket.socket() as client:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    client.settimeout(1)
+    client.connect(listener.getsockname())
+    with listener.accept()[0] as peer:
+        algorithm = client.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16).split(b"\0")[0]
+        if algorithm not in (b"bbr", b"bbr2", b"bbr3"):
+            print("off")
+        else:
+            info = client.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_CC_INFO", 26), 128)
+            if len(info) == 20 and algorithm == b"bbr":
+                print(1)
+            elif len(info) >= 52 and info[39] in (2, 3):
+                print(info[39])
+            else:
+                print("unknown")
+PY
+}
+
+grub_kernel_entry() {
+  python3 -I - "$1" <<'PY'
+from pathlib import Path
+import re, sys
+release = sys.argv[1]
+if not re.fullmatch(r'[a-zA-Z0-9.+_-]+', release):
+    raise SystemExit(1)
+cfg = Path('/boot/grub/grub.cfg').read_text(encoding='utf-8', errors='ignore')
+menus = re.findall(r"'(gnulinux-advanced-[A-Za-z0-9_-]+)'", cfg)
+items = re.findall(r"'(gnulinux-" + re.escape(release) + r"-advanced-[A-Za-z0-9_-]+)'", cfg)
+if len(menus) != 1 or len(items) != 1:
+    raise SystemExit(1)
+print(menus[0] + '>' + items[0])
+PY
+}
+
+prepare_bbr_kernel() (
+  local release boot_entry test_entry env tmp source secure_boot downloaded=0
+  release=$(uname -r)
+  if [[ $(bbr_socket_version 2>/dev/null) == 3 ]]; then
+    ok "新连接已使用 BBRv3（${release}）。"
+    return 0
+  fi
+  if [[ $release != 6.12.*-amd64 || ! -s /boot/vmlinuz-$release || ! -s /boot/initrd.img-$release ||
+        ! -f /boot/grub/grub.cfg || ! -x $TDH_WEB_SELF ]]; then
+    die "当前内核（${release}）或引导环境不符合 XanMod LTS BBRv3 安全试启动条件。"
+  fi
+  if [[ -d /var/lib/dkms && -n $(ls -A /var/lib/dkms 2>/dev/null || true) ]]; then
+    die "检测到 DKMS 外部驱动模块，为避免失联拒绝自动换核。"
+  fi
+  case $(systemd-detect-virt --vm 2>/dev/null || echo unknown) in
+    kvm|qemu) ;;
+    *) die "仅支持 KVM/QEMU 虚拟机安全试启动 BBRv3，当前环境保持原内核。" ;;
+  esac
+  if systemd-detect-virt --container --quiet 2>/dev/null; then
+    die "容器环境不支持替换内核。"
+  fi
+  if [[ -d /sys/firmware/efi ]]; then
+    secure_boot=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+    if [[ -e $secure_boot ]]; then
+      od -An -tu1 -v "$secure_boot" 2>/dev/null | awk 'NR==1 && NF==5 && $5==0 {ok=1} END {exit !(NR==1 && ok)}' || \
+        die "无法确认 Secure Boot 已关闭，拒绝安装未签名 XanMod 内核。"
+    fi
+  fi
+  if [[ $(findmnt -n -o FSTYPE -T /boot/grub 2>/dev/null || echo unknown) != ext4 ]]; then
+    die "GRUB 分区非 ext4，不支持一次性 next_entry 安全试启动。"
+  fi
+  if ! command -v grub-reboot >/dev/null 2>&1 || ! command -v grub-editenv >/dev/null 2>&1; then
+    die "缺少 grub-reboot / grub-editenv 工具。"
+  fi
+  local boot_kb root_kb
+  boot_kb=$(df -Pk /boot 2>/dev/null | awk 'END {print $4}')
+  root_kb=$(df -Pk / 2>/dev/null | awk 'END {print $4}')
+  if (( boot_kb < 307200 || root_kb < 1200000 )); then
+    die "磁盘空间不足（需要 /boot >= 300 MB，/ >= 1.2 GB）。"
+  fi
+  env=$(grub-editenv list 2>/dev/null || true)
+  if grep -Eq '^(next_entry|saved_entry)=.' <<<"$env"; then
+    die "已有其他 GRUB 待启动项，请先清理后再试。"
+  fi
+  boot_entry=$(grub_kernel_entry "$release") || die "未找到唯一的 Debian 原生内核 GRUB 项。"
+
+  if [[ ! -e /boot/vmlinuz-$TDH_WEB_BBR_KERNEL ]]; then
+    info "BBRv3  1/3  正在 HTTPS 下载 XanMod LTS 内核（约 100 MB，保留原内核回退）……"
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    for source in "https://downloads.sourceforge.net/project/xanmod/releases/lts/6.18.67-xanmod1/${TDH_WEB_BBR_KERNEL}" \
+                  "https://deb.xanmod.org/pool/main/l/linux-upstream"; do
+      if curl -q -fL --retry 2 --max-redirs 6 --connect-timeout 10 --max-time 180 --max-filesize 150000000 \
+          --proto '=https' --proto-redir '=https' --tlsv1.2 "${source}/${TDH_WEB_BBR_DEB}" -o "${tmp}/${TDH_WEB_BBR_DEB}"; then
+        downloaded=1
+        break
+      fi
+    done
+    (( downloaded )) || die "XanMod 内核包下载失败。"
+    info "BBRv3  2/3  正在校验 SHA-256 并安装内核、生成 initramfs……"
+    printf '%s  %s\n' "$TDH_WEB_BBR_SHA256" "${tmp}/${TDH_WEB_BBR_DEB}" | sha256sum -c - >/dev/null || \
+      die "XanMod 内核包 SHA-256 校验未通过！"
+    mkdir -p -- /etc/default/grub.d "$TDH_WEB_DIR"
+    printf '%s\n' "$release" >"$TDH_WEB_BBR_STOCK_FILE"
+    printf "GRUB_DEFAULT='%s'\n" "$boot_entry" >"$TDH_WEB_BBR_GUARD"
+    chmod 0644 -- "$TDH_WEB_BBR_GUARD"
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${tmp}/${TDH_WEB_BBR_DEB}"; then
+      if [[ ! -e /boot/vmlinuz-$TDH_WEB_BBR_KERNEL ]]; then
+        rm -f -- "$TDH_WEB_BBR_GUARD" "$TDH_WEB_BBR_STOCK_FILE"
+      fi
+      die "XanMod 内核安装失败。"
+    fi
+  fi
+  [[ -s /boot/vmlinuz-$TDH_WEB_BBR_KERNEL && -s /boot/initrd.img-$TDH_WEB_BBR_KERNEL ]] || die "新内核启动镜像不完整。"
+  update-grub >/dev/null 2>&1 || die "update-grub 失败。"
+  test_entry=$(grub_kernel_entry "$TDH_WEB_BBR_KERNEL") || die "未找到 XanMod 新内核 GRUB 项。"
+  cat >"$TDH_WEB_BBR_UNIT" <<EOF
+[Unit]
+Description=Confirm Telemt WEB BBRv3 trial boot
+ConditionKernelVersion=$TDH_WEB_BBR_KERNEL
+ConditionPathExists=$TDH_WEB_BBR_GUARD
+After=network-online.target nginx.service $TDH_WEB_UNIT_NAME telemt-web-fq.service
+Wants=nginx.service $TDH_WEB_UNIT_NAME
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=$TDH_WEB_SELF --confirm-bbr
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 -- "$TDH_WEB_BBR_UNIT"
+  info "BBRv3  3/3  正在设置一次性 GRUB 试启动项（异常重启将自动回退原生内核）……"
+  systemctl daemon-reload
+  systemctl --quiet enable "$TDH_WEB_BBR_UNIT_NAME"
+  grub-reboot "$test_entry"
+  grub-editenv list | grep -Fxq "next_entry=$test_entry" || die "GRUB next_entry 写入校验失败。"
+  ok "已安排下次开机试启动 BBRv3（${TDH_WEB_BBR_KERNEL}）；自检通过后自动固化，否则重启回退 ${release}。"
+)
+
+confirm_bbr_kernel() {
+  require_root
+  load_state || return 1
+  [[ $(uname -r) == "$TDH_WEB_BBR_KERNEL" ]] || return 1
+  [[ -f $TDH_WEB_BBR_GUARD && -f $TDH_WEB_BBR_STOCK_FILE ]] || return 1
+  local release entry
+  read -r release <"$TDH_WEB_BBR_STOCK_FILE"
+  entry=$(grub_kernel_entry "$release") || return 1
+  [[ $(cat "$TDH_WEB_BBR_GUARD") == "GRUB_DEFAULT='$entry'" ]] || return 1
+  [[ $(bbr_socket_version 2>/dev/null) == 3 ]] || return 1
+  local iface=''
+  iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+  if [[ -n $iface ]]; then
+    tc qdisc replace dev "$iface" root fq >/dev/null 2>&1 || true
+  fi
+  systemctl is-active --quiet nginx "$TDH_WEB_UNIT_NAME" || return 1
+  wait_telemt_ready 20 || return 1
+  mv -fT -- "$TDH_WEB_BBR_GUARD" "${TDH_WEB_BBR_GUARD}.confirming"
+  if ! update-grub >/dev/null 2>&1 || ! awk -v kernel="/vmlinuz-$TDH_WEB_BBR_KERNEL" '
+      $1 == "linux" {found = index($2, kernel) > 0; exit}
+      END {exit !found}' /boot/grub/grub.cfg; then
+    mv -fT -- "${TDH_WEB_BBR_GUARD}.confirming" "$TDH_WEB_BBR_GUARD"
+    update-grub >/dev/null 2>&1 || true
+    return 1
+  fi
+  rm -f -- "${TDH_WEB_BBR_GUARD}.confirming"
+  systemctl disable "$TDH_WEB_BBR_UNIT_NAME" >/dev/null 2>&1 || true
+  rm -f -- "$TDH_WEB_BBR_UNIT"
+  systemctl daemon-reload
+  ok "BBRv3（${TDH_WEB_BBR_KERNEL}）试启动自检通过，已固化为默认内核。"
+}
+
+boot_stock_once() {
+  require_root
+  [[ -f $TDH_WEB_BBR_STOCK_FILE ]] || die "未找到原生内核记录文件：${TDH_WEB_BBR_STOCK_FILE}"
+  local release entry
+  read -r release <"$TDH_WEB_BBR_STOCK_FILE"
+  [[ $release == 6.12.*-amd64 && -s /boot/vmlinuz-$release && -s /boot/initrd.img-$release ]] || die "原生内核镜像已变更。"
+  entry=$(grub_kernel_entry "$release") || die "未找到唯一的原生内核 GRUB 项。"
+  grub-reboot "$entry"
+  ok "下次开机将启动原生 Debian 内核 ${release} 一次。"
 }
 
 reload_telemt_graceful() {
@@ -6895,6 +7195,7 @@ cmd_decoy() {
       fi
       arch=$(resolve_decoy_archetype "$arch") || die "未知伪装页面类型：${arch}（可选 1-5 或 journal/studio/atelier/archive/auto）"
       WEB_DECOY_MODE='generated'
+      WEB_DECOY_MIRROR_URL=''
       WEB_DECOY_PATH=$TDH_WEB_DECOY_DIR
       local decoy_res
       decoy_res=$(py_nginx_web init-decoy --webroot "$WEB_DECOY_PATH" --title "$title" --archetype "$arch" --clean)
@@ -6973,11 +7274,13 @@ cmd_restore() {
 cmd_recover() {
   require_root
   load_state || die "尚未初始化。"
+  write_core_env_file
   render_telemt_config_from_store
   write_systemd_unit
+  setup_tls_ticket_rotation
   render_and_apply_nginx
   systemctl restart "$TDH_WEB_UNIT_NAME"
-  sleep 1
+  wait_telemt_ready 20 || warn "Telemt 本地端口在 20 秒内未就绪，请检查 journalctl。"
   ok "已完成配置重建与服务恢复。"
   cmd_check || true
 }
@@ -7052,6 +7355,7 @@ cmd_tune() {
       save_state; write_core_env_file
       if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
         systemctl restart "$TDH_WEB_UNIT_NAME"
+        wait_telemt_ready 15 || warn "Telemt 本地端口未及时就绪，请检查日志。"
       fi
       ok "抗包长指纹填充 (Patch 8) 已$( (( WEB_PADDING )) && echo 开启 || echo 关闭 )。" ;;
     downlink-coalesce)
@@ -7061,6 +7365,7 @@ cmd_tune() {
       WEB_DOWNLINK_COALESCE_MS=$dcms; save_state; write_core_env_file
       if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
         systemctl restart "$TDH_WEB_UNIT_NAME"
+        wait_telemt_ready 15 || warn "Telemt 本地端口未及时就绪，请检查日志。"
       fi
       ok "HTTP 下行微聚合 (Patch 10) 已设为：${WEB_DOWNLINK_COALESCE_MS} ms。" ;;
     window-coalesce)
@@ -7070,47 +7375,47 @@ cmd_tune() {
       WEB_WINDOW_COALESCE=$wc; save_state; write_core_env_file
       if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
         systemctl restart "$TDH_WEB_UNIT_NAME"
+        wait_telemt_ready 15 || warn "Telemt 本地端口未及时就绪，请检查日志。"
       fi
       ok "WINDOW 信用聚合阈值 (Patch 9) 已设为：${WEB_WINDOW_COALESCE} B。" ;;
     bbrv3)
       local ba=${1:-status}
-      local kver cc qd
+      local kver cc qd bver
       kver=$(uname -r 2>/dev/null || echo unknown)
       cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
       qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
+      bver=$(bbr_socket_version 2>/dev/null || echo unknown)
       case $ba in
         status)
-          printf '当前内核：%s  |  拥塞控制：%s  |  qdisc：%s\n' "$kver" "$cc" "$qd"
+          printf '当前内核：%s  |  拥塞控制：%s (BBRv%s)  |  qdisc：%s\n' "$kver" "$cc" "$bver" "$qd"
           printf '目标试启动 LTS 内核：%s\n' "$TDH_WEB_BBR_KERNEL"
+          if [[ -f $TDH_WEB_BBR_GUARD ]]; then
+            printf '回退守卫：已激活（%s）\n' "$TDH_WEB_BBR_GUARD"
+          fi
           if command -v grub-editenv >/dev/null 2>&1; then
             grub-editenv list 2>/dev/null || true
           fi ;;
         enable)
           require_root
-          local virt=''
-          virt=$(systemd-detect-virt 2>/dev/null || echo unknown)
-          if [[ $virt == lxc || $virt == openvz || $virt == docker ]]; then
-            die "容器虚拟化（${virt}）不支持替换内核，已保持默认 BBR + fq。"
-          fi
-          if [[ -d /sys/firmware/efi/efivars ]] && od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | awk '{print $NF}' | grep -qx '1'; then
-            die "检测到 Secure Boot 已开启，拒绝安装未签名 XanMod 内核。"
-          fi
-          if ! command -v grub-reboot >/dev/null 2>&1 || ! command -v grub-editenv >/dev/null 2>&1; then
-            die "未找到标准 GRUB 工具（grub-reboot / grub-editenv），安全起见跳过。"
-          fi
-          info "正在配置 XanMod LTS BBRv3 一次性 GRUB 试启动预检（不修改默认首项，异常重启自动回退 Debian 原生内核）……"
-          info "请按提示下载并安装官方 ${TDH_WEB_BBR_KERNEL} 后执行 grub-reboot 试启动验证。" ;;
+          prepare_bbr_kernel ;;
+        confirm)
+          confirm_bbr_kernel ;;
+        stock-once)
+          boot_stock_once ;;
         revert)
           require_root
           if command -v grub-editenv >/dev/null 2>&1; then
             grub-editenv - unset next_entry >/dev/null 2>&1 || true
           fi
-          ok "已清除一次性 GRUB 试启动项，下次重启将使用系统默认原生内核。" ;;
+          rm -f -- "$TDH_WEB_BBR_GUARD" "$TDH_WEB_BBR_UNIT"
+          systemctl disable "$TDH_WEB_BBR_UNIT_NAME" >/dev/null 2>&1 || true
+          systemctl daemon-reload >/dev/null 2>&1 || true
+          ok "已清除一次性 GRUB 试启动项与确认单元，下次重启将使用系统默认原生内核。" ;;
         *)
-          die "用法：a tune bbrv3 [status|enable|revert]" ;;
+          die "用法：a tune bbrv3 [status|enable|confirm|stock-once|revert]" ;;
       esac ;;
     *)
-      die "用法：a tune [show|carrier <c>|upstream <me|direct>|http3 <on|off>|pq-tls <on|off>|padding <on|off>|downlink-coalesce <0-15>|window-coalesce <0-2097152>|bbrv3 <status|enable|revert>|base-path <p>|leak-threshold <n>|bbr]" ;;
+      die "用法：a tune [show|carrier <c>|upstream <me|direct>|http3 <on|off>|pq-tls <on|off>|padding <on|off>|downlink-coalesce <0-15>|window-coalesce <0-2097152>|bbrv3 <status|enable|confirm|stock-once|revert>|base-path <p>|leak-threshold <n>|bbr]" ;;
   esac
 }
 
@@ -7175,11 +7480,15 @@ cmd_update() {
 
 cmd_uninstall() {
   require_root
-  confirm_yn "确认停止并卸载 Telemt WEB v3.0（保留 /etc/telemt-web/backups）？" n || return 0
+  confirm_yn "确认停止并卸载 Telemt WEB v3.2（保留 /etc/telemt-web/backups）？" n || return 0
   systemctl disable --now "$TDH_WEB_WATCH_TIMER_NAME" >/dev/null 2>&1 || true
+  systemctl disable --now telemt-web-ticket-rotate.timer >/dev/null 2>&1 || true
+  systemctl disable --now telemt-web-fq.service >/dev/null 2>&1 || true
+  systemctl disable --now "$TDH_WEB_BBR_UNIT_NAME" >/dev/null 2>&1 || true
   systemctl disable --now "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
   rm -f -- "$TDH_WEB_UNIT" "$TDH_WEB_WATCH_SERVICE" "$TDH_WEB_WATCH_TIMER" \
-    "$TDH_WEB_NGINX_ENABLED" "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_MAP" \
+    "$TDH_WEB_FQ_SERVICE" "$TDH_WEB_TICKET_SERVICE" "$TDH_WEB_TICKET_TIMER" "$TDH_WEB_TICKET_SCRIPT" \
+    "$TDH_WEB_BBR_UNIT" "$TDH_WEB_NGINX_ENABLED" "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_MAP" \
     "$TDH_WEB_SYSCTL_FILE" "$TDH_WEB_MODULES_FILE" \
     /etc/systemd/system/nginx.service.d/telemt-web.conf
   nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
@@ -7358,6 +7667,7 @@ main() {
     update)        cmd_update "$@" ;;
     status)        cmd_status "$@" ;;
     uninstall)     cmd_uninstall "$@" ;;
+    --confirm-bbr) confirm_bbr_kernel ;;
     --version|-v)  printf 'telemt-web %s (core %s)\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION" ;;
     --self-test)   run_self_test ;;
     *)             die "未知命令：${cmd}（可用：install|upgrade|diag-waterfall|links|user|check|speed|quality|cert|decoy|monitor|rotate-domain|backup|restore|recover|tune|update|status|uninstall|--self-test）" ;;
