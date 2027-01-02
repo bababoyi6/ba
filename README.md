@@ -1,22 +1,19 @@
-# Telemt 一键安装 · v2.7.1
+# Telemt WEB v3.0.0 一键安装
 
-在全新 Debian 13 上用 root 登录 SSH，复制整行命令。缺少 curl 和 CA 证书时会自动安装。下载后先校验 SHA-256。已有 v1.x 的服务器请继续使用原管理器，本版不迁移旧配置。
+全新独立 **Telegram 官方原生 WEB 代理** 一键部署与管理工具（定制核心 `Telemt 3.5.18+tdh.web1`），面向 **Debian 13 x86_64**、**纯 IPv4 VPS** 与 **全官方 Telegram 客户端（iOS / Android / Windows / macOS / Linux）**。
+
+在全新 Debian 13 上用 `root` 登录 SSH，**先在任意 DNS 面板（含 Cloudflare 灰云 / 仅 DNS）把域名 A 记录指向本机公网 IPv4**，然后复制整行命令运行（**零 Cloudflare API Token**）：
 
 ```bash
-bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v2.7.1/telemt-dual-hop.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "87074bd88b30fb9c06df236dcaa16163f8135b0c1715e4c836062799ffb101cf" "$tmp" | sha256sum --check; grep -Fqx "# Telemt Dual-Hop - three VPS / two native MTProxy links" "$tmp"; bash -n "$tmp"; as_root bash "$tmp"'
+bash -c 'set -euo pipefail; if ! (unset ID VERSION_ID; . /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]); then echo "[Telemt WEB] 仅支持 Debian 13，未开始安装。" >&2; exit 1; fi; if [[ $(uname -m) != x86_64 ]]; then echo "[Telemt WEB] 目前仅支持 x86_64 架构。" >&2; exit 1; fi; if (( EUID != 0 )) && ! command -v sudo >/dev/null; then echo "[Telemt WEB] 请以 root 身份运行。" >&2; exit 1; fi; umask 077; tmp=$(mktemp); trap '\''rm -f -- "$tmp"'\'' EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then apt_bootstrap() { as_root env LC_ALL=C DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 180 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" </dev/null; }; printf "%s\n" "[Telemt WEB] 正在安装 curl 和 CA 证书"; deadline=$((SECONDS+60)); until apt_bootstrap -o APT::Update::Error-Mode=any update -qq 2>"$tmp"; do cat "$tmp" >&2; (( SECONDS < deadline )) && grep -Eq "Could not get lock|Unable to lock directory" "$tmp" || exit 1; sleep 5; done; apt_bootstrap install -y --no-install-recommends ca-certificates curl || { rc=$?; printf "[Telemt WEB] APT failed (%s)\n" "$rc" >&2; exit "$rc"; }; fi; printf "%s\n" "[Telemt WEB] 正在下载并校验安装脚本"; curl -q -fL --retry 3 --retry-max-time 120 --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto "=https" --proto-redir "=https" --tlsv1.2 https://raw.githubusercontent.com/bababoyi6/ba/v3.0.0/telemt-web.sh -o "$tmp"; test -s "$tmp"; printf "%s  %s\n" "bb5d01cdca7c40c830e67e0b0bd90466c24136a7f25b098f1a9f98469fa005fe" "$tmp" | sha256sum --check; grep -Fqx "# Telemt WEB v3.0 — Standalone Native Telegram WEB Proxy Manager (Debian 13 x86_64)" "$tmp"; bash -n "$tmp"; as_root bash "$tmp" install'
 ```
 
-## v2.7.1 更新
+## v3.0.0 核心特性
 
-- **修复全部不连续菜单编号与角色提示**：后端主面板改为连续 `1..7, 0`（质量与 TLS 维护提示对应 `面板 4 → 3` / `4 → 4`），入口/单机保持 `1..8, 0`（`面板 5 → 3` / `5 → 4` / `5 → 5`），同步修复健康菜单、异常恢复菜单、全新安装向导（`x86_64: 1..3, 0` / `aarch64: 1..2, 0`）和双后端已配对重试菜单（`1, 0`）。
-- **双域名独立伪装站**：本地 Nginx 为每个域名渲染独立 `server {}` 块与独立静态根目录（主站拦截 `/sites/`），按子域名前缀智能匹配不同模板与配色（如 `docs.` 呈现 *Developer Docs*、`status.` 呈现 *Service Status*），确保两个链接访问呈现的网站内容、样式、图标与 404 页面完全不同。
-- **从 `v2.7.0` 直接无损升级**：运行 `sudo a update` 即可升级——**0 次 HAProxy 重载、0 次 Telemt 重启、0 断连**；受管 Nginx 伪装站会自动生成双站点并执行 `nginx -t` 校验（失败自动回滚）后平滑重载，不覆盖自定义 Nginx 配置。
+- **零 Cloudflare API Token 默认安装**：内置灰云（DNS-Only）解析自动预检；`nftables` / `ufw` 平时彻底关闭 TCP 80，仅在 Certbot 签发/续期 HTTP-01 ECDSA P-384 证书时短暂开放约 10 秒后立即清空关闭，443 零中断。
+- **进阶可选 Cloudflare DNS-01 通配符模式**：`sudo a` 或 `--cert-mode cf-wildcard --root-domain example.com` 可启用通配符证书（代理子域名不进 CT 日志、支持 60 秒免重签换域逃生）。
+- **4 套结构完全不同的独立静态伪装站**：`journal` / `studio` / `atelier` / `archive`（随机 DOM、CSS 路径、配色、路由与内联 SVG 图标，零外部脚本、零 CDN、零 Service Worker），亦支持自有静态站目录。
+- **定制核心 `Telemt 3.5.18+tdh.web1`**：安装器自动从 GitHub Release 下载并严格校验压缩包与二进制双重 SHA-256；集成 iOS 控制帧优先公平调度、向下有界随机抖动、Decoy 指纹净化与高 RTT Linux TCP 自动缓冲。
+- **安全与日常运维**：Nginx 7 条硬铁律（`access_log off`、零缓冲、零重试、未知 SNI 拒绝握手、零 Oracle）、零 Linux Capabilities 运行、BBR + `fq`、低内存 1 GiB swap 保护、5 分钟本地巡检与可选 TG Bot 告警（泄露 / 静默封锁 / 证书到期 / 日周报）；安装后输入 `a` 打开控制面板。
 
-## 延续的 v2.7.0 核心能力
-
-- **真实应答检查（`a probe`）**：并发探测 **DC1、DC2、DC5** 的真实 MTProto 应答（严格 3 记录 FakeTLS，`TCP_NODELAY`，瞬态抖动自动复查 1 次）。
-- **本机 30 分钟质量窗口（`a quality`）**：脱敏纯数字聚合记录（`0600`），默认关闭后台采样；`a speed` 自动追加趋势与分段瓶颈归因。
-- **低延迟调优**：`tcp_keepalive`（`120s/15s×4`）、`tcp_fin_timeout=15`、`tcp_notsent_lowat=131072`、`tcp_ecn=0`（升级自动热刷新受管 sysctl）。
-- **防探测加固**：80 端口 `default_server` 静默丢弃（`return 444`）、`/assets/` 缓存头、自然版本号页脚、双子域名独立双链接（`failover + splice`）、EC-384 SAN 证书及默认 `TLS_TICKETS=0`。
-
-已有 v2.x 节点直接运行 `sudo a update` 即可签名平滑升级到 v2.7.1。
+> 旧版 **v2.7.1** MTProxy FakeTLS 脚本仍保留在 `v2.7.1` 标签与 `main/telemt-dual-hop.sh`，与 v3.0 目录（`/etc/telemt-web/`、`telemt-web.service`）完全隔离，互不干扰。
