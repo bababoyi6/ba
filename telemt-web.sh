@@ -6,7 +6,7 @@
 #               -> Hardened MiddleProxy/Direct DC -> 3-tier unique/mirror decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.2.1'
+readonly TDH_WEB_VERSION='3.2.2'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web4'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -31,6 +31,7 @@ TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/d
 TDH_WEB_SCRIPT_URL="${TDH_WEB_SCRIPT_URL:-https://raw.githubusercontent.com/bababoyi6/ba/main/telemt-web.sh}"
 TDH_WEB_QUALITY_DIR="${TDH_WEB_QUALITY_DIR:-${TDH_WEB_DIR}/quality}"
 TDH_WEB_BACKUP_DIR="${TDH_WEB_BACKUP_DIR:-${TDH_WEB_DIR}/backups}"
+TDH_WEB_AUTO_STATE="${TDH_WEB_AUTO_STATE:-${TDH_WEB_DIR}/auto-maintain.state}"
 TDH_WEB_WORK_DIR="${TDH_WEB_WORK_DIR:-/var/lib/telemt-web}"
 TDH_WEB_BIN="${TDH_WEB_BIN:-/usr/local/bin/telemt-web-core}"
 TDH_WEB_SELF="${TDH_WEB_SELF:-/usr/local/bin/telemt-web}"
@@ -6099,17 +6100,17 @@ EOF
 install_watch_timer() {
   cat >"$TDH_WEB_WATCH_SERVICE" <<EOF
 [Unit]
-Description=Telemt WEB v3.0 5-minute watchdog & privacy-safe monitor
+Description=Telemt WEB v3.2 5-minute auto-maintain & monitor
 After=network-online.target nginx.service ${TDH_WEB_UNIT_NAME}
 
 [Service]
 Type=oneshot
-ExecStart=${TDH_WEB_SELF} monitor tick
-TimeoutStartSec=45s
+ExecStart=${TDH_WEB_SELF} auto-maintain
+TimeoutStartSec=60s
 EOF
   cat >"$TDH_WEB_WATCH_TIMER" <<'EOF'
 [Unit]
-Description=Run Telemt WEB v3.0 watchdog every 5 minutes
+Description=Run Telemt WEB v3.2 auto-maintain every 5 minutes
 
 [Timer]
 OnBootSec=90s
@@ -6639,7 +6640,7 @@ cmd_install() {
   install_self
   install_watch_timer
 
-  ok "Telemt WEB v${TDH_WEB_VERSION} 安装完成！公网 TCP 80 已保持关闭。"
+  ok "Telemt WEB v${TDH_WEB_VERSION} 安装完成！公网 TCP 80 已保持关闭。输入 a 查看运行状态与代理链接；后台每 5 分钟自动巡检自愈。"
   info "等待 Telemt WEB 核心就绪（最长 20 秒）……"
   local _wait_i=0
   while (( _wait_i < 20 )); do
@@ -7037,7 +7038,7 @@ cmd_upgrade() {
 
   install_self
   install_watch_timer
-  ok "已无损升级至 Telemt WEB v${TDH_WEB_VERSION}（所有现有 tg://webproxy 链接已逐字符校验 100% 保持不变）。"
+  ok "已无损升级至 Telemt WEB v${TDH_WEB_VERSION}（原有代理链接 100% 保持不变）。输入 a 查看状态；后台每 5 分钟自动巡检自愈。"
 }
 cmd_backup() {
   require_root
@@ -7052,20 +7053,259 @@ cmd_backup() {
 }
 
 cmd_status() {
-  load_state || die "尚未初始化。"
-  local cm_label='HTTP-01 零Token（80自动开关）'
-  if [[ $WEB_CERT_MODE == cf-wildcard ]]; then cm_label="Cloudflare DNS-01 通配符（*.${WEB_ROOT_DOMAIN}）"; fi
-  if [[ $WEB_CERT_MODE == manual ]]; then cm_label='手动证书'; fi
-  printf 'Telemt WEB v%s  核心：%s\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION"
-  printf '  域名：%s  |  证书：%s\n' "$WEB_DOMAIN" "$cm_label"
-  printf '  公网 IPv4：%s  |  公网 TCP 80：关闭\n' "$WEB_PUBLIC_IP"
-  printf '  伪装站：%s（%s）  |  上游：%s  |  兜底载体：%s + 自动协商\n' \
-    "$WEB_DECOY_MODE" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")" \
-    "$( (( WEB_USE_ME )) && echo MiddleProxy || echo Direct-DC )" "$WEB_CARRIER"
-  printf '  服务状态：Nginx=%s  Telemt=%s\n' \
-    "$(systemctl is-active nginx 2>/dev/null || echo unknown)" \
-    "$(systemctl is-active "$TDH_WEB_UNIT_NAME" 2>/dev/null || echo unknown)"
+  if ! load_state 2>/dev/null; then
+    printf 'Telemt WEB v%s  状态：未初始化\n' "$TDH_WEB_VERSION"
+    return 0
+  fi
+  printf 'Telemt WEB v%s  （核心 %s）\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION"
+  panel_render_dashboard
+  printf '\n'
   py_web_quality --dir "$TDH_WEB_QUALITY_DIR" summary
+}
+
+cmd_auto_maintain() {
+  local emit_json=0
+  while (( $# )); do
+    case $1 in
+      --json) emit_json=1; shift ;;
+      *) die "未知 auto-maintain 参数：$1" ;;
+    esac
+  done
+
+  local has_state=0
+  if load_state 2>/dev/null; then
+    has_state=1
+  fi
+
+  local -a actions=()
+  local -a expired_disabled=()
+  local backups_pruned=0
+  local now_ts heal_allowed=0 renew_allowed=0
+  now_ts=$(date +%s)
+
+  # Load rate-limit state (max 2 auto-heals/hour, max 1 cert renew attempt/day)
+  local rl_info='1 1'
+  rl_info=$(python3 -I - "$TDH_WEB_AUTO_STATE" "$now_ts" <<'PY' 2>/dev/null || printf '1 1'
+import json, os, sys
+path, now = sys.argv[1], int(sys.argv[2])
+data = {'last_heals': [], 'last_cert_renew': 0}
+if os.path.isfile(path):
+    try:
+        loaded = json.load(open(path, 'r', encoding='utf-8'))
+        if isinstance(loaded, dict):
+            data.update(loaded)
+    except (OSError, ValueError):
+        pass
+heals = [int(x) for x in (data.get('last_heals') or []) if isinstance(x, (int, float)) and now - int(x) < 3600]
+last_renew = int(data.get('last_cert_renew') or 0)
+print(1 if len(heals) < 2 else 0, 1 if now - last_renew >= 86400 else 0)
+PY
+)
+  read -r heal_allowed renew_allowed <<<"$rl_info"
+  local record_heal=0 record_renew=0
+
+  # 1. Service Auto-Heal (root + systemd + ready instance only, rate-limited)
+  if (( has_state && EUID == 0 )) && [[ $WEB_PHASE == ready ]] && command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet nginx && command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+      if (( heal_allowed )); then
+        systemctl start nginx >/dev/null 2>&1 || true
+        actions+=('nginx_restarted')
+        record_heal=1
+      fi
+    fi
+    if ! systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+      if (( heal_allowed )); then
+        systemctl start "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
+        wait_telemt_ready 15 || true
+        actions+=('telemt_started')
+        record_heal=1
+      fi
+    else
+      local port_ok=0
+      if python3 -I -c "import socket; s=socket.create_connection(('127.0.0.1', ${WEB_PORT}), 1.0); s.close()" 2>/dev/null; then
+        port_ok=1
+      else
+        sleep 2
+        if python3 -I -c "import socket; s=socket.create_connection(('127.0.0.1', ${WEB_PORT}), 1.0); s.close()" 2>/dev/null; then
+          port_ok=1
+        fi
+      fi
+      if (( ! port_ok && heal_allowed )); then
+        systemctl restart "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
+        wait_telemt_ready 15 || true
+        actions+=('telemt_restarted')
+        record_heal=1
+      fi
+    fi
+  fi
+
+  # 2. Network Stack Auto-Guard (fq qdisc + sysctl baseline)
+  if (( has_state && EUID == 0 )); then
+    if command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
+      local iface='' cur_qd=''
+      iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+      if [[ -n $iface ]]; then
+        cur_qd=$(tc qdisc show dev "$iface" 2>/dev/null | awk 'NR==1{print $2}' || true)
+        if [[ $cur_qd != fq ]]; then
+          if tc qdisc replace dev "$iface" root fq >/dev/null 2>&1; then
+            actions+=('fq_restored')
+          fi
+        fi
+      fi
+    fi
+    if [[ -f $TDH_WEB_SYSCTL_FILE ]] && command -v sysctl >/dev/null 2>&1; then
+      local cur_cc='' cur_tfo='' cur_lw=''
+      cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+      cur_tfo=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || true)
+      cur_lw=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || true)
+      if [[ $cur_cc != bbr || $cur_tfo != 0 || $cur_lw != 16384 ]]; then
+        if sysctl -p "$TDH_WEB_SYSCTL_FILE" >/dev/null 2>&1; then
+          actions+=('sysctl_restored')
+        fi
+      fi
+    fi
+  fi
+
+  # 3. TLS Session Ticket Rotation Guard
+  if (( has_state && EUID == 0 )) && [[ $WEB_PHASE == ready ]] && command -v systemctl >/dev/null 2>&1; then
+    if [[ ! -f "${TDH_WEB_TICKETS_DIR}/ticket-0.key" ]] || ! systemctl is-active --quiet telemt-web-ticket-rotate.timer; then
+      setup_tls_ticket_rotation >/dev/null 2>&1 || true
+      actions+=('tickets_restored')
+    fi
+  fi
+
+  # 4. Expired User Auto-GC
+  if [[ -f $TDH_WEB_USERS ]]; then
+    local gc_json='' gc_lines=''
+    gc_json=$(py_web_users --store "$TDH_WEB_USERS" gc-expired 2>/dev/null || true)
+    if [[ -n $gc_json ]]; then
+      gc_lines=$(python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read()); print("\n".join(str(x) for x in (d.get("disabled") or [])))' <<<"$gc_json" 2>/dev/null || true)
+      if [[ -n $gc_lines ]]; then
+        local u_item
+        while IFS= read -r u_item; do
+          [[ -n $u_item ]] && expired_disabled+=("$u_item")
+        done <<<"$gc_lines"
+        actions+=('expired_users_gc')
+        if (( has_state )); then
+          render_telemt_config_from_store >/dev/null 2>&1 || true
+          if (( EUID == 0 )) && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+            reload_telemt_graceful >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  # 5. Certificate Renewal Guard (< 21 days remaining, max once/24h)
+  if (( has_state && EUID == 0 && renew_allowed )) && [[ $WEB_CERT_MODE != manual && -n $WEB_CERT_PATH && -f $WEB_CERT_PATH ]] && command -v certbot >/dev/null 2>&1; then
+    local cert_days=''
+    cert_days=$(python3 -I - "$WEB_CERT_PATH" "$now_ts" <<'PY' 2>/dev/null || true
+import datetime as dt, subprocess, sys
+r = subprocess.run(['openssl', 'x509', '-in', sys.argv[1], '-noout', '-enddate'], capture_output=True, text=True, timeout=5)
+if r.returncode == 0 and r.stdout.startswith('notAfter='):
+    exp = dt.datetime.strptime(r.stdout.split('=', 1)[1].strip(), '%b %d %H:%M:%S %Y %Z').replace(tzinfo=dt.timezone.utc)
+    ref = dt.datetime.fromtimestamp(int(sys.argv[2]), dt.timezone.utc)
+    print((exp - ref).days)
+PY
+)
+    if [[ $cert_days =~ ^-?[0-9]+$ ]] && (( cert_days < 21 )); then
+      record_renew=1
+      actions+=('cert_renew_attempted')
+      (cmd_cert renew) >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # 6. Backup Retention (keep 10 newest *.tar.gz archives)
+  if [[ -d $TDH_WEB_BACKUP_DIR ]]; then
+    backups_pruned=$(python3 -I - "$TDH_WEB_BACKUP_DIR" <<'PY' 2>/dev/null || printf '0'
+import os, sys
+d = sys.argv[1]
+files = []
+for name in os.listdir(d):
+    if not name.endswith('.tar.gz'):
+        continue
+    p = os.path.join(d, name)
+    if os.path.isfile(p) and not os.path.islink(p):
+        try:
+            files.append((os.path.getmtime(p), name, p))
+        except OSError:
+            pass
+files.sort(key=lambda x: (x[0], x[1]), reverse=True)
+pruned = 0
+for _, _, p in files[10:]:
+    try:
+        os.unlink(p)
+        pruned += 1
+    except OSError:
+        pass
+print(pruned)
+PY
+)
+    if [[ $backups_pruned =~ ^[0-9]+$ ]] && (( backups_pruned > 0 )); then
+      actions+=('backups_pruned')
+    fi
+  fi
+
+  # Persist rate-limit state atomically (0600)
+  if [[ -d $TDH_WEB_DIR ]]; then
+    python3 -I - "$TDH_WEB_AUTO_STATE" "$now_ts" "$record_heal" "$record_renew" <<'PY' 2>/dev/null || true
+import json, os, sys
+path, now, rh, rr = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+data = {'last_heals': [], 'last_cert_renew': 0}
+if os.path.isfile(path):
+    try:
+        loaded = json.load(open(path, 'r', encoding='utf-8'))
+        if isinstance(loaded, dict):
+            data.update(loaded)
+    except (OSError, ValueError):
+        pass
+heals = [int(x) for x in (data.get('last_heals') or []) if isinstance(x, (int, float)) and now - int(x) < 3600]
+if rh:
+    heals.append(now)
+data['last_heals'] = heals
+if rr:
+    data['last_cert_renew'] = now
+data['last_run'] = now
+tmp = path + '.tmp'
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    json.dump(data, f)
+os.replace(tmp, path)
+PY
+  fi
+
+  # 7. Run monitor tick so 4-window quality history and TG alerts stay updated
+  local mon_json=''
+  mon_json=$(cmd_monitor tick --json 2>/dev/null || true)
+
+  if (( emit_json )); then
+    local act_str='' exp_str=''
+    if (( ${#actions[@]} > 0 )); then
+      act_str=$(printf '%s\n' "${actions[@]}")
+    fi
+    if (( ${#expired_disabled[@]} > 0 )); then
+      exp_str=$(printf '%s\n' "${expired_disabled[@]}")
+    fi
+    python3 -I - "$act_str" "$exp_str" "$backups_pruned" "$mon_json" <<'PY'
+import json, sys
+actions = [x for x in sys.argv[1].splitlines() if x]
+expired = [x for x in sys.argv[2].splitlines() if x]
+pruned = int(sys.argv[3]) if sys.argv[3].isdigit() else 0
+try:
+    mon = json.loads(sys.argv[4]) if sys.argv[4].strip() else {}
+except ValueError:
+    mon = {}
+ok = bool(mon.get('ok', True)) if mon else True
+print(json.dumps({
+    'ok': ok,
+    'actions': actions,
+    'expired_disabled': expired,
+    'backups_pruned': pruned,
+    'monitor': mon,
+}, ensure_ascii=False))
+PY
+  fi
+  return 0
 }
 
 cmd_speed() {
@@ -7497,7 +7737,7 @@ cmd_uninstall() {
 }
 
 # ---------------------------------------------------------------------------
-# Interactive Control Panel (strict contiguous numbering 1..8, 0)
+# Interactive Control Panel (minimalist plain-language dashboard + 1..5, 0)
 # ---------------------------------------------------------------------------
 panel_header() {
   local title=$1
@@ -7514,32 +7754,197 @@ panel_pause() {
   fi
 }
 
+panel_render_dashboard() {
+  if ! load_state 2>/dev/null; then
+    printf '  运行状态：未初始化（运行 install 开始部署）\n'
+    printf '  后台托管：安装后自动开启每 5 分钟巡检与自愈\n'
+    return 0
+  fi
+  timeout 2 python3 -I - "$WEB_DOMAIN" "${WEB_CERT_PATH:-}" "$WEB_API_PORT" "$TDH_WEB_API_TOKEN" \
+    "$TDH_WEB_USERS" "$TDH_WEB_QUALITY_DIR" "$TDH_WEB_MONITOR_DIR" "$TDH_WEB_UNIT_NAME" "$TDH_WEB_WATCH_TIMER_NAME" <<'PY' 2>/dev/null || printf '  代理域名：%s  |  运行状态读取超时\n' "$WEB_DOMAIN"
+import datetime as dt, json, os, shutil, socket, subprocess, sys, urllib.request
+
+domain, cert_path, api_port, token_path, users_path, q_dir, m_dir, unit_name, timer_name = sys.argv[1:10]
+
+def is_active(unit):
+    if not shutil.which('systemctl'):
+        return None
+    try:
+        r = subprocess.run(['systemctl', 'is-active', unit], capture_output=True, text=True, timeout=0.6)
+        return r.returncode == 0 and r.stdout.strip() == 'active'
+    except Exception:
+        return None
+
+ngx = is_active('nginx')
+tlm = is_active(unit_name)
+tmr = is_active(timer_name)
+
+if ngx is True and tlm is True:
+    status_txt = '正常（代理 + 伪装站均在线）'
+elif ngx is None and tlm is None:
+    status_txt = '未检测到 systemd（离线预览）'
+else:
+    bad = []
+    if tlm is not True:
+        bad.append('代理未运行')
+    if ngx is not True:
+        bad.append('伪装站未运行')
+    status_txt = '异常（' + '、'.join(bad) + '）'
+
+cert_txt = '未知'
+if cert_path and os.path.isfile(cert_path):
+    try:
+        r = subprocess.run(['openssl', 'x509', '-in', cert_path, '-noout', '-enddate'], capture_output=True, text=True, timeout=0.6)
+        if r.returncode == 0 and r.stdout.startswith('notAfter='):
+            exp = dt.datetime.strptime(r.stdout.split('=', 1)[1].strip(), '%b %d %H:%M:%S %Y %Z').replace(tzinfo=dt.timezone.utc)
+            days = (exp - dt.datetime.now(dt.timezone.utc)).days
+            cert_txt = f'剩余 {days} 天（自动续期）'
+    except Exception:
+        pass
+
+active_u, total_u = 0, 0
+if os.path.isfile(users_path):
+    try:
+        ud = json.load(open(users_path, 'r', encoding='utf-8'))
+        ulist = ud.get('users') or []
+        total_u = len(ulist)
+        active_u = sum(1 for u in ulist if u.get('enabled', True))
+    except Exception:
+        pass
+
+sessions, streams = 0, 0
+if tlm is True and os.path.isfile(token_path):
+    try:
+        tok = open(token_path, 'r', encoding='utf-8').read().strip()
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{int(api_port)}/v1/runtime/web/status',
+            headers={'Authorization': f'Bearer {tok}'},
+        )
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            obj = json.loads(resp.read().decode('utf-8', 'ignore'))
+            data = obj.get('data') if isinstance(obj, dict) and isinstance(obj.get('data'), dict) else obj
+            if isinstance(data, dict):
+                sessions = int(data.get('active_sessions') or 0)
+                streams = int(data.get('active_streams') or 0)
+    except Exception:
+        pass
+
+def fmt_avail(samples, span, now_ts):
+    recent = [s for s in samples if s.get('at', 0) >= now_ts - span]
+    if not recent:
+        return '采集中'
+    ok_c = sum(1 for s in recent if s.get('local_ok', True))
+    return f'{ok_c * 100.0 / len(recent):.1f}%'
+
+q_path = os.path.join(q_dir, 'quality-v3.json')
+q_30m = q_24h = q_7d = '采集中'
+if os.path.isfile(q_path):
+    try:
+        qd = json.load(open(q_path, 'r', encoding='utf-8'))
+        samps = qd.get('samples') or []
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        q_30m = fmt_avail(samps, 1800, now_ts)
+        q_24h = fmt_avail(samps, 86400, now_ts)
+        q_7d = fmt_avail(samps, 7 * 86400, now_ts)
+    except Exception:
+        pass
+
+mem_pct = 0.0
+try:
+    vals = {}
+    with open('/proc/meminfo', 'r', encoding='utf-8') as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 2 and p[1].isdigit():
+                vals[p[0].rstrip(':')] = int(p[1])
+    mt = vals.get('MemTotal', 0)
+    if mt > 0:
+        mem_pct = (mt - vals.get('MemAvailable', mt)) * 100.0 / mt
+except Exception:
+    pass
+
+disk_pct = 0.0
+try:
+    du = shutil.disk_usage('/')
+    if du.total > 0:
+        disk_pct = du.used * 100.0 / du.total
+except Exception:
+    pass
+
+cc = 'unknown'
+qdisc = 'unknown'
+bbr_label = 'unknown'
+try:
+    cc = open('/proc/sys/net/ipv4/tcp_congestion_control', 'r', encoding='utf-8').read().strip()
+except Exception:
+    pass
+try:
+    qdisc = open('/proc/sys/net/core/default_qdisc', 'r', encoding='utf-8').read().strip()
+except Exception:
+    pass
+if cc in ('bbr', 'bbr2', 'bbr3'):
+    try:
+        with socket.socket() as ls, socket.socket() as cl:
+            ls.bind(('127.0.0.1', 0))
+            ls.listen(1)
+            cl.settimeout(0.5)
+            cl.connect(ls.getsockname())
+            with ls.accept()[0]:
+                info = cl.getsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_CC_INFO', 26), 128)
+                if len(info) == 20 and cc == 'bbr':
+                    bbr_label = 'BBRv1'
+                elif len(info) >= 52 and info[39] in (2, 3):
+                    bbr_label = f'BBRv{info[39]}'
+                else:
+                    bbr_label = cc.upper()
+    except Exception:
+        bbr_label = cc.upper()
+else:
+    bbr_label = cc
+
+tg_on = False
+m_cfg = os.path.join(m_dir, 'config.json')
+if os.path.isfile(m_cfg):
+    try:
+        mc = json.load(open(m_cfg, 'r', encoding='utf-8'))
+        tg_on = bool(mc.get('enabled') and mc.get('bot_token') and mc.get('chat_id'))
+    except Exception:
+        pass
+
+host_state = '已开启' if tmr is True else ('未开启' if tmr is False else '待部署')
+tg_suffix = ' · TG 通知已开' if tg_on else ''
+
+print(f'  运行状态：{status_txt}')
+print(f'  代理域名：{domain}  |  证书{cert_txt}')
+print(f'  当前在线：{sessions} 个连接 / {streams} 条流  |  启用用户：{active_u}/{total_u} 人')
+print(f'  线路健康：30分 {q_30m}  |  24小时 {q_24h}  |  7天 {q_7d}')
+print(f'  系统状态：内存 {mem_pct:.1f}%  |  硬盘 {disk_pct:.1f}%  |  网络加速：{bbr_label} + {qdisc}')
+print(f'  后台托管：每 5 分钟自动巡检 / 自愈 / 续期 / 防封优化（{host_state}）{tg_suffix}')
+PY
+}
+
 panel_main_menu() {
   local choice=''
   while true; do
-    panel_header "控制面板"
-    if load_state 2>/dev/null; then
-      printf '  当前域名：%s  |  主节点 IP：%s  |  核心：%s\n\n' "$WEB_DOMAIN" "$WEB_PUBLIC_IP" "$TDH_WEB_CORE_VERSION"
-    fi
+    panel_header "状态总览"
+    panel_render_dashboard
+    printf '\n------------------------------------------------------------\n\n'
     printf '  1. 查看代理链接\n'
-    printf '  2. 用户与配额管理（零中断）\n'
-    printf '  3. 一键全链路体检（防探测 + 业务探针）\n'
-    printf '  4. 实时速度与线路质量（30m/24h/7d/30d）\n'
-    printf '  5. 域名、证书与伪装站（含 60 秒换域逃生）\n'
-    printf '  6. 监控与 TG Bot 通知（泄露 / 断崖预警）\n'
-    printf '  7. 更新、备份与故障恢复\n'
-    printf '  8. 核心与高级调优（载体 / 上游 / BBR）\n'
+    printf '  2. 管理用户（加人 / 换密钥 / 停用）\n'
+    printf '  3. 一键体检（测通不通 + 看延迟）\n'
+    printf '  4. 换域名 / 换伪装站\n'
+    printf '  5. 系统维护（通知 / 升级 / BBRv3 加速 / 修复 / 卸载）\n'
     printf '\n'
     printf '  0. 退出\n\n'
-    printf '请选择 [0-8]: '
+    printf '请选择 [0-5]: '
     IFS= read -r choice || return 0
     choice=$(trim_input "$choice")
     case $choice in
       1) panel_header '查看代理链接'; (cmd_links) || true; panel_pause ;;
       2)
-        panel_header '用户与配额管理'
+        panel_header '管理用户'
         (cmd_user list) || true
-        printf '\n  1. 新增用户  2. 轮换密钥  3. 禁用用户  4. 启用用户  5. 删除用户  0. 返回\n'
+        printf '\n  1. 新增用户  2. 重置密钥  3. 停用用户  4. 启用用户  5. 删除用户  0. 返回\n'
         local uact=''; IFS= read -r -p '选择操作 [0-5]: ' uact || true
         uact=$(trim_input "$uact")
         case $uact in
@@ -7551,72 +7956,74 @@ panel_main_menu() {
           *) ;;
         esac
         panel_pause ;;
-      3) panel_header '一键全链路体检'; (cmd_check) || true; printf '\n'; (cmd_diag_waterfall) || true; panel_pause ;;
-      4) panel_header '实时速度与线路质量'; if load_state 2>/dev/null; then (cmd_speed) || true; else py_web_quality --dir "$TDH_WEB_QUALITY_DIR" summary || true; fi; panel_pause ;;
-      5)
-        panel_header '域名、证书与伪装站'
-        printf '  当前域名：%s  |  当前伪装页：%s\n\n' "${WEB_DOMAIN:-未初始化}" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")"
-        printf '  1. 60 秒免重签换域逃生  2. 证书状态  3. 伪装站审计  4. 切换/重新生成伪装页面（数字选择）  5. 切换为 CF 通配符证书  0. 返回\n'
-        local dact=''; IFS= read -r -p '选择操作 [0-5]: ' dact || true
+      3)
+        panel_header '一键体检'
+        (cmd_check) || true
+        printf '\n'
+        (cmd_diag_waterfall) || true
+        printf '\n'
+        py_web_quality --dir "$TDH_WEB_QUALITY_DIR" summary || true
+        panel_pause ;;
+      4)
+        panel_header '换域名 / 换伪装站'
+        printf '  当前域名：%s  |  当前伪装站：%s\n\n' "${WEB_DOMAIN:-未初始化}" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")"
+        printf '  1. 换个新域名  2. 换个伪装网站风格  3. 切换为 CF 通配符证书（免开80端口）  0. 返回\n'
+        local dact=''; IFS= read -r -p '选择操作 [0-3]: ' dact || true
         dact=$(trim_input "$dact")
         case $dact in
           1) (cmd_rotate_domain) || true ;;
-          2) (cmd_cert status) || true ;;
-          3) (cmd_decoy audit) || true ;;
-          4) (cmd_decoy regenerate) || true ;;
-          5) (cmd_cert switch-wildcard) || true ;;
+          2) (cmd_decoy regenerate) || true ;;
+          3) (cmd_cert switch-wildcard) || true ;;
           *) ;;
         esac
         panel_pause ;;
-      6)
-        panel_header '监控与 TG Bot 通知'
+      5)
+        panel_header '系统维护'
+        local cur_bbr='unknown'
+        cur_bbr=$(bbr_socket_version 2>/dev/null || echo unknown)
+        printf '  当前版本：v%s（核心 %s）  |  网络加速：BBRv%s\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION" "$cur_bbr"
         (cmd_monitor status) || true
-        printf '\n  1. 绑定 TG Bot  2. 发送测试消息  3. 检查链接泄露  4. 开启推送  5. 暂停推送  0. 返回\n'
-        local mact=''; IFS= read -r -p '选择操作 [0-5]: ' mact || true
-        mact=$(trim_input "$mact")
-        case $mact in
-          1) (cmd_monitor bind) || true ;;
-          2) (cmd_monitor test) || true ;;
-          3) (cmd_quality leaks) || true ;;
-          4) (cmd_monitor enable) || true ;;
-          5) (cmd_monitor disable) || true ;;
-          *) ;;
-        esac
-        panel_pause ;;
-      7)
-        panel_header '更新、备份与故障恢复'
-        (cmd_update status) || true
-        printf '\n  1. 立即备份  2. 查看备份列表  3. 重建配置并恢复  4. 无损升级 v3.2  5. 回滚上次升级  6. 卸载服务  0. 返回\n'
-        local bact=''; IFS= read -r -p '选择操作 [0-6]: ' bact || true
-        bact=$(trim_input "$bact")
-        case $bact in
-          1) (cmd_backup) || true ;;
-          2) (cmd_restore) || true ;;
-          3) (cmd_recover) || true ;;
-          4) (cmd_upgrade) || true ;;
-          5) (cmd_update rollback) || true ;;
-          6) (cmd_uninstall) || true ;;
-          *) ;;
-        esac
-        panel_pause ;;
-      8)
-        panel_header '核心与高级调优'
-        (cmd_tune show) || true
-        printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  4. 开关 HTTP/3 (QUIC)  5. 开关 PQ-TLS (MLKEM)  6. 开关抗包长填充  0. 返回\n'
-        local tact=''; IFS= read -r -p '选择操作 [0-6]: ' tact || true
-        tact=$(trim_input "$tact")
-        case $tact in
-          1) local um=''; IFS= read -r -p '输入 me 或 direct: ' um || true; um=$(trim_input "$um"); if [[ -n $um ]]; then (cmd_tune upstream "$um") || true; fi ;;
-          2) local th=''; IFS= read -r -p '并发来源 IP 阈值 (2-100): ' th || true; th=$(trim_input "$th"); if [[ -n $th ]]; then (cmd_tune leak-threshold "$th") || true; fi ;;
-          3) (cmd_tune bbr) || true ;;
-          4) local h3=''; IFS= read -r -p '输入 on 或 off: ' h3 || true; h3=$(trim_input "$h3"); if [[ -n $h3 ]]; then (cmd_tune http3 "$h3") || true; fi ;;
-          5) local pq=''; IFS= read -r -p '输入 on 或 off: ' pq || true; pq=$(trim_input "$pq"); if [[ -n $pq ]]; then (cmd_tune pq-tls "$pq") || true; fi ;;
-          6) local pd=''; IFS= read -r -p '输入 on 或 off: ' pd || true; pd=$(trim_input "$pd"); if [[ -n $pd ]]; then (cmd_tune padding "$pd") || true; fi ;;
+        printf '\n  1. 通知提醒（TG 机器人）  2. 检查并无损升级  3. 开启 / 查看 BBRv3 加速  4. 故障一键修复 / 回滚 / 备份  5. 卸载服务  0. 返回\n'
+        local sact=''; IFS= read -r -p '选择操作 [0-5]: ' sact || true
+        sact=$(trim_input "$sact")
+        case $sact in
+          1)
+            printf '\n  1. 绑定 TG 机器人  2. 发一条测试消息  3. 开启通知  4. 暂停通知  0. 返回\n'
+            local mact=''; IFS= read -r -p '选择操作 [0-4]: ' mact || true
+            mact=$(trim_input "$mact")
+            case $mact in
+              1) (cmd_monitor bind) || true ;;
+              2) (cmd_monitor test) || true ;;
+              3) (cmd_monitor enable) || true ;;
+              4) (cmd_monitor disable) || true ;;
+              *) ;;
+            esac ;;
+          2) (cmd_update apply) || true ;;
+          3)
+            if [[ $cur_bbr == 3 ]]; then
+              ok "当前已启用 BBRv3 加速，已是最佳状态，无需操作。"
+            else
+              printf '\n说明：安装 XanMod LTS 内核（6.18.67-x64v1-xanmod1）以启用 BBRv3 拥塞控制，自检通过自动固化，异常重启自动回退原内核。\n'
+              if confirm_yn "确认下载并安排下次重启试启用 BBRv3（异常会自动回退原内核）？" n; then
+                (cmd_tune bbrv3 enable) || true
+              fi
+            fi ;;
+          4)
+            printf '\n  1. 一键修复服务与配置  2. 回滚到上次升级前  3. 立即备份配置  0. 返回\n'
+            local ract=''; IFS= read -r -p '选择操作 [0-3]: ' ract || true
+            ract=$(trim_input "$ract")
+            case $ract in
+              1) (cmd_recover) || true ;;
+              2) (cmd_update rollback) || true ;;
+              3) (cmd_backup) || true ;;
+              *) ;;
+            esac ;;
+          5) (cmd_uninstall) || true ;;
           *) ;;
         esac
         panel_pause ;;
       0) return 0 ;;
-      *) printf '无效选项，请输入 0-8。\n' ;;
+      *) printf '无效选项，请输入 0-5。\n' ;;
     esac
   done
 }
@@ -7666,11 +8073,12 @@ main() {
     tune)          cmd_tune "$@" ;;
     update)        cmd_update "$@" ;;
     status)        cmd_status "$@" ;;
+    auto-maintain) cmd_auto_maintain "$@" ;;
     uninstall)     cmd_uninstall "$@" ;;
     --confirm-bbr) confirm_bbr_kernel ;;
     --version|-v)  printf 'telemt-web %s (core %s)\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION" ;;
     --self-test)   run_self_test ;;
-    *)             die "未知命令：${cmd}（可用：install|upgrade|diag-waterfall|links|user|check|speed|quality|cert|decoy|monitor|rotate-domain|backup|restore|recover|tune|update|status|uninstall|--self-test）" ;;
+    *)             die "未知命令：${cmd}（可用：install|upgrade|diag-waterfall|links|user|check|speed|quality|cert|decoy|monitor|rotate-domain|backup|restore|recover|tune|update|status|auto-maintain|uninstall|--self-test）" ;;
   esac
 }
 
