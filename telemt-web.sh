@@ -5,15 +5,15 @@
 #               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.5'
-readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
+readonly TDH_WEB_VERSION='3.1.0'
+readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web2'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
 readonly TDH_WEB_CORE_COMMIT='70e3eccf4f67c69ff7c43c59b5d8000c1a14c046'
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_SHA256='341e9e86da1fc30bbb0d836231de1f977f59864edf428e3c2f25800ebd39723e'
+readonly TDH_WEB_CORE_SHA256='f9b959c446c5807cd90b29b3e701101e50ceefcedd097b75483f2a6d56b9639c'
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_ARCHIVE_SHA256='7d95748aaebc0be757ff4838bd3caffc833e926db8b8a8400f1af8547260a80d'
+readonly TDH_WEB_CORE_ARCHIVE_SHA256='1f51f24080a0724ceb963e15b012d7431a83bcbdf8f2e22d3f4e7cc53daf8d8a'
 
 TDH_WEB_DIR="${TDH_WEB_DIR:-/etc/telemt-web}"
 TDH_WEB_STATE="${TDH_WEB_STATE:-${TDH_WEB_DIR}/state.env}"
@@ -23,7 +23,7 @@ TDH_WEB_API_TOKEN="${TDH_WEB_API_TOKEN:-${TDH_WEB_DIR}/api.token}"
 TDH_WEB_CF_TOKEN="${TDH_WEB_CF_TOKEN:-${TDH_WEB_DIR}/cf.token}"
 TDH_WEB_CF_INI="${TDH_WEB_CF_INI:-${TDH_WEB_DIR}/cloudflare.ini}"
 TDH_WEB_HOOKS_DIR="${TDH_WEB_HOOKS_DIR:-${TDH_WEB_DIR}/hooks}"
-TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web1/telemt-3.5.18-tdh.web1-x86_64-linux-gnu-install.tar.gz}"
+TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web2/telemt-3.5.18-tdh.web2-x86_64-linux-gnu-install.tar.gz}"
 TDH_WEB_QUALITY_DIR="${TDH_WEB_QUALITY_DIR:-${TDH_WEB_DIR}/quality}"
 TDH_WEB_BACKUP_DIR="${TDH_WEB_BACKUP_DIR:-${TDH_WEB_DIR}/backups}"
 TDH_WEB_WORK_DIR="${TDH_WEB_WORK_DIR:-/var/lib/telemt-web}"
@@ -62,10 +62,12 @@ WEB_DECOY_MODE='generated'
 WEB_DECOY_ARCHETYPE='auto'
 WEB_DECOY_PATH=''
 WEB_USE_ME=1
+WEB_HTTP3=0
 WEB_CARRIER='https'
 WEB_RAM_MB=1024
 WEB_LEAK_THRESHOLD=4
 WEB_PHASE='new'
+CORE_BINARY_UPDATED=0
 
 # ---------------------------------------------------------------------------
 # Logging & Terminal Helpers
@@ -340,7 +342,7 @@ def calculate_web_limits(ram_mb):
     if ram_mb <= 768:
         max_http_conn, max_overload, max_handlers, ws_reserve = 256, 32, 128, 24
         max_body_readers, max_body_global = 8, 16 * mb
-        max_sessions, max_sessions_ip = 24, 6
+        max_sessions, max_sessions_ip = 36, 16
         max_streams_sess, max_streams_global, max_handshakes = 48, 512, 64
         pending_lane, pending_sess, pending_global = 4 * mb, 12 * mb, 96 * mb
         ws_bytes_global = 48 * mb
@@ -352,8 +354,8 @@ def calculate_web_limits(ram_mb):
     elif ram_mb <= 1152:
         max_http_conn, max_overload, max_handlers, ws_reserve = 384, 40, 192, 28
         max_body_readers, max_body_global = 12, 24 * mb
-        max_sessions, max_sessions_ip = 36, 8
-        max_streams_sess, max_streams_global, max_handshakes = 56, 1024, 96
+        max_sessions, max_sessions_ip = 48, 24
+        max_streams_sess, max_streams_global, max_handshakes = 64, 1024, 96
         pending_lane, pending_sess, pending_global = 5 * mb, 14 * mb, 144 * mb
         ws_bytes_global = 72 * mb
         ctrl_sess, ctrl_global = 256 * 1024, 6 * mb
@@ -364,8 +366,8 @@ def calculate_web_limits(ram_mb):
     elif ram_mb <= 2304:
         max_http_conn, max_overload, max_handlers, ws_reserve = 512, 48, 256, 32
         max_body_readers, max_body_global = 16, 32 * mb
-        max_sessions, max_sessions_ip = 48, 10
-        max_streams_sess, max_streams_global, max_handshakes = 64, 1536, 128
+        max_sessions, max_sessions_ip = 80, 32
+        max_streams_sess, max_streams_global, max_handshakes = 96, 2048, 128
         pending_lane, pending_sess, pending_global = 6 * mb, 16 * mb, 192 * mb
         ws_bytes_global = 96 * mb
         ctrl_sess, ctrl_global = 256 * 1024, 8 * mb
@@ -376,8 +378,8 @@ def calculate_web_limits(ram_mb):
     elif ram_mb <= 3584:
         max_http_conn, max_overload, max_handlers, ws_reserve = 768, 64, 384, 48
         max_body_readers, max_body_global = 24, 48 * mb
-        max_sessions, max_sessions_ip = 96, 14
-        max_streams_sess, max_streams_global, max_handshakes = 96, 3072, 192
+        max_sessions, max_sessions_ip = 128, 40
+        max_streams_sess, max_streams_global, max_handshakes = 112, 3072, 192
         pending_lane, pending_sess, pending_global = 8 * mb, 24 * mb, 320 * mb
         ws_bytes_global = 160 * mb
         ctrl_sess, ctrl_global = 256 * 1024, 12 * mb
@@ -388,7 +390,7 @@ def calculate_web_limits(ram_mb):
     else:
         max_http_conn, max_overload, max_handlers, ws_reserve = 1024, 64, 512, 64
         max_body_readers, max_body_global = 32, 64 * mb
-        max_sessions, max_sessions_ip = 128, 16
+        max_sessions, max_sessions_ip = 160, 48
         max_streams_sess, max_streams_global, max_handshakes = 128, 4096, 256
         pending_lane, pending_sess, pending_global = 8 * mb, 32 * mb, 512 * mb
         ws_bytes_global = 256 * mb
@@ -521,9 +523,9 @@ def render_telemt_web_toml(cfg):
         seen_users.add(uname)
         sec = validate_secret_hex(u['secret'])
         mode = validate_secret_mode(u.get('secret_mode', 'dd'))
-        ms = min(int(u.get('max_sessions', 8)), limits['max_sessions_global'])
-        mstr = min(int(u.get('max_streams', 256)), limits['max_streams_global'])
-        msps = min(int(u.get('max_streams_per_session', 64)), limits['max_streams_per_session'])
+        ms = min(int(u.get('max_sessions', 24)), limits['max_sessions_global'])
+        mstr = min(int(u.get('max_streams', 512)), limits['max_streams_global'])
+        msps = min(int(u.get('max_streams_per_session', 96)), limits['max_streams_per_session'])
         if min(ms, mstr, msps) <= 0:
             raise ValueError(f'用户 {uname} 配额必须为正整数')
         user_lines.append(f'{uname} = "{sec}"')
@@ -656,6 +658,7 @@ stream_first_byte_secs = 30
 long_poll_secs = {long_poll_secs}
 bridge_request_secs = 10
 bridge_retry_secs = 90
+bridge_recovery_secs = 15
 carrier_probe_coalesce_ms = {probe_coalesce_ms}
 lane_open_wait_secs = 2
 carrier_health_secs = 30
@@ -884,6 +887,7 @@ def render_nginx_web_site(
     ssl_buffer_size='4k',
     enable_default_reject=True,
     enable_brotli=False,
+    enable_http3=False,
 ):
     """Render TLS 443 site enforcing all 7 Nginx Iron Rules (NO port 80, NO access_log)."""
     domain = _validate_fqdn(domain)
@@ -899,14 +903,15 @@ def render_nginx_web_site(
 
     default_block = ''
     if enable_default_reject:
-        default_block = '''server {
+        quic_default = '    listen 443 quic reuseport default_server;\n' if enable_http3 else ''
+        default_block = f'''server {{
     listen 443 ssl default_server backlog=4096;
-    server_name _;
+{quic_default}    server_name _;
     access_log off;
     server_tokens off;
     ssl_reject_handshake on;
     return 421;
-}
+}}
 
 '''
 
@@ -952,14 +957,17 @@ server {{
         brotli_block = '''    brotli on;
     brotli_comp_level 5;
     brotli_min_length 256;
-    brotli_types text/html text/css application/javascript image/svg+xml text/plain;
+    brotli_types text/css application/javascript image/svg+xml text/plain;
 '''
+
+    http3_listen = '    listen 443 quic;\n    http3 on;\n    quic_retry on;\n    quic_gso on;\n' if enable_http3 else ''
+    http3_header = '    add_header Alt-Svc \'h3=":443"; ma=86400\' always;\n' if enable_http3 else ''
 
     return f'''# Managed by Telemt WEB v3.0
 # TCP 80 stays closed; ACME certificates renew via ephemeral HTTP-01 hook or DNS-01.
 {default_block}server {{
     listen 443 ssl;
-    http2 on;
+{http3_listen}    http2 on;
     http2_max_concurrent_streams 256;
     server_name {domain};
 
@@ -969,6 +977,7 @@ server {{
     tcp_nodelay on;
     keepalive_timeout 75s;
     keepalive_requests 10000;
+{http3_header}
 
     gzip on;
     gzip_proxied any;
@@ -1345,6 +1354,7 @@ def main(argv=None):
     p_site.add_argument('--proxy-timeout', type=int, default=90)
     p_site.add_argument('--ssl-buffer-size', default='4k')
     p_site.add_argument('--brotli', action='store_true')
+    p_site.add_argument('--http3', action='store_true')
 
     p_aud = sub.add_parser('audit-decoy')
     p_aud.add_argument('--webroot', required=True)
@@ -1367,7 +1377,7 @@ def main(argv=None):
                 args.domain, args.cert, args.key,
                 decoy_port=args.decoy_port, decoy_webroot=args.decoy_webroot,
                 max_body_mb=args.max_body_mb, proxy_timeout_secs=args.proxy_timeout,
-                ssl_buffer_size=args.ssl_buffer_size, enable_brotli=args.brotli,
+                ssl_buffer_size=args.ssl_buffer_size, enable_brotli=args.brotli, enable_http3=args.http3,
             ))
             return 0
         if args.cmd == 'audit-decoy':
@@ -2162,7 +2172,7 @@ STORE_VERSION = 1
 
 CLIENT_GUIDANCE = (
     '支持范围：Telegram Desktop 7.1.1+ / Android 12.10+ / 支持 WEB 代理的官方 iOS 版。\n'
-    '提示：Android 代理列表显示 1000-1500 ms 为 WebView 冷启动开销，iOS 列表显示"未测速"均属正常。\n'
+    '提示：已启用 HTTP/2 原生 https-lanes 优先、Brotli/Gzip 单飞行窗桥接页与 TLS 1.3 会话复用；iOS 列表显示"未测速"属正常。\n'
     '提示：官方客户端不会后台自动轮换未启用的 WEB 条目，建议同时导入两台节点的代理链接，按需手动切换。'
 )
 
@@ -2237,9 +2247,9 @@ def add_user(
     store,
     name,
     secret_mode='dd',
-    max_sessions=8,
-    max_streams=256,
-    max_streams_per_session=64,
+    max_sessions=24,
+    max_streams=512,
+    max_streams_per_session=96,
     expires_at=None,
     note='',
     secret_hex=None,
@@ -2349,6 +2359,27 @@ def format_user_links(user, host, base_path=''):
     }
 
 
+def upgrade_legacy_quotas(store, target_sessions=24, target_streams=512, target_sps=96, now=None):
+    """Idempotently lift legacy v3.0 default user quotas without touching secrets or higher custom limits."""
+    ts = int(now if now is not None else _now_ts())
+    upgraded = []
+    for u in store['users']:
+        changed = False
+        if int(u.get('max_sessions', 0)) < target_sessions and int(u.get('max_sessions', 0)) <= 8:
+            u['max_sessions'] = target_sessions
+            changed = True
+        if int(u.get('max_streams', 0)) < target_streams and int(u.get('max_streams', 0)) <= 256:
+            u['max_streams'] = target_streams
+            changed = True
+        if int(u.get('max_streams_per_session', 0)) < target_sps and int(u.get('max_streams_per_session', 0)) <= 64:
+            u['max_streams_per_session'] = target_sps
+            changed = True
+        if changed:
+            u['updated_at'] = ts
+            upgraded.append(u['name'])
+    return upgraded
+
+
 def _masked_row(u):
     exp = u.get('expires_at')
     exp_str = (
@@ -2374,9 +2405,9 @@ def main(argv=None):
     p_add = sub.add_parser('add')
     p_add.add_argument('--name', required=True)
     p_add.add_argument('--mode', default='dd', choices=('dd', 'plain'))
-    p_add.add_argument('--max-sessions', type=int, default=8)
-    p_add.add_argument('--max-streams', type=int, default=256)
-    p_add.add_argument('--max-streams-per-session', type=int, default=64)
+    p_add.add_argument('--max-sessions', type=int, default=24)
+    p_add.add_argument('--max-streams', type=int, default=512)
+    p_add.add_argument('--max-streams-per-session', type=int, default=96)
     p_add.add_argument('--expires')
     p_add.add_argument('--note', default='')
 
@@ -2385,6 +2416,7 @@ def main(argv=None):
         p = sub.add_parser(cname)
         p.add_argument('--name', required=True)
     sub.add_parser('gc-expired')
+    sub.add_parser('upgrade-quotas')
 
     p_lk = sub.add_parser('links')
     p_lk.add_argument('--host', required=True)
@@ -2436,6 +2468,12 @@ def main(argv=None):
             if disabled:
                 save_users(args.store, store)
             print(json.dumps({'disabled': disabled}, ensure_ascii=False))
+            return 0
+        if args.cmd == 'upgrade-quotas':
+            upgraded = upgrade_legacy_quotas(store)
+            if upgraded:
+                save_users(args.store, store)
+            print(json.dumps({'upgraded': upgraded}, ensure_ascii=False))
             return 0
         if args.cmd == 'export-config-users':
             print(json.dumps(active_users_for_config(store), ensure_ascii=False))
@@ -4562,6 +4600,7 @@ load_state() {
       WEB_DECOY_ARCHETYPE) WEB_DECOY_ARCHETYPE=$val ;;
       WEB_DECOY_PATH)     WEB_DECOY_PATH=$val ;;
       WEB_USE_ME)         [[ $val =~ ^[01]$ ]] && WEB_USE_ME=$val ;;
+      WEB_HTTP3)          [[ $val =~ ^[01]$ ]] && WEB_HTTP3=$val ;;
       WEB_CARRIER)        WEB_CARRIER=$val ;;
       WEB_RAM_MB)         [[ $val =~ ^[0-9]+$ ]] && WEB_RAM_MB=$val ;;
       WEB_LEAK_THRESHOLD) [[ $val =~ ^[0-9]+$ ]] && WEB_LEAK_THRESHOLD=$val ;;
@@ -4589,6 +4628,7 @@ WEB_DECOY_MODE=${WEB_DECOY_MODE}
 WEB_DECOY_ARCHETYPE=${WEB_DECOY_ARCHETYPE}
 WEB_DECOY_PATH=${WEB_DECOY_PATH}
 WEB_USE_ME=${WEB_USE_ME}
+WEB_HTTP3=${WEB_HTTP3}
 WEB_CARRIER=${WEB_CARRIER}
 WEB_RAM_MB=${WEB_RAM_MB}
 WEB_LEAK_THRESHOLD=${WEB_LEAK_THRESHOLD}
@@ -4745,6 +4785,9 @@ render_and_apply_nginx() {
   local -a brotli_args=()
   if [[ -f /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so ]] && compgen -G '/etc/nginx/modules-enabled/*brotli*.conf' >/dev/null 2>&1; then
     brotli_args=(--brotli)
+  fi
+  if (( WEB_HTTP3 )); then
+    brotli_args+=(--http3)
   fi
   py_nginx_web render-map --telemt-port "$WEB_PORT" --keepalive 64 >"$map_tmp"
   if [[ -n $decoy_root ]]; then
@@ -5058,6 +5101,7 @@ resolve_core_binary() {
     fi
   fi
   install -m 0755 -- "$candidate" "$TDH_WEB_BIN"
+  CORE_BINARY_UPDATED=1
   if [[ -n $tmp_dl ]]; then rm -f -- "$tmp_dl"; fi
   if [[ -n $tmp_extract ]]; then rm -rf -- "$tmp_extract"; fi
   return 0
@@ -5120,12 +5164,21 @@ EOF
       ufw allow "${p}/tcp" >/dev/null 2>&1 || true
     done
     ufw allow 443/tcp >/dev/null 2>&1 || true
+    if (( WEB_HTTP3 )); then
+      ufw allow 443/udp >/dev/null 2>&1 || true
+    else
+      ufw delete allow 443/udp >/dev/null 2>&1 || true
+    fi
     ufw deny 80/tcp >/dev/null 2>&1 || true
-    ok "已更新 UFW 防火墙（保留 SSH 端口：${ssh_ports}，开放 443，关闭 80）。"
+    ok "已更新 UFW 防火墙（保留 SSH 端口：${ssh_ports}，开放 443/tcp$( (( WEB_HTTP3 )) && echo '+udp' )，关闭 80）。"
   elif command -v nft >/dev/null 2>&1; then
     for p in $ssh_ports; do
       ssh_rules+="        tcp dport ${p} accept"$'\n'
     done
+    local quic_rule=''
+    if (( WEB_HTTP3 )); then
+      quic_rule=$'        udp dport 443 accept\n'
+    fi
     mkdir -p -- "$(dirname -- "$TDH_WEB_NFT_FILE")"
     local tmp_nft
     tmp_nft=$(mktemp)
@@ -5144,7 +5197,7 @@ table inet telemt_web {
         ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded, parameter-problem } accept
         ip6 nexthdr icmpv6 icmpv6 type { echo-request, destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } accept
 ${ssh_rules}        tcp dport 443 accept
-        jump acme_http
+${quic_rule}        jump acme_http
         tcp dport 80 drop
     }
 }
@@ -5155,8 +5208,10 @@ EOF
         printf '\ninclude "%s"\n' "$TDH_WEB_NFT_FILE" >>/etc/nftables.conf
       fi
       nft -f "$TDH_WEB_NFT_FILE"
-      systemctl enable nftables >/dev/null 2>&1 || true
-      ok "已启用 nftables 防火墙（保留 SSH 端口：${ssh_ports}，仅开放 443，平时关闭 80）。"
+      if [[ -f /etc/nftables.conf ]] && nft -c -f /etc/nftables.conf >/dev/null 2>&1; then
+        systemctl enable --now nftables >/dev/null 2>&1 || true
+      fi
+      ok "已启用 nftables 防火墙（保留 SSH 端口：${ssh_ports}，开放 443/tcp$( (( WEB_HTTP3 )) && echo '+udp' )，平时关闭 80）。"
     else
       warn "nftables 规则校验未通过，未改动现有防火墙。"
     fi
@@ -5456,6 +5511,8 @@ cmd_install() {
   [[ -f $TDH_WEB_API_TOKEN ]] || rand_hex 32 | write_private_file "$TDH_WEB_API_TOKEN" 0600
   if [[ ! -f $TDH_WEB_USERS ]]; then
     py_web_users --store "$TDH_WEB_USERS" add --name default --mode dd >/dev/null
+  else
+    py_web_users --store "$TDH_WEB_USERS" upgrade-quotas >/dev/null || true
   fi
 
   WEB_PHASE='ready'
@@ -5464,7 +5521,12 @@ cmd_install() {
   write_systemd_unit
   render_and_apply_nginx
   systemctl enable "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
-  reload_telemt_graceful
+  if (( CORE_BINARY_UPDATED )) && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+    info "检测到核心版本已更新，重启 ${TDH_WEB_UNIT_NAME} 切换至新核心……"
+    systemctl restart "$TDH_WEB_UNIT_NAME"
+  else
+    reload_telemt_graceful
+  fi
   install_self
   install_watch_timer
 
@@ -5721,7 +5783,7 @@ cmd_cert() {
       fi
       local cname=${WEB_DOMAIN}
       if [[ $WEB_CERT_MODE == cf-wildcard ]]; then cname=${WEB_ROOT_DOMAIN}; fi
-      certbot renew --cert-name "${cname}" --deploy-hook "$TDH_WEB_DEPLOY_HOOK" ;;
+      certbot renew --cert-name "${cname}" --no-random-sleep-on-renew --deploy-hook "$TDH_WEB_DEPLOY_HOOK" ;;
     *)
       die "用法：a cert [status|renew]" ;;
   esac
@@ -5846,6 +5908,7 @@ cmd_tune() {
     show)
       printf '兜底载体：%s\n' "$WEB_CARRIER"
       printf '上游模式：%s\n' "$( (( WEB_USE_ME )) && echo MiddleProxy || echo Direct-DC )"
+      printf 'HTTP/3 (QUIC)：%s\n' "$( (( WEB_HTTP3 )) && echo 开启 || echo 关闭 )"
       printf 'base_path：%s\n' "${WEB_BASE_PATH:-/}"
       printf '泄露告警阈值：%s 并发来源 IP\n' "$WEB_LEAK_THRESHOLD"
       printf '拥塞控制 / qdisc：%s / %s\n' \
@@ -5876,12 +5939,20 @@ cmd_tune() {
       fi
       WEB_LEAK_THRESHOLD=$n; save_state
       ok "已更新泄露告警阈值：${WEB_LEAK_THRESHOLD}" ;;
+    http3)
+      require_root
+      local h3=${1:?用法：a tune http3 <on|off>}
+      case $h3 in on|1|enable) WEB_HTTP3=1 ;; off|0|disable) WEB_HTTP3=0 ;; *) die "仅支持 on 或 off" ;; esac
+      save_state
+      apply_sysctl_and_firewall
+      render_and_apply_nginx
+      ok "HTTP/3 (QUIC / UDP 443) 已$( (( WEB_HTTP3 )) && echo 开启 || echo 关闭 )。" ;;
     bbr)
       require_root
       apply_sysctl_and_firewall
       ok "已重新应用 BBR + fq 与安全防火墙策略。" ;;
     *)
-      die "用法：a tune [show|carrier <c>|upstream <me|direct>|base-path <p>|leak-threshold <n>|bbr]" ;;
+      die "用法：a tune [show|carrier <c>|upstream <me|direct>|http3 <on|off>|base-path <p>|leak-threshold <n>|bbr]" ;;
   esac
 }
 
@@ -6031,13 +6102,14 @@ panel_main_menu() {
       8)
         panel_header '核心与高级调优'
         (cmd_tune show) || true
-        printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  0. 返回\n'
-        local tact=''; IFS= read -r -p '选择操作 [0-3]: ' tact || true
+        printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  4. 开关 HTTP/3 (QUIC)  0. 返回\n'
+        local tact=''; IFS= read -r -p '选择操作 [0-4]: ' tact || true
         tact=$(trim_input "$tact")
         case $tact in
           1) local um=''; IFS= read -r -p '输入 me 或 direct: ' um || true; um=$(trim_input "$um"); if [[ -n $um ]]; then (cmd_tune upstream "$um") || true; fi ;;
           2) local th=''; IFS= read -r -p '并发来源 IP 阈值 (2-100): ' th || true; th=$(trim_input "$th"); if [[ -n $th ]]; then (cmd_tune leak-threshold "$th") || true; fi ;;
           3) (cmd_tune bbr) || true ;;
+          4) local h3=''; IFS= read -r -p '输入 on 或 off: ' h3 || true; h3=$(trim_input "$h3"); if [[ -n $h3 ]]; then (cmd_tune http3 "$h3") || true; fi ;;
           *) ;;
         esac
         panel_pause ;;
