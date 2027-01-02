@@ -5,7 +5,7 @@
 #               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.3'
+readonly TDH_WEB_VERSION='3.0.4'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -855,7 +855,6 @@ def render_nginx_http_map(telemt_port=18080, keepalive=64):
         raise ValueError('keepalive 须在 8-1024 之间')
     return f'''# Managed by Telemt WEB v3.0 (http context)
 access_log off;
-server_tokens off;
 
 map $http_upgrade $telemt_connection_upgrade {{
     default upgrade;
@@ -4716,7 +4715,7 @@ normalize_domain_input() {
 }
 
 render_and_apply_nginx() {
-  local decoy_root='' map_tmp site_tmp old_site=''
+  local decoy_root='' map_tmp site_tmp old_site='' old_map=''
   if [[ $WEB_DECOY_MODE == generated || $WEB_DECOY_MODE == static ]]; then
     decoy_root=${WEB_DECOY_PATH:-$TDH_WEB_DECOY_DIR}
   fi
@@ -4745,6 +4744,10 @@ render_and_apply_nginx() {
     old_site=$(mktemp)
     cp -a -- "$TDH_WEB_NGINX_SITE" "$old_site"
   fi
+  if [[ -f $TDH_WEB_NGINX_MAP ]]; then
+    old_map=$(mktemp)
+    cp -a -- "$TDH_WEB_NGINX_MAP" "$old_map"
+  fi
   install -m 0644 -- "$map_tmp" "$TDH_WEB_NGINX_MAP"
   install -m 0644 -- "$site_tmp" "$TDH_WEB_NGINX_SITE"
   rm -f -- "$map_tmp" "$site_tmp"
@@ -4753,9 +4756,17 @@ render_and_apply_nginx() {
   if ! nginx -t; then
     if [[ -n $old_site ]]; then
       mv -f -- "$old_site" "$TDH_WEB_NGINX_SITE"
+    else
+      rm -f -- "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_ENABLED"
+    fi
+    if [[ -n $old_map ]]; then
+      mv -f -- "$old_map" "$TDH_WEB_NGINX_MAP"
+    else
+      rm -f -- "$TDH_WEB_NGINX_MAP"
     fi
     die "Nginx 配置校验失败，已回滚原有站点配置。"
   fi
+  if [[ -n $old_map ]]; then rm -f -- "$old_map"; fi
   if [[ -f /etc/nginx/nginx.conf ]] && grep -qE '^[[:space:]]*worker_connections[[:space:]]+768;' /etc/nginx/nginx.conf; then
     local conf_bak
     conf_bak=$(mktemp)
