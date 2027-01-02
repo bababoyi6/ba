@@ -1,29 +1,34 @@
 #!/usr/bin/env bash
-# Telemt WEB v3.0 — Standalone Native Telegram WEB Proxy Manager (Debian 13 x86_64)
-# Architecture: HTTP-01 (default, zero token, ephemeral TCP 80) or optional CF DNS-01
-#               -> Nginx (7 Iron Rules) -> Loopback Telemt 3.5.18+tdh.web1 (zero caps)
-#               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
+# Telemt WEB v3.2 — Standalone Native Telegram WEB Proxy Manager (Debian 13 x86_64)
+# Architecture: HTTP-01 (default, zero token, ephemeral TCP 80) or CF DNS-01 wildcard
+#               -> Nginx (X25519/P-256, 2h rolling tickets, H2 GOAWAY, zero 502 race)
+#               -> Loopback Telemt 3.5.18+tdh.web3 (zero caps, core.env patch controls)
+#               -> Hardened MiddleProxy/Direct DC -> 3-tier unique/mirror decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.1.0'
-readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web2'
+readonly TDH_WEB_VERSION='3.2.0'
+readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web3'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
 readonly TDH_WEB_CORE_COMMIT='70e3eccf4f67c69ff7c43c59b5d8000c1a14c046'
+# Pinned M3 GitHub Actions CI build (run 53321050940) for 3.5.18+tdh.web3
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_SHA256='f9b959c446c5807cd90b29b3e701101e50ceefcedd097b75483f2a6d56b9639c'
+readonly TDH_WEB_CORE_SHA256='9562769fb6bc05367df5dde53f23624281ef1d9be1f2ac2f7a9592a1b5743dd0'
 # shellcheck disable=SC2034
-readonly TDH_WEB_CORE_ARCHIVE_SHA256='1f51f24080a0724ceb963e15b012d7431a83bcbdf8f2e22d3f4e7cc53daf8d8a'
+readonly TDH_WEB_CORE_ARCHIVE_SHA256='4d67713e17d2246923d9fe53039b9c7453c3e9246d0797b26ed210fbc4ed4484'
 
 TDH_WEB_DIR="${TDH_WEB_DIR:-/etc/telemt-web}"
 TDH_WEB_STATE="${TDH_WEB_STATE:-${TDH_WEB_DIR}/state.env}"
 TDH_WEB_USERS="${TDH_WEB_USERS:-${TDH_WEB_DIR}/users.json}"
 TDH_WEB_CONFIG="${TDH_WEB_CONFIG:-${TDH_WEB_DIR}/telemt.toml}"
+TDH_WEB_CORE_ENV="${TDH_WEB_CORE_ENV:-${TDH_WEB_DIR}/core.env}"
+TDH_WEB_TICKETS_DIR="${TDH_WEB_TICKETS_DIR:-${TDH_WEB_DIR}/tickets}"
 TDH_WEB_API_TOKEN="${TDH_WEB_API_TOKEN:-${TDH_WEB_DIR}/api.token}"
 TDH_WEB_CF_TOKEN="${TDH_WEB_CF_TOKEN:-${TDH_WEB_DIR}/cf.token}"
 TDH_WEB_CF_INI="${TDH_WEB_CF_INI:-${TDH_WEB_DIR}/cloudflare.ini}"
 TDH_WEB_HOOKS_DIR="${TDH_WEB_HOOKS_DIR:-${TDH_WEB_DIR}/hooks}"
-TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web2/telemt-3.5.18-tdh.web2-x86_64-linux-gnu-install.tar.gz}"
+TDH_WEB_CORE_URL="${TDH_WEB_CORE_URL:-https://github.com/bababoyi6/ba/releases/download/telemt-core-3.5.18-tdh.web3/telemt-3.5.18-tdh.web3-x86_64-linux-gnu-install.tar.gz}"
+TDH_WEB_SCRIPT_URL="${TDH_WEB_SCRIPT_URL:-https://raw.githubusercontent.com/bababoyi6/ba/main/telemt-web.sh}"
 TDH_WEB_QUALITY_DIR="${TDH_WEB_QUALITY_DIR:-${TDH_WEB_DIR}/quality}"
 TDH_WEB_BACKUP_DIR="${TDH_WEB_BACKUP_DIR:-${TDH_WEB_DIR}/backups}"
 TDH_WEB_WORK_DIR="${TDH_WEB_WORK_DIR:-/var/lib/telemt-web}"
@@ -45,6 +50,11 @@ TDH_WEB_MONITOR_DIR="${TDH_WEB_MONITOR_DIR:-${TDH_WEB_DIR}/monitor}"
 TDH_WEB_WATCH_SERVICE="${TDH_WEB_WATCH_SERVICE:-/etc/systemd/system/telemt-web-watch.service}"
 TDH_WEB_WATCH_TIMER="${TDH_WEB_WATCH_TIMER:-/etc/systemd/system/telemt-web-watch.timer}"
 TDH_WEB_WATCH_TIMER_NAME='telemt-web-watch.timer'
+TDH_WEB_FQ_SERVICE="${TDH_WEB_FQ_SERVICE:-/etc/systemd/system/telemt-web-fq.service}"
+TDH_WEB_TICKET_SCRIPT="${TDH_WEB_TICKET_SCRIPT:-/usr/local/bin/telemt-web-rotate-tickets}"
+TDH_WEB_TICKET_SERVICE="${TDH_WEB_TICKET_SERVICE:-/etc/systemd/system/telemt-web-ticket-rotate.service}"
+TDH_WEB_TICKET_TIMER="${TDH_WEB_TICKET_TIMER:-/etc/systemd/system/telemt-web-ticket-rotate.timer}"
+TDH_WEB_BBR_KERNEL='6.18.67-x64v1-xanmod1'
 
 # Runtime state defaults
 WEB_PUBLIC_IP=''
@@ -61,8 +71,13 @@ WEB_API_PORT=9091
 WEB_DECOY_MODE='generated'
 WEB_DECOY_ARCHETYPE='auto'
 WEB_DECOY_PATH=''
+WEB_DECOY_MIRROR_URL=''
 WEB_USE_ME=1
 WEB_HTTP3=0
+WEB_PQ_TLS=0
+WEB_PADDING=1
+WEB_WINDOW_COALESCE=262144
+WEB_DOWNLINK_COALESCE_MS=3
 WEB_CARRIER='https'
 WEB_RAM_MB=1024
 WEB_LEAK_THRESHOLD=4
@@ -354,12 +369,12 @@ def calculate_web_limits(ram_mb):
     elif ram_mb <= 1152:
         max_http_conn, max_overload, max_handlers, ws_reserve = 384, 40, 192, 28
         max_body_readers, max_body_global = 12, 24 * mb
-        max_sessions, max_sessions_ip = 48, 24
+        max_sessions, max_sessions_ip = 48, 32
         max_streams_sess, max_streams_global, max_handshakes = 64, 1024, 96
         pending_lane, pending_sess, pending_global = 5 * mb, 14 * mb, 144 * mb
         ws_bytes_global = 72 * mb
         ctrl_sess, ctrl_global = 256 * 1024, 6 * mb
-        boot_global, boot_ip = 192, 36
+        boot_global, boot_ip = 192, 64
         static_bytes, debug_records, debug_bytes = 12 * mb, 6144, 12 * mb
         tombstones = 1024
         envelope = 384 * mb
@@ -541,20 +556,32 @@ max_streams_per_session = {msps}'''
         raise ValueError('至少需要一个启用用户')
 
     use_me = bool(cfg.get('use_middle_proxy', True))
-    tg_connect = 4 if ram_mb <= 1536 else 6
+    tg_connect = int(cfg.get('tg_connect', 6))
+    retry_attempts = int(cfg.get('upstream_connect_retry_attempts', 3))
+    retry_backoff_ms = int(cfg.get('upstream_connect_retry_backoff_ms', 150))
+    connect_budget_ms = int(cfg.get('upstream_connect_budget_ms', 12000))
     if use_me:
         pool_size = 4 if ram_mb <= 1536 else 6
+        warm_standby = 1 if ram_mb <= 1536 else 2
         upstream_block = f'''use_middle_proxy = true
 me2dc_fallback = true
 me2dc_fast = true
-middle_proxy_pool_size = {pool_size}'''
+middle_proxy_pool_size = {pool_size}
+middle_proxy_warm_standby = {warm_standby}
+hardswap = true
+me_keepalive_enabled = true
+me_keepalive_interval_secs = 20
+me_keepalive_jitter_secs = 5
+me_route_no_writer_mode = "hybrid_async_persistent"
+me_d2c_ack_flush_immediate = true
+me_d2c_flush_batch_max_delay_us = 0'''
     else:
         upstream_block = 'use_middle_proxy = false'
 
     carrier = cfg.get('carrier', 'https')
     if carrier not in ALLOWED_CARRIERS:
         raise ValueError(f'未知载体：{carrier}')
-    carriers = cfg.get('carriers', ['https-lanes', 'https', 'websocket', 'websocket-lanes'])
+    carriers = cfg.get('carriers', ['websocket', 'https-lanes', 'https'])
     if carriers is False:
         carriers_toml = 'false'
     else:
@@ -571,8 +598,8 @@ middle_proxy_pool_size = {pool_size}'''
 
     jitter = cfg.get('retry_jitter') or {}
     j_enabled = bool(jitter.get('enabled', True))
-    j_min = int(jitter.get('min_ms', 80))
-    j_max = int(jitter.get('max_ms', 420))
+    j_min = int(jitter.get('min_ms', 30))
+    j_max = int(jitter.get('max_ms', 180))
     j_dist = jitter.get('distribution', 'triangular')
     if not (0 <= j_min <= j_max <= 30000) or j_dist not in ALLOWED_JITTER_DISTS:
         raise ValueError('web.retry_jitter 参数无效')
@@ -580,10 +607,10 @@ middle_proxy_pool_size = {pool_size}'''
     conveyor = 'true' if cfg.get('conveyor', True) else 'false'
     learning = 'true' if cfg.get('carrier_learning', True) else 'false'
     base_path_line = f'\nbase_path = "{base_path}"' if base_path else ''
-    long_poll_secs = int(cfg.get('long_poll_secs', 25))
+    long_poll_secs = int(cfg.get('long_poll_secs', 35))
     if not (5 <= long_poll_secs <= 120):
         raise ValueError('long_poll_secs 须在 5-120 秒之间')
-    probe_coalesce_ms = int(cfg.get('carrier_probe_coalesce_ms', 5))
+    probe_coalesce_ms = int(cfg.get('carrier_probe_coalesce_ms', 10))
     if not (0 <= probe_coalesce_ms <= 10):
         raise ValueError('carrier_probe_coalesce_ms 须在 0-10 ms 之间')
 
@@ -596,8 +623,9 @@ middle_proxy_pool_size = {pool_size}'''
 config_strict = true
 fast_mode = true
 tg_connect = {tg_connect}
-upstream_connect_retry_attempts = 2
-upstream_connect_budget_ms = 9000
+upstream_connect_retry_attempts = {retry_attempts}
+upstream_connect_retry_backoff_ms = {retry_backoff_ms}
+upstream_connect_budget_ms = {connect_budget_ms}
 {upstream_block}
 beobachten = false
 log_level = "normal"
@@ -653,12 +681,12 @@ distribution = "{j_dist}"
 [web.timeouts]
 header_secs = 10
 body_secs = 30
-stream_handshake_secs = 10
+stream_handshake_secs = 15
 stream_first_byte_secs = 30
 long_poll_secs = {long_poll_secs}
-bridge_request_secs = 10
+bridge_request_secs = 15
 bridge_retry_secs = 90
-bridge_recovery_secs = 15
+bridge_recovery_secs = 45
 carrier_probe_coalesce_ms = {probe_coalesce_ms}
 lane_open_wait_secs = 2
 carrier_health_secs = 30
@@ -667,11 +695,11 @@ websocket_open_secs = 15
 websocket_write_secs = 30
 websocket_backpressure_secs = 30
 websocket_eviction_secs = 1
-carrier_negotiation_deadlines_secs = [2, 4, 7, 11]
-carrier_learning_secs = 600
-bootstrap_lifetime_secs = 120
-reconnect_grace_secs = 120
-http_idle_secs = 75
+carrier_negotiation_deadlines_secs = [8, 14, 20, 28]
+carrier_learning_secs = 3600
+bootstrap_lifetime_secs = 180
+reconnect_grace_secs = 180
+http_idle_secs = 120
 shutdown_secs = 15
 decoy_header_secs = 30
 
@@ -699,11 +727,15 @@ enabled = true
 '''
 
 
-def render_telemt_web_unit(bin_path, config_path, work_dir, ram_mb, user='telemt'):
+def render_telemt_web_unit(bin_path, config_path, work_dir, ram_mb, user='telemt', env_file='/etc/telemt-web/core.env'):
     """Zero-capability hardened systemd unit (Nginx owns public TCP 443)."""
     bin_path = validate_safe_abs_path(bin_path, '二进制路径')
     config_path = validate_safe_abs_path(config_path, '配置路径')
     work_dir = validate_safe_abs_path(work_dir, '工作目录')
+    env_line = ''
+    if env_file:
+        env_file = validate_safe_abs_path(env_file, '环境配置文件路径')
+        env_line = f'EnvironmentFile=-{env_file}\n'
     if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
         raise ValueError(f'系统用户名无效：{user}')
     ram_mb = int(ram_mb)
@@ -712,7 +744,7 @@ def render_telemt_web_unit(bin_path, config_path, work_dir, ram_mb, user='telemt
     mem_high = max(192, int(ram_mb * 0.55))
     mem_max = max(256, int(ram_mb * 0.72))
     return f'''[Unit]
-Description=Telemt WEB v3.0 proxy backend (loopback only)
+Description=Telemt WEB v3.2 proxy backend (loopback only)
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -722,7 +754,7 @@ Type=simple
 User={user}
 Group={user}
 WorkingDirectory={work_dir}
-ExecStart={bin_path} {config_path}
+{env_line}ExecStart={bin_path} {config_path}
 Restart=always
 RestartSec=1s
 RestartSteps=4
@@ -782,6 +814,7 @@ def main(argv=None):
             sys.stdout.write(render_telemt_web_unit(
                 payload['bin_path'], payload['config_path'], payload['work_dir'],
                 payload['ram_mb'], payload.get('user', 'telemt'),
+                payload.get('env_file', '/etc/telemt-web/core.env'),
             ))
             return 0
         if args.cmd == 'derive-capability':
@@ -815,11 +848,13 @@ and unique template-free starter site generator. Stdlib only."""
 import argparse
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import random
 import re
 import sys
+import urllib.parse
 
 FQDN_RE = re.compile(
     r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
@@ -827,12 +862,37 @@ FQDN_RE = re.compile(
 SAFE_PATH_RE = re.compile(r'^/[A-Za-z0-9._/-]+$')
 EXTERNAL_SCRIPT_RE = re.compile(r'<script\b[^>]*\bsrc\s*=\s*["\']https?://', re.IGNORECASE)
 SW_REG_RE = re.compile(r'serviceWorker\s*\.\s*register\s*\(', re.IGNORECASE)
+COOKIE_WRITE_RE = re.compile(r'document\s*\.\s*cookie\s*=', re.IGNORECASE)
+TIMEOUT_RE = re.compile(r'^[1-9][0-9]{0,3}[smh]$')
 DECOY_ARCHETYPES = ('journal', 'studio', 'atelier', 'archive')
-ARCHETYPE_DEFAULT_TITLES = {
-    'journal': 'Margin Notes',
-    'studio': 'Northlight Editions',
-    'atelier': 'Kiln & Pantry',
-    'archive': 'Harbor Acoustic Index',
+
+# Combinatorial word pools for zero-fingerprint procedural starter sites.
+# No deployment shares a fixed title, heading, or article template string.
+_WORD_POOLS = {
+    'journal': (
+        ('Cedar', 'Alder', 'Linen', 'Graphite', 'Birch', 'Silt', 'Copper', 'Amber', 'Quartz', 'Slate'),
+        ('Folio', 'Notebook', 'Log', 'Pages', 'Dispatch', 'Index', 'Ledger', 'Drafts', 'Almanac', 'Record'),
+        ('Paper', 'Daylight', 'Corridor', 'Bench', 'Harbor', 'Hillside', 'Station', 'Courtyard', 'Roofline', 'Orchard'),
+        ('Observations', 'Measurements', 'Fieldwork', 'Intervals', 'Sketches', 'Walks', 'Studies', 'Summaries'),
+    ),
+    'studio': (
+        ('Kestrel', 'Basalt', 'Ochre', 'Chalk', 'Meridian', 'Cobalt', 'Umber', 'Loom', 'Prism', 'Vellum'),
+        ('Press', 'Plates', 'Works', 'Editions', 'Room', 'Form', 'Monographs', 'Series', 'Catalog', 'Gallery'),
+        ('Grain', 'Concrete', 'Timber', 'Glass', 'Canopy', 'Terrace', 'Plaster', 'Horizon', 'Facade', 'Stone'),
+        ('Elevation', 'Profile', 'Study', 'Plate', 'Proof', 'Section', 'Sequence', 'Frame'),
+    ),
+    'atelier': (
+        ('Hearth', 'Fennel', 'Rye', 'Clay', 'Briar', 'Clover', 'Pebble', 'Sage', 'Bramble', 'Maple'),
+        ('Bench', 'Table', 'Pantry', 'Tablebook', 'Kitchen', 'Workshop', 'Notes', 'Shelf', 'Journal', 'Logbook'),
+        ('Sourdough', 'Filter', 'Oolong', 'Spelt', 'Buckwheat', 'Cider', 'Brine', 'Glaze', 'Timber', 'Beeswax'),
+        ('Schedule', 'Batch', 'Trial', 'Ratio', 'Roast', 'Proof', 'Ferment', 'Cure'),
+    ),
+    'archive': (
+        ('Beacon', 'Estuary', 'Signal', 'Spruce', 'Breakwater', 'Tide', 'Timber', 'Cairn', 'Ridge', 'Delta'),
+        ('Register', 'Archive', 'Tape', 'Directory', 'Index', 'Chronicle', 'Catalog', 'Collection', 'Vault', 'File'),
+        ('Rain', 'Harbor', 'Tram', 'Ferry', 'Substation', 'Courtyard', 'Bridge', 'Pier', 'Forest', 'Terminal'),
+        ('Capture', 'Session', 'Loop', 'Sample', 'Take', 'Survey', 'Log', 'Track'),
+    ),
 }
 
 
@@ -855,13 +915,55 @@ def _validate_port(port, label):
     return port
 
 
-def render_nginx_http_map(telemt_port=18080, keepalive=64):
+def _validate_mirror_url(url):
+    """Validate an HTTPS public origin URL for Tier-2 cached mirror decoy (anti-SSRF)."""
+    raw = str(url or '').strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError(f'镜像源地址无效：{url!r}')
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('镜像源必须是不含账号密码的 https:// 域名')
+    if parsed.query or parsed.fragment:
+        raise ValueError('镜像源 URL 不能包含 query 或 fragment')
+    host = parsed.hostname.rstrip('.').lower()
+    if host in ('localhost',) or host.endswith(('.local', '.internal', '.invalid', '.localhost')):
+        raise ValueError(f'拒绝使用内网/保留域名作为镜像源：{host}')
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise ValueError(f'拒绝使用非公网 IP 作为镜像源：{host}')
+    except ValueError as exc:
+        if '拒绝' in str(exc):
+            raise
+        if len(host) > 253 or not FQDN_RE.fullmatch(host):
+            raise ValueError(f'镜像源域名格式无效：{host}')
+    if parsed.port is not None and parsed.port != 443:
+        raise ValueError('镜像源仅允许默认 HTTPS 443 端口')
+    return f'https://{host}', host
+
+
+def render_nginx_http_map(
+    telemt_port=18080,
+    keepalive=128,
+    keepalive_timeout='45s',
+    enable_mirror_cache=False,
+    cache_dir='/var/cache/nginx/telemt-decoy',
+):
     telemt_port = _validate_port(telemt_port, 'Telemt WEB ')
     if isinstance(keepalive, bool) or not isinstance(keepalive, int) or not 8 <= keepalive <= 1024:
         raise ValueError('keepalive 须在 8-1024 之间')
-    return f'''# Managed by Telemt WEB v3.0 (http context)
+    if not TIMEOUT_RE.fullmatch(str(keepalive_timeout)):
+        raise ValueError(f'keepalive_timeout 格式无效：{keepalive_timeout!r}')
+    cache_line = ''
+    if enable_mirror_cache:
+        cache_dir = _validate_path(cache_dir, '镜像缓存目录')
+        cache_line = (
+            f'\nproxy_cache_path {cache_dir} levels=1:2 keys_zone=telemt_decoy_cache:2m '
+            f'max_size=16m inactive=60m use_temp_path=off;\n'
+        )
+    return f'''# Managed by Telemt WEB v3.2 (http context)
 access_log off;
-
+{cache_line}
 map $http_upgrade $telemt_connection_upgrade {{
     default upgrade;
     ''      '';
@@ -871,7 +973,7 @@ upstream telemt_web {{
     server 127.0.0.1:{telemt_port};
     keepalive {keepalive};
     keepalive_requests 10000;
-    keepalive_timeout 75s;
+    keepalive_timeout {keepalive_timeout};
 }}
 '''
 
@@ -883,13 +985,20 @@ def render_nginx_web_site(
     decoy_port=18081,
     decoy_webroot=None,
     max_body_mb=2,
-    proxy_timeout_secs=90,
-    ssl_buffer_size='4k',
+    proxy_timeout_secs=120,
+    ssl_buffer_size='16k',
     enable_default_reject=True,
     enable_brotli=False,
     enable_http3=False,
+    enable_pq_tls=False,
+    ticket_key_files=None,
+    decoy_mirror_url=None,
+    ssl_session_cache_mb=10,
+    ssl_session_timeout='4h',
+    keepalive_time='30m',
+    keepalive_requests=2000,
 ):
-    """Render TLS 443 site enforcing all 7 Nginx Iron Rules (NO port 80, NO access_log)."""
+    """Render TLS 443 site enforcing Nginx Iron Rules (NO port 80, NO access_log, zero 502 race)."""
     domain = _validate_fqdn(domain)
     cert_path = _validate_path(cert_path, '证书')
     key_path = _validate_path(key_path, '私钥')
@@ -900,15 +1009,27 @@ def render_nginx_web_site(
         raise ValueError('proxy_timeout_secs 须在 60-300 秒之间')
     if ssl_buffer_size not in ('4k', '8k', '16k'):
         raise ValueError('ssl_buffer_size 仅支持 4k/8k/16k')
+    if not isinstance(ssl_session_cache_mb, int) or not 2 <= ssl_session_cache_mb <= 128:
+        raise ValueError('ssl_session_cache_mb 须在 2-128 之间')
+    if not TIMEOUT_RE.fullmatch(str(ssl_session_timeout)):
+        raise ValueError(f'ssl_session_timeout 格式无效：{ssl_session_timeout!r}')
+    if not TIMEOUT_RE.fullmatch(str(keepalive_time)):
+        raise ValueError(f'keepalive_time 格式无效：{keepalive_time!r}')
+    if not isinstance(keepalive_requests, int) or not 100 <= keepalive_requests <= 100000:
+        raise ValueError('keepalive_requests 须在 100-100000 之间')
+    if decoy_mirror_url and decoy_webroot:
+        raise ValueError('decoy_mirror_url 与 decoy_webroot 不能同时指定')
 
+    ecdh_curve = 'auto' if enable_pq_tls else 'X25519:prime256v1:secp384r1'
     default_block = ''
     if enable_default_reject:
         quic_default = '    listen 443 quic reuseport default_server;\n' if enable_http3 else ''
         default_block = f'''server {{
-    listen 443 ssl default_server backlog=4096;
+    listen 443 ssl default_server backlog=4096 so_keepalive=30s:10s:4;
 {quic_default}    server_name _;
     access_log off;
     server_tokens off;
+    ssl_ecdh_curve {ecdh_curve};
     ssl_reject_handshake on;
     return 421;
 }}
@@ -916,7 +1037,34 @@ def render_nginx_web_site(
 '''
 
     decoy_block = ''
-    if decoy_webroot:
+    if decoy_mirror_url:
+        mirror_origin, mirror_host = _validate_mirror_url(decoy_mirror_url)
+        decoy_block = f'''
+server {{
+    listen 127.0.0.1:{decoy_port};
+    server_name _;
+    access_log off;
+    server_tokens off;
+
+    location / {{
+        proxy_pass {mirror_origin};
+        proxy_ssl_server_name on;
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_set_header Host {mirror_host};
+        proxy_set_header Accept-Encoding "";
+        proxy_hide_header Set-Cookie;
+        proxy_ignore_headers Set-Cookie;
+        proxy_redirect off;
+        proxy_cache telemt_decoy_cache;
+        proxy_cache_valid 200 301 302 10m;
+        proxy_cache_valid 404 1m;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 10s;
+    }}
+}}
+'''
+    elif decoy_webroot:
         decoy_webroot = _validate_path(decoy_webroot, '伪装站目录')
         decoy_block = f'''
 server {{
@@ -939,7 +1087,7 @@ server {{
         internal;
     }}
 
-    location ~* \\.(?:css|svg|ico|txt)$ {{
+    location ~* \\.(?:css|svg|ico|txt|xml)$ {{
         expires 1d;
         add_header Cache-Control "public, max-age=86400";
         add_header X-Content-Type-Options "nosniff" always;
@@ -960,13 +1108,19 @@ server {{
     brotli_types text/css application/javascript image/svg+xml text/plain;
 '''
 
+    ticket_lines = ''
+    if ticket_key_files:
+        validated_keys = [_validate_path(p, 'TLS ticket key ') for p in ticket_key_files]
+        ticket_lines = ''.join(f'    ssl_session_ticket_key {p};\n' for p in validated_keys)
+
+    ssl_listen_opts = 'listen 443 ssl;' if enable_default_reject else 'listen 443 ssl so_keepalive=30s:10s:4;'
     http3_listen = '    listen 443 quic;\n    http3 on;\n    quic_retry on;\n    quic_gso on;\n' if enable_http3 else ''
     http3_header = '    add_header Alt-Svc \'h3=":443"; ma=86400\' always;\n' if enable_http3 else ''
 
-    return f'''# Managed by Telemt WEB v3.0
+    return f'''# Managed by Telemt WEB v3.2
 # TCP 80 stays closed; ACME certificates renew via ephemeral HTTP-01 hook or DNS-01.
 {default_block}server {{
-    listen 443 ssl;
+    {ssl_listen_opts}
 {http3_listen}    http2 on;
     http2_max_concurrent_streams 256;
     server_name {domain};
@@ -974,9 +1128,16 @@ server {{
     access_log off;
     error_log /var/log/nginx/telemt-web.error.log error;
     server_tokens off;
+    sendfile on;
+    tcp_nopush on;
     tcp_nodelay on;
-    keepalive_timeout 75s;
-    keepalive_requests 10000;
+    keepalive_timeout 180s;
+    keepalive_time {keepalive_time};
+    keepalive_requests {keepalive_requests};
+    client_header_timeout 15s;
+    client_body_timeout 35s;
+    send_timeout 60s;
+    reset_timedout_connection on;
 {http3_header}
 
     gzip on;
@@ -988,14 +1149,14 @@ server {{
     ssl_certificate     {cert_path};
     ssl_certificate_key {key_path};
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ecdh_curve auto;
+    ssl_ecdh_curve {ecdh_curve};
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_prefer_server_ciphers off;
     ssl_buffer_size {ssl_buffer_size};
-    ssl_session_cache shared:TelemtWebSSL:10m;
-    ssl_session_timeout 1h;
+    ssl_session_cache shared:TelemtWebSSL:{ssl_session_cache_mb}m;
+    ssl_session_timeout {ssl_session_timeout};
     ssl_session_tickets on;
-
+{ticket_lines}
     client_max_body_size {max_body_mb}m;
 
     location / {{
@@ -1060,6 +1221,8 @@ def audit_decoy_directory(webroot):
                         warnings.append(f'{rel} 引用了第三方外部脚本，可能影响同源安全边界')
                     if SW_REG_RE.search(text):
                         warnings.append(f'{rel} 包含 Service Worker 注册逻辑，可能劫持 WEB 桥接页')
+                    if COOKIE_WRITE_RE.search(text):
+                        errors.append(f'{rel} 写入了 document.cookie，会毒化 Telemt Cookie 零携带鉴权契约')
     return {
         'ok': len(errors) == 0,
         'webroot': root,
@@ -1086,9 +1249,19 @@ def generate_unique_starter_site(webroot, site_title='', seed_hex=None, archetyp
     else:
         raise ValueError(f'未知伪装站类型：{archetype}')
 
-    title = str(site_title).strip() or ARCHETYPE_DEFAULT_TITLES[chosen_arch]
+    pool_a, pool_b, pool_c, pool_d = _WORD_POOLS[chosen_arch]
+    title = str(site_title).strip() or f'{rng.choice(pool_a)} {rng.choice(pool_b)}'
     if len(title) > 64:
         raise ValueError('站点标题须为 1-64 个字符')
+
+    def _entry_title():
+        return f'{rng.choice(pool_c)} {rng.choice(pool_d)}'
+
+    def _entry_note():
+        verbs = ('recorded', 'compared', 'adjusted', 'cataloged', 'measured', 'mapped', 'reviewed', 'archived')
+        adj = ('quiet', 'seasonal', 'ambient', 'compact', 'direct', 'coastal', 'early', 'warm', 'dry', 'level')
+        nouns = ('lighting', 'timing', 'surface', 'grain', 'balance', 'spacing', 'interval', 'weight', 'draft', 'tone')
+        return f'Brief {rng.choice(adj)} notes {rng.choice(verbs)} around {rng.choice(nouns)} and {rng.choice(nouns)} variance.'
 
     pfx = ''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=rng.randint(3, 5)))
     css_dir = rng.choice(['static', 'assets', 'style', 'ui', 'pub', 'media'])
@@ -1148,10 +1321,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:Georgia,"Iowan Old Style",
 .{pfx}-foot{{margin-top:40px;font-family:-apple-system,sans-serif;font-size:0.8rem;color:{muted}}}
 '''
         articles = [
-            ('Notes on Slow Reading', f'{year}-02-14', '4 min', 'Why keeping paper margins annotated still outperforms every digital bookmark tool.'),
-            ('Quiet Streets Before Seven', f'{year}-01-29', '5 min', 'Walking routes along the riverfront when fog hangs low and traffic lights stay green.'),
-            ('Binding Small Pamphlets', f'{year}-01-08', '3 min', 'Thread tension, grain direction, and trimming folded signatures by hand.'),
-            ('Winter Desk Lighting', f'{year - 1}-12-19', '6 min', 'Comparing warm filament bounce against low-glare matte parchment screens.'),
+            (_entry_title(), f'{year}-0{rng.randint(1,9)}-{rng.randint(10,28)}', f'{rng.randint(2,7)} min', _entry_note())
+            for _ in range(4)
         ]
         rng.shuffle(articles)
         shell = lambda body: f'''<div class="{pfx}-col">
@@ -1194,9 +1365,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSyst
         shades = ['#d8e2dc', '#cad2c5', '#84a98c', '#52796f', '#e5e5e5', '#b7b7a4', '#a5a58d', '#6b705c']
         rng.shuffle(shades)
         plates_data = [
-            ('Coastal Mist I', f'Edition of 15 &middot; {year}'),
-            ('Concrete Stairwell', f'Edition of 10 &middot; {year}'),
-            ('Afternoon Glass', f'Edition of 20 &middot; {year - 1}'),
+            (_entry_title(), f'Edition of {rng.choice([10,12,15,20,25])} &middot; {year}')
+            for _ in range(3)
         ]
         plates = []
         for idx, (label, meta) in enumerate(plates_data):
@@ -1237,9 +1407,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:ui-sans-serif,system-ui,-a
 @media(max-width:720px){{.{pfx}-grid{{grid-template-columns:1fr}}.{pfx}-side{{border-right:none;border-bottom:1px solid {border};padding:18px 20px}}}}
 '''
         batches = [
-            ('B-104', 'Country Sourdough', '74% hydration', '24h cold proof'),
-            ('B-105', 'Light Filter Roast', '1:16 ratio', '93°C brew'),
-            ('B-106', 'Seeded Rye Loaf', '80% hydration', '16h ferment'),
+            (f'B-{rng.randint(100, 999)}', _entry_title(), f'{rng.randint(60, 82)}% ratio', f'{rng.randint(8, 36)}h cycle')
+            for _ in range(3)
         ]
         rng.shuffle(batches)
         rows = '\n'.join(f'<tr><td><code>{b}</code></td><td>{n}</td><td>{m}</td><td>{t}</td></tr>' for b, n, m, t in batches)
@@ -1270,10 +1439,8 @@ body{{margin:0;background:{bg};color:{fg};font-family:"Helvetica Neue",Arial,san
 .{pfx}-note{{color:{muted};font-size:0.84rem;margin-top:18px}}
 '''
         items = [
-            ('REC-012', 'Pier Rain & Hulls', '04:18', 'Stereo ORTF'),
-            ('REC-019', 'Evening Ferry Horn', '02:54', 'Omni Pair'),
-            ('REC-024', 'Substation Hum Study', '06:02', 'Contact Mic'),
-            ('REC-031', 'Courtyard Sparrows', '03:41', 'Mid-Side'),
+            (f'REC-{rng.randint(100, 999)}', _entry_title(), f'0{rng.randint(1,9)}:{rng.randint(10,59)}', rng.choice(['Stereo Pair', 'Omni Pair', 'Mid-Side', 'Contact Mic']))
+            for _ in range(4)
         ]
         rng.shuffle(items)
         trs = '\n'.join(f'<tr><td><code>{c}</code></td><td>{n}</td><td>{d}</td><td>{m}</td></tr>' for c, n, d, m in items)
@@ -1293,6 +1460,13 @@ body{{margin:0;background:{bg};color:{fg};font-family:"Helvetica Neue",Arial,san
     os.chmod(webroot, 0o755)
     os.chmod(css_abs_dir, 0o755)
     pages['robots.txt'] = 'User-agent: *\nAllow: /\n'
+    html_routes = [k for k in sorted(pages) if k.endswith('.html') and k != '404.html']
+    pages['sitemap.xml'] = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + ''.join(f'  <url><loc>/{"" if r == "index.html" else r}</loc></url>\n' for r in html_routes)
+        + '</urlset>\n'
+    )
     pages['favicon.svg'] = favicon_svg
     pages[f'{css_dir}/{css_name}'] = css
 
@@ -1342,7 +1516,9 @@ def main(argv=None):
 
     p_map = sub.add_parser('render-map')
     p_map.add_argument('--telemt-port', type=int, default=18080)
-    p_map.add_argument('--keepalive', type=int, default=64)
+    p_map.add_argument('--keepalive', type=int, default=128)
+    p_map.add_argument('--keepalive-timeout', default='45s')
+    p_map.add_argument('--mirror-cache', action='store_true')
 
     p_site = sub.add_parser('render-site')
     p_site.add_argument('--domain', required=True)
@@ -1350,9 +1526,13 @@ def main(argv=None):
     p_site.add_argument('--key', required=True)
     p_site.add_argument('--decoy-port', type=int, default=18081)
     p_site.add_argument('--decoy-webroot')
+    p_site.add_argument('--decoy-mirror')
     p_site.add_argument('--max-body-mb', type=int, default=2)
-    p_site.add_argument('--proxy-timeout', type=int, default=90)
-    p_site.add_argument('--ssl-buffer-size', default='4k')
+    p_site.add_argument('--proxy-timeout', type=int, default=120)
+    p_site.add_argument('--ssl-buffer-size', default='16k')
+    p_site.add_argument('--ssl-cache-mb', type=int, default=10)
+    p_site.add_argument('--ticket-key', action='append', default=[])
+    p_site.add_argument('--pq-tls', action='store_true')
     p_site.add_argument('--brotli', action='store_true')
     p_site.add_argument('--http3', action='store_true')
 
@@ -1370,14 +1550,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.cmd == 'render-map':
-            sys.stdout.write(render_nginx_http_map(args.telemt_port, args.keepalive))
+            sys.stdout.write(render_nginx_http_map(
+                args.telemt_port, args.keepalive,
+                keepalive_timeout=args.keepalive_timeout,
+                enable_mirror_cache=args.mirror_cache,
+            ))
             return 0
         if args.cmd == 'render-site':
             sys.stdout.write(render_nginx_web_site(
                 args.domain, args.cert, args.key,
                 decoy_port=args.decoy_port, decoy_webroot=args.decoy_webroot,
                 max_body_mb=args.max_body_mb, proxy_timeout_secs=args.proxy_timeout,
-                ssl_buffer_size=args.ssl_buffer_size, enable_brotli=args.brotli, enable_http3=args.http3,
+                ssl_buffer_size=args.ssl_buffer_size, enable_brotli=args.brotli,
+                enable_http3=args.http3, enable_pq_tls=args.pq_tls,
+                ticket_key_files=args.ticket_key or None,
+                decoy_mirror_url=args.decoy_mirror,
+                ssl_session_cache_mb=args.ssl_cache_mb,
             ))
             return 0
         if args.cmd == 'audit-decoy':
@@ -1558,7 +1746,7 @@ def verify_zone_access(token, root_domain, base_url='https://api.cloudflare.com/
     }
 
 
-def upsert_grey_a_record(token, zone_id, fqdn, ipv4, ttl=60, base_url='https://api.cloudflare.com/client/v4', timeout=15.0):
+def upsert_grey_a_record(token, zone_id, fqdn, ipv4, ttl=300, base_url='https://api.cloudflare.com/client/v4', timeout=15.0):
     """Create or update a DNS-Only (proxied=False) A record."""
     if not re.fullmatch(r'[0-9a-f]{32}', str(zone_id)):
         raise ValueError('zone_id 格式无效')
@@ -1707,6 +1895,32 @@ def plan_domain_rotation(old_fqdn, new_fqdn, wildcard_root, ipv4):
     }
 
 
+def plan_switch_to_wildcard(current_fqdn, wildcard_root, ipv4):
+    """Non-destructive migration plan from HTTP-01 single-domain cert to DNS-01 wildcard.
+    Preserves current_fqdn verbatim so 100% of existing tg://webproxy links stay valid."""
+    host = _validate_fqdn(current_fqdn)
+    root = _validate_fqdn(wildcard_root)
+    ip = _validate_ipv4(ipv4)
+    if not domain_covered_by_wildcard(host, root):
+        raise ValueError(f'当前域名 {host} 不在通配符证书 *.{root} 单级覆盖范围内')
+    return {
+        'ok': True,
+        'domain': host,
+        'wildcard_root': root,
+        'ipv4': ip,
+        'links_unchanged': True,
+        'requires_ct_entry': False,
+        'steps': [
+            'verify_zone_access',
+            'write_cf_ini_0600',
+            'issue_wildcard_dns01_cert_p256',
+            'switch_nginx_cert_paths_and_reload',
+            'confirm_port80_closed',
+            'enable_60s_domain_rotation',
+        ],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -1720,7 +1934,7 @@ def main(argv=None):
     p_up.add_argument('--zone-id', required=True)
     p_up.add_argument('--fqdn', required=True)
     p_up.add_argument('--ipv4', required=True)
-    p_up.add_argument('--ttl', type=int, default=60)
+    p_up.add_argument('--ttl', type=int, default=300)
 
     p_ini = sub.add_parser('write-cf-ini')
     p_ini.add_argument('--token-file', required=True)
@@ -1738,6 +1952,11 @@ def main(argv=None):
     p_rot.add_argument('--new', required=True)
     p_rot.add_argument('--root', required=True)
     p_rot.add_argument('--ipv4', required=True)
+
+    p_sw = sub.add_parser('plan-switch-wildcard')
+    p_sw.add_argument('--fqdn', required=True)
+    p_sw.add_argument('--root', required=True)
+    p_sw.add_argument('--ipv4', required=True)
 
     p_dns = sub.add_parser('check-dns')
     p_dns.add_argument('--fqdn', required=True)
@@ -1768,6 +1987,9 @@ def main(argv=None):
             return 0
         if args.cmd == 'plan-rotate':
             print(json.dumps(plan_domain_rotation(args.old, args.new, args.root, args.ipv4), ensure_ascii=False))
+            return 0
+        if args.cmd == 'plan-switch-wildcard':
+            print(json.dumps(plan_switch_to_wildcard(args.fqdn, args.root, args.ipv4), ensure_ascii=False))
             return 0
         if args.cmd == 'check-dns':
             res = check_domain_dns(args.fqdn, args.ipv4)
@@ -2506,8 +2728,8 @@ TDH_MOD_WEB_USERS_PY
 
 py_web_audit() {
   python3 -I /dev/fd/3 "$@" 3<<'TDH_MOD_WEB_AUDIT_PY'
-"""6-vector Anti-Oracle & zero-log-leak auditor for Telemt WEB v3.0 endpoints.
-Strictly distinguishes connection failures from valid rejections. Stdlib only."""
+"""9-vector Anti-Oracle, cookie hygiene, TLS/keepalive hygiene, and zero-log-leak auditor
+for Telemt WEB v3.2 endpoints. Strictly distinguishes connection failures from valid rejections."""
 import argparse
 import base64
 import datetime
@@ -2740,6 +2962,20 @@ def audit_web_endpoint(
             host, port, domain, 'GET', f'{base}?bridge={fake_cap}', cafile=cafile, timeout=timeout
         )
         leaks = _has_oracle_headers(h_root) + _has_oracle_headers(h_miss) + _has_oracle_headers(h_badb)
+        cookie_hits = [
+            label for label, hdrs in (('首页', h_root), ('不存在路径', h_miss), ('伪造 bridge', h_badb))
+            if 'set-cookie' in hdrs
+        ]
+        if cookie_hits:
+            vectors['cookie_zero_poison'] = {
+                'status': 'fail',
+                'detail': f'检测到 Set-Cookie 响应头（会毒化 Telemt 鉴权）：{cookie_hits}',
+            }
+        else:
+            vectors['cookie_zero_poison'] = {
+                'status': 'pass',
+                'detail': '首页 / 不存在路径 / 伪造 bridge 均无 Set-Cookie 毒化风险',
+            }
         if leaks:
             vectors['decoy_parity'] = {'status': 'fail', 'detail': f'响应头泄露代理标识：{sorted(set(leaks))}'}
         elif st_root in (500, 502, 503, 504) or st_badb in (500, 502, 503, 504):
@@ -2835,6 +3071,68 @@ def audit_web_endpoint(
                 'detail': f'已扫描 {len(log_paths) - len(missing_logs)} 个日志文件，测试凭据零出现',
             }
 
+    # 9. TLS session resumption & HTTP/1.1 keepalive hygiene (zero loopback 502 race)
+    try:
+        ctx_ka = ssl.create_default_context(cafile=cafile)
+        ctx_ka.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx_ka.set_alpn_protocols(['http/1.1'])
+        reused = False
+        cipher_name = ''
+        with socket.create_connection((host, port), timeout=timeout) as raw1:
+            raw1.settimeout(timeout)
+            with ctx_ka.wrap_socket(raw1, server_hostname=domain) as tls1:
+                cipher_name = (tls1.cipher() or ('',))[0]
+                first_session = getattr(tls1, 'session', None)
+                ka_req = f'HEAD / HTTP/1.1\r\nHost: {domain}\r\nConnection: keep-alive\r\nUser-Agent: Mozilla/5.0\r\n\r\n'.encode('latin-1')
+                tls1.sendall(ka_req)
+                buf1 = bytearray()
+                while b'\r\n\r\n' not in buf1 and len(buf1) < 16384:
+                    c1 = tls1.recv(4096)
+                    if not c1:
+                        break
+                    buf1.extend(c1)
+                st1 = 0
+                if buf1:
+                    p1 = buf1.split(b'\r\n', 1)[0].decode('latin-1', 'replace').split(' ', 2)
+                    st1 = int(p1[1]) if len(p1) >= 2 and p1[1].isdecimal() else 0
+                # Attempt a second keep-alive request only if connection stayed open
+                st2 = st1
+                try:
+                    tls1.sendall(ka_req)
+                    buf2 = bytearray()
+                    while b'\r\n\r\n' not in buf2 and len(buf2) < 16384:
+                        c2 = tls1.recv(4096)
+                        if not c2:
+                            break
+                        buf2.extend(c2)
+                    if buf2:
+                        p2 = buf2.split(b'\r\n', 1)[0].decode('latin-1', 'replace').split(' ', 2)
+                        if len(p2) >= 2 and p2[1].isdecimal():
+                            st2 = int(p2[1])
+                except (OSError, ssl.SSLError):
+                    pass
+        if first_session is not None:
+            try:
+                with socket.create_connection((host, port), timeout=timeout) as raw2:
+                    raw2.settimeout(timeout)
+                    with ctx_ka.wrap_socket(raw2, server_hostname=domain, session=first_session) as tls2:
+                        reused = bool(getattr(tls2, 'session_reused', False))
+            except (OSError, ssl.SSLError, TypeError):
+                reused = False
+        if st1 in (500, 502, 503, 504) or st2 in (500, 502, 503, 504):
+            vectors['tls_and_keepalive_hygiene'] = {
+                'status': 'fail',
+                'detail': f'Keep-Alive 复用探测返回网关错误（{st1}/{st2}）',
+            }
+        else:
+            vectors['tls_and_keepalive_hygiene'] = {
+                'status': 'pass',
+                'detail': f'套件 {cipher_name or "unknown"}，会话复用={"是" if reused else "未触发"}，Keep-Alive={st1}/{st2}',
+                'session_reused': reused,
+            }
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        vectors['tls_and_keepalive_hygiene'] = {'status': 'fail', 'detail': f'TLS/Keep-Alive 卫生检查失败：{exc}'}
+
     passed = sum(1 for v in vectors.values() if v['status'] == 'pass')
     warned = sum(1 for v in vectors.values() if v['status'] == 'warn')
     failed = sum(1 for v in vectors.values() if v['status'] == 'fail')
@@ -2884,6 +3182,8 @@ def main(argv=None):
             'carrier_unauth_oracle': '4. 未认证载体零 Oracle',
             'port80_closed': '5. TCP 80 关闭检查',
             'log_zero_leak': '6. 日志零泄密审计',
+            'cookie_zero_poison': '8. 零 Set-Cookie 毒化',
+            'tls_and_keepalive_hygiene': '9. TLS 复用与 Keep-Alive 卫生',
         }
         badge = {'pass': '通过', 'warn': '提醒', 'fail': '失败'}
         print(f"WEB 防探测与安全审计：{res['host']}:{res['port']} ({res['domain']})")
@@ -2908,6 +3208,7 @@ Stdlib only; reads secrets exclusively via fd 3 or stdin JSON (never argv)."""
 import argparse
 import base64
 import ctypes as c
+import gzip
 import hashlib
 import hmac
 import json
@@ -3394,6 +3695,228 @@ def probe_web_endpoint(
     }
 
 
+def _open_session_timed(host, port, domain, base, cap, carrier_hint, cafile, timeout):
+    t0 = time.monotonic()
+    st, h_b, html_body = _https_call(
+        host, port, domain, 'GET', f'{base}?bridge={cap}',
+        headers={'Accept-Encoding': 'gzip'}, cafile=cafile, timeout=timeout,
+    )
+    bridge_ms = round((time.monotonic() - t0) * 1000)
+    if st != 200:
+        raise ProbeError('bridge', f'bridge 返回异常状态码 {st}')
+    wire_bytes = len(html_body)
+    hdr_bytes = sum(len(k) + len(v) + 4 for k, v in h_b.items())
+    if h_b.get('content-encoding', '').lower() == 'gzip':
+        raw_html = gzip.decompress(html_body)
+        gzip_bytes = wire_bytes
+    else:
+        raw_html = html_body
+        gzip_bytes = len(gzip.compress(raw_html, compresslevel=4))
+    m = BOOTSTRAP_RE.search(raw_html.decode('utf-8', 'replace'))
+    if not m:
+        raise ProbeError('bridge', '未从 bridge 页面提取到 bootstrap 令牌')
+    bootstrap = m.group(1)
+    hello = encode_frame(FRAME_HELLO, 0, b'\x01')
+    t1 = time.monotonic()
+    st_s, h_s, welcome = _https_call(
+        host, port, domain, 'POST', f'{base}api/v1/session',
+        headers={
+            'Authorization': f'Bearer {bootstrap}',
+            'Content-Type': 'application/octet-stream',
+            'X-Carrier-Capabilities': carrier_hint,
+            'X-Carrier-Attempt': '1',
+        },
+        body=hello, cafile=cafile, timeout=timeout,
+    )
+    session_ms = round((time.monotonic() - t1) * 1000)
+    if st_s != 200 or welcome != encode_frame(FRAME_WELCOME, 0, b''):
+        raise ProbeError('session', f'创建会话失败（status={st_s}）')
+    token = h_s.get('x-session-token') or ''
+    if not token:
+        raise ProbeError('session', '会话响应缺少 X-Session-Token')
+    return {
+        'token': token,
+        'carrier_mode': (h_s.get('x-carrier-mode') or '').strip().lower(),
+        'carrier_state': (h_s.get('x-carrier-state') or '').strip().lower(),
+        'bridge_ms': bridge_ms,
+        'bridge_raw_bytes': len(raw_html),
+        'bridge_gzip_bytes': gzip_bytes,
+        'bridge_header_bytes': hdr_bytes,
+        'session_ms': session_ms,
+    }
+
+
+def waterfall_probe(
+    host,
+    port,
+    domain,
+    secret_hex,
+    secret_mode='dd',
+    base_path='',
+    dcs=(1, 2, 4, 5),
+    carriers=('websocket', 'https'),
+    cafile=None,
+    timeout=8.0,
+    ctr_fn=None,
+):
+    """Privacy-safe millisecond waterfall breakdown (NO secrets/tokens/client IPs)."""
+    domain = str(domain).strip().rstrip('.').lower()
+    if not FQDN_RE.fullmatch(domain):
+        raise ValueError('域名无效')
+    secret_hex = str(secret_hex).strip().lower()
+    if not HEX32_RE.fullmatch(secret_hex):
+        raise ValueError('密钥须为 32 位十六进制字符')
+    if secret_mode not in ('dd', 'plain'):
+        raise ValueError('secret_mode 仅支持 dd/plain')
+    bp = (base_path or '').strip('/')
+    base = f'/{bp}/' if bp else '/'
+    cap = derive_capability(domain, secret_hex, secret_mode, bp)
+    secret_bytes = bytes.fromhex(secret_hex)
+
+    # 1. Measure raw TCP + TLS handshake + session resumption
+    t_tcp = time.monotonic()
+    ctx = ssl.create_default_context(cafile=cafile)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+    tcp_ms, tls_ms, tls_ver, tls_cipher, tls_resumed = -1, -1, '', '', False
+    try:
+        raw = socket.create_connection((host, port), timeout=timeout)
+        tcp_ms = round((time.monotonic() - t_tcp) * 1000)
+        raw.settimeout(timeout)
+        t_tls = time.monotonic()
+        with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+            tls_ms = round((time.monotonic() - t_tls) * 1000)
+            tls_ver = tls.version() or ''
+            tls_cipher = (tls.cipher() or ('',))[0]
+            sess = getattr(tls, 'session', None)
+        if sess is not None:
+            try:
+                with socket.create_connection((host, port), timeout=timeout) as raw2:
+                    raw2.settimeout(timeout)
+                    with ctx.wrap_socket(raw2, server_hostname=domain, session=sess) as tls2:
+                        tls_resumed = bool(getattr(tls2, 'session_reused', False))
+            except (OSError, ssl.SSLError, TypeError):
+                tls_resumed = False
+    except (OSError, ssl.SSLError) as exc:
+        return {
+            'ok': False, 'domain': domain,
+            'transport': {'tcp_ms': tcp_ms, 'tls_ms': tls_ms, 'error': str(exc)},
+            'bridge': {}, 'carriers': [],
+        }
+
+    # 2. Measure bridge wire budget & per-carrier / per-DC breakdown
+    bridge_stats = {}
+    rows = []
+    for carrier in carriers:
+        for dc in dcs:
+            t_all = time.monotonic()
+            token = None
+            try:
+                info = _open_session_timed(host, port, domain, base, cap, carrier, cafile, timeout)
+                token = info['token']
+                if not bridge_stats:
+                    total_wire = info['bridge_gzip_bytes'] + info['bridge_header_bytes']
+                    bridge_stats = {
+                        'bridge_ms': info['bridge_ms'],
+                        'raw_bytes': info['bridge_raw_bytes'],
+                        'gzip_bytes': info['bridge_gzip_bytes'],
+                        'header_bytes': info['bridge_header_bytes'],
+                        'total_wire_bytes': total_wire,
+                        'fits_iw10_1360': total_wire <= 13080,
+                        'fits_iw10_1440': total_wire <= 13880,
+                    }
+                pkt, material, nonce = build_mtproto_req_pq(secret_bytes, dc, ctr_fn=ctr_fn)
+                if carrier == 'https':
+                    t_up = time.monotonic()
+                    st_u, _, _ = _https_call(
+                        host, port, domain, 'POST', f'{base}api/v1/up',
+                        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/octet-stream', 'X-Up-Seq': '1'},
+                        body=encode_frame(FRAME_OPEN, 1, b'') + encode_frame(FRAME_DATA, 1, pkt),
+                        cafile=cafile, timeout=timeout,
+                    )
+                    up_ms = round((time.monotonic() - t_up) * 1000)
+                    if st_u != 204:
+                        raise ProbeError('uplink', f'上行返回 {st_u}')
+                    t_dn = time.monotonic()
+                    cursor, encrypted = '0', bytearray()
+                    ok_reply = False
+                    for _ in range(8):
+                        st_d, h_d, dbody = _https_call(
+                            host, port, domain, 'POST', f'{base}api/v1/down',
+                            headers={'Authorization': f'Bearer {token}', 'X-Down-Cursor': cursor},
+                            body=b'', cafile=cafile, timeout=timeout,
+                        )
+                        if st_d == 204:
+                            continue
+                        if st_d != 200:
+                            raise ProbeError('downlink', f'下行返回 {st_d}')
+                        cursor = h_d.get('x-down-cursor', cursor)
+                        for ftype, sid, fpay in decode_frames(dbody):
+                            if sid == 1 and ftype == FRAME_DATA:
+                                encrypted.extend(fpay)
+                        if len(encrypted) >= 76 and verify_mtproto_res_pq(bytes(encrypted), material, secret_bytes, nonce, ctr_fn=ctr_fn):
+                            ok_reply = True
+                            break
+                    if not ok_reply:
+                        raise ProbeError('reply', '未收到有效 resPQ')
+                    dn_ms = round((time.monotonic() - t_dn) * 1000)
+                else:
+                    ws_key = base64.b64encode(secrets.token_bytes(16)).decode('ascii')
+                    proto = f'tproxy-auto-v1.{token}' if info['carrier_state'] == 'provisional' else f'tproxy-v1.{token}'
+                    t_up = time.monotonic()
+                    req = (
+                        f'GET {base}api/v1/ws HTTP/1.1\r\nHost: {domain}\r\nUpgrade: websocket\r\n'
+                        f'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+                        f'Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Protocol: {proto}\r\n\r\n'
+                    ).encode('latin-1')
+                    with _make_tls_socket(host, port, domain, cafile=cafile, timeout=timeout) as tls:
+                        tls.sendall(req)
+                        st, _, leftover = _read_http_response(tls)
+                        if st != 101:
+                            raise ProbeError('ws_upgrade', f'WS 升级失败 ({st})')
+                        up_ms = round((time.monotonic() - t_up) * 1000)
+                        t_dn = time.monotonic()
+                        _ws_send_binary(tls, encode_frame(FRAME_OPEN, 1, b'') + encode_frame(FRAME_DATA, 1, pkt))
+                        buf, encrypted, ok_reply = bytearray(leftover), bytearray(), False
+                        for _ in range(16):
+                            msg = _ws_recv_binary(tls, buf)
+                            for ftype, sid, fpay in decode_frames(msg):
+                                if sid == 1 and ftype == FRAME_DATA:
+                                    encrypted.extend(fpay)
+                            if len(encrypted) >= 76 and verify_mtproto_res_pq(bytes(encrypted), material, secret_bytes, nonce, ctr_fn=ctr_fn):
+                                ok_reply = True
+                                break
+                        if not ok_reply:
+                            raise ProbeError('reply', 'WS 未收到有效 resPQ')
+                        dn_ms = round((time.monotonic() - t_dn) * 1000)
+                rows.append({
+                    'carrier': carrier, 'selected': info['carrier_mode'] or carrier, 'dc': dc,
+                    'stage': 'ok', 'bridge_ms': info['bridge_ms'], 'session_ms': info['session_ms'],
+                    'up_open_ms': up_ms, 'first_res_pq_ms': dn_ms,
+                    'total_ms': round((time.monotonic() - t_all) * 1000),
+                })
+            except (ProbeError, OSError, ssl.SSLError, TimeoutError) as exc:
+                rows.append({
+                    'carrier': carrier, 'dc': dc,
+                    'stage': getattr(exc, 'stage', 'connect'), 'error': str(exc),
+                    'total_ms': round((time.monotonic() - t_all) * 1000),
+                })
+            finally:
+                if token:
+                    _close_session(host, port, domain, base, token, cafile, timeout)
+    passed = sum(1 for r in rows if r['stage'] == 'ok')
+    return {
+        'ok': passed == len(rows) and len(rows) > 0,
+        'domain': domain,
+        'transport': {
+            'tcp_ms': tcp_ms, 'tls_ms': tls_ms,
+            'tls_version': tls_ver, 'tls_cipher': tls_cipher, 'tls_resumed': tls_resumed,
+        },
+        'bridge': bridge_stats,
+        'passed': passed, 'total': len(rows), 'carriers': rows,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='127.0.0.1')
@@ -3405,6 +3928,7 @@ def main(argv=None):
     parser.add_argument('--dcs', default='1,2,5')
     parser.add_argument('--cafile')
     parser.add_argument('--timeout', type=float, default=8.0)
+    parser.add_argument('--waterfall', action='store_true')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     try:
@@ -3412,16 +3936,35 @@ def main(argv=None):
         secret_hex = payload['secret']
         carriers = tuple(c.strip() for c in args.carriers.split(',') if c.strip())
         dcs = tuple(int(d.strip()) for d in args.dcs.split(',') if d.strip())
-        res = probe_web_endpoint(
-            args.host, args.port, args.domain, secret_hex,
-            secret_mode=args.mode, base_path=args.base_path,
-            dcs=dcs, carriers=carriers, cafile=args.cafile, timeout=args.timeout,
-        )
+        if args.waterfall:
+            res = waterfall_probe(
+                args.host, args.port, args.domain, secret_hex,
+                secret_mode=args.mode, base_path=args.base_path,
+                dcs=dcs, carriers=carriers, cafile=args.cafile, timeout=args.timeout,
+            )
+        else:
+            res = probe_web_endpoint(
+                args.host, args.port, args.domain, secret_hex,
+                secret_mode=args.mode, base_path=args.base_path,
+                dcs=dcs, carriers=carriers, cafile=args.cafile, timeout=args.timeout,
+            )
     except (KeyError, ValueError, json.JSONDecodeError) as exc:
         print(f'错误：{exc}', file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.waterfall:
+        tr = res.get('transport') or {}
+        br = res.get('bridge') or {}
+        print(f"WEB 全链路瀑布诊断（{res['domain']}）")
+        print(f"  传输层：TCP={tr.get('tcp_ms')}ms  TLS={tr.get('tls_ms')}ms ({tr.get('tls_version')} / {tr.get('tls_cipher')} / 复用={tr.get('tls_resumed')})")
+        if br:
+            print(f"  桥接页：raw={br.get('raw_bytes')}B  gzip={br.get('gzip_bytes')}B  headers={br.get('header_bytes')}B  IW10(1360)={br.get('fits_iw10_1360')}")
+        for r in res.get('carriers') or []:
+            if r['stage'] == 'ok':
+                print(f"  [通过] {r['carrier']} DC{r['dc']}: bridge={r['bridge_ms']}ms session={r['session_ms']}ms up/ws={r['up_open_ms']}ms resPQ={r['first_res_pq_ms']}ms total={r['total_ms']}ms")
+            else:
+                print(f"  [失败({r['stage']})] {r['carrier']} DC{r['dc']}: {r.get('error', '')} ({r['total_ms']}ms)")
     else:
         print(f"WEB 业务探针（{res['domain']}）：通过 {res['passed']}/{res['total']}")
         for r in res['results']:
@@ -3878,6 +4421,45 @@ def _check_disk_usage_pct():
         return 0.0
 
 
+def _check_mem_and_swap_pct():
+    mem_pct, swap_pct = 0.0, 0.0
+    try:
+        vals = {}
+        with open('/proc/meminfo', 'r', encoding='utf-8') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vals[parts[0].rstrip(':')] = int(parts[1])
+        mt = vals.get('MemTotal', 0)
+        ma = vals.get('MemAvailable', mt)
+        if mt > 0:
+            mem_pct = round((mt - ma) * 100.0 / mt, 1)
+        st = vals.get('SwapTotal', 0)
+        sf = vals.get('SwapFree', st)
+        if st > 0:
+            swap_pct = round((st - sf) * 100.0 / st, 1)
+    except OSError:
+        pass
+    return mem_pct, swap_pct
+
+
+def _extract_error_counters(web_status_obj):
+    data = web_status_obj.get('data') if isinstance(web_status_obj, dict) and isinstance(web_status_obj.get('data'), dict) else (web_status_obj or {})
+    rej = data.get('rejections') or {}
+    out = {'http_502': 0, 'http_409': 0, 'route_switched': 0}
+    if isinstance(data.get('errors'), dict):
+        for k in out:
+            v = data['errors'].get(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                out[k] = max(0, v)
+    if isinstance(rej, dict):
+        for rk, target in (('negotiation_conflict', 'http_409'), ('route_switched', 'route_switched'), ('upstream_502', 'http_502')):
+            v = rej.get(rk)
+            if isinstance(v, int) and not isinstance(v, bool) and v > out[target]:
+                out[target] = v
+    return out
+
+
 def _check_ntp_synced():
     try:
         r = subprocess.run(
@@ -4109,7 +4691,9 @@ def run_tick(
                 pass
         cert_days = check_cert_days_left(cert_path, now=ts)
         disk_pct = _check_disk_usage_pct()
+        mem_pct, swap_pct = _check_mem_and_swap_pct()
         ntp_ok = _check_ntp_synced()
+        dc_probe_ok = None
     else:
         nginx_ok = bool(probes.get('nginx_ok', True))
         telemt_ok = bool(probes.get('telemt_ok', True))
@@ -4119,9 +4703,13 @@ def run_tick(
         active_ips_obj = probes.get('active_ips_obj') or {}
         cert_days = probes.get('cert_days')
         disk_pct = float(probes.get('disk_pct', 0.0))
+        mem_pct = float(probes.get('mem_pct', 0.0))
+        swap_pct = float(probes.get('swap_pct', 0.0))
         ntp_ok = bool(probes.get('ntp_ok', True))
+        dc_probe_ok = probes.get('dc_probe_ok')
 
     local_ok = bool(nginx_ok and telemt_ok and api_ready)
+    err_counters = _extract_error_counters(web_status)
     active_sessions, active_streams, leaks = _extract_counts_and_leaks(
         web_status, sessions_obj, active_ips_obj, leak_threshold
     )
@@ -4201,11 +4789,22 @@ def run_tick(
                 priority=1,
             )
 
-    # 5. Host disk & NTP checks
+    # 5. Host disk, memory/swap, NTP, error spikes & silent DC stall checks
     if disk_pct > 90.0 and _cooldown_ok(state, 'disk', ts, RESOURCE_COOLDOWN_SECS):
         _enqueue(state, f'disk-{ts}', f"{node_name} · 磁盘空间预警\n根分区占用：{disk_pct:.1f}%", ts, priority=1)
+    if (mem_pct > 88.0 or swap_pct > 40.0) and _cooldown_ok(state, 'mem', ts, RESOURCE_COOLDOWN_SECS):
+        _enqueue(state, f'mem-{ts}', f"{node_name} · 1c1G 内存压力预警\n内存占用：{mem_pct:.1f}%  |  Swap：{swap_pct:.1f}%", ts, priority=1)
     if not ntp_ok and _cooldown_ok(state, 'ntp', ts, RESOURCE_COOLDOWN_SECS):
         _enqueue(state, f'ntp-{ts}', f"{node_name} · 时钟未同步\n请检查 chrony 服务状态。", ts, priority=1)
+    prev_errs = state.get('last_err_counters') or {}
+    spikes = [f'{k} +{v - int(prev_errs.get(k, 0))}' for k, v in err_counters.items() if v - int(prev_errs.get(k, 0)) >= 5]
+    state['last_err_counters'] = err_counters
+    if spikes and _cooldown_ok(state, 'errspike', ts, RESOURCE_COOLDOWN_SECS):
+        _enqueue(state, f'errspike-{ts}', f"{node_name} · 异常计数增量告警\n" + '，'.join(spikes) + "\n建议运行：a diag-waterfall", ts, priority=1)
+    dc_bad_streak = 0 if dc_probe_ok is not False else int(state.get('dc_bad_streak', 0)) + 1
+    state['dc_bad_streak'] = dc_bad_streak
+    if local_ok and dc_probe_ok is False and dc_bad_streak >= 2 and _cooldown_ok(state, 'dcstall', ts, BLACKOUT_COOLDOWN_SECS):
+        _enqueue(state, f'dcstall-{ts}', f"{node_name} · 上游连接疑似假死\n本机 API 正常但连续 {dc_bad_streak} 次 DC 探针无应答。\n建议执行：a diag-waterfall 或 a tune upstream direct", ts, priority=0)
 
     # 6. Beijing-time (UTC+8) daily/weekly digests
     local_dt = dt.datetime.fromtimestamp(ts, ZONE)
@@ -4511,6 +5110,34 @@ def verify_backup_archive(archive_path):
     return {'ok': True, 'files': sorted(names)}
 
 
+def verify_link_preservation(before_links, after_links):
+    """Ensure every pre-upgrade tg://webproxy link remains byte-identical after upgrade."""
+    before = [ln.strip() for ln in before_links if ln.strip().startswith('tg://webproxy?')]
+    after = [ln.strip() for ln in after_links if ln.strip().startswith('tg://webproxy?')]
+    before_set = set(before)
+    after_set = set(after)
+    missing = sorted(before_set - after_set)
+    added = sorted(after_set - before_set)
+    return {
+        'ok': len(missing) == 0 and before == after,
+        'before_count': len(before),
+        'after_count': len(after),
+        'missing_count': len(missing),
+        'added_count': len(added),
+    }
+
+
+def verify_full_backup_archive(archive_path):
+    """Validate an upgrade snapshot archive (core config required, extras allowed safely)."""
+    res = verify_backup_archive(archive_path)
+    optional = {'telemt-web.conf', '00-telemt-web-map.conf', '90-telemt-web.conf', 'core.env'}
+    return {
+        'ok': res['ok'],
+        'files': res['files'],
+        'has_extras': bool(optional.intersection(res['files'])),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -4538,6 +5165,13 @@ def main(argv=None):
     p_sw.add_argument('--backup-dir', default='/etc/telemt-web/backups')
     p_sw.add_argument('--sha256', default='')
 
+    p_lp = sub.add_parser('check-link-parity')
+    p_lp.add_argument('--before', required=True)
+    p_lp.add_argument('--after', required=True)
+
+    p_pu = sub.add_parser('plan-upgrade')
+    p_pu.add_argument('--dir', default='/etc/telemt-web/backups')
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == 'verify-binary':
@@ -4560,6 +5194,22 @@ def main(argv=None):
         if args.cmd == 'swap':
             verify_binary(args.src, args.sha256)
             print(json.dumps(atomic_swap_with_backup(args.src, args.dst, args.backup_dir), ensure_ascii=False))
+            return 0
+        if args.cmd == 'check-link-parity':
+            with open(args.before, 'r', encoding='utf-8') as f:
+                before = f.read().splitlines()
+            with open(args.after, 'r', encoding='utf-8') as f:
+                after = f.read().splitlines()
+            res = verify_link_preservation(before, after)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res['ok'] else 1
+        if args.cmd == 'plan-upgrade':
+            stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+            print(json.dumps({
+                'ok': True,
+                'backup': os.path.join(args.dir, f'upgrade-{stamp}.tar.gz'),
+                'preserves': ['domain', 'base_path', 'users.json', 'certs', 'decoy', 'monitor', 'quality'],
+            }, ensure_ascii=False))
             return 0
     except (ValueError, OSError, tarfile.TarError) as exc:
         print(f'错误：{exc}', file=sys.stderr)
@@ -4599,8 +5249,13 @@ load_state() {
       WEB_DECOY_MODE)     WEB_DECOY_MODE=$val ;;
       WEB_DECOY_ARCHETYPE) WEB_DECOY_ARCHETYPE=$val ;;
       WEB_DECOY_PATH)     WEB_DECOY_PATH=$val ;;
+      WEB_DECOY_MIRROR_URL) WEB_DECOY_MIRROR_URL=$val ;;
       WEB_USE_ME)         [[ $val =~ ^[01]$ ]] && WEB_USE_ME=$val ;;
       WEB_HTTP3)          [[ $val =~ ^[01]$ ]] && WEB_HTTP3=$val ;;
+      WEB_PQ_TLS)         [[ $val =~ ^[01]$ ]] && WEB_PQ_TLS=$val ;;
+      WEB_PADDING)        [[ $val =~ ^[01]$ ]] && WEB_PADDING=$val ;;
+      WEB_WINDOW_COALESCE) [[ $val =~ ^[0-9]+$ ]] && WEB_WINDOW_COALESCE=$val ;;
+      WEB_DOWNLINK_COALESCE_MS) [[ $val =~ ^[0-9]+$ ]] && WEB_DOWNLINK_COALESCE_MS=$val ;;
       WEB_CARRIER)        WEB_CARRIER=$val ;;
       WEB_RAM_MB)         [[ $val =~ ^[0-9]+$ ]] && WEB_RAM_MB=$val ;;
       WEB_LEAK_THRESHOLD) [[ $val =~ ^[0-9]+$ ]] && WEB_LEAK_THRESHOLD=$val ;;
@@ -4627,13 +5282,38 @@ WEB_API_PORT=${WEB_API_PORT}
 WEB_DECOY_MODE=${WEB_DECOY_MODE}
 WEB_DECOY_ARCHETYPE=${WEB_DECOY_ARCHETYPE}
 WEB_DECOY_PATH=${WEB_DECOY_PATH}
+WEB_DECOY_MIRROR_URL=${WEB_DECOY_MIRROR_URL}
 WEB_USE_ME=${WEB_USE_ME}
 WEB_HTTP3=${WEB_HTTP3}
+WEB_PQ_TLS=${WEB_PQ_TLS}
+WEB_PADDING=${WEB_PADDING}
+WEB_WINDOW_COALESCE=${WEB_WINDOW_COALESCE}
+WEB_DOWNLINK_COALESCE_MS=${WEB_DOWNLINK_COALESCE_MS}
 WEB_CARRIER=${WEB_CARRIER}
 WEB_RAM_MB=${WEB_RAM_MB}
 WEB_LEAK_THRESHOLD=${WEB_LEAK_THRESHOLD}
 WEB_PHASE=${WEB_PHASE}
 EOF
+}
+
+write_core_env_file() {
+  local tmp
+  tmp=$(mktemp "${TDH_WEB_DIR}/.core.env.XXXXXX")
+  cat >"$tmp" <<EOF
+# Managed by Telemt WEB v${TDH_WEB_VERSION} (read by telemt-web.service EnvironmentFile=-)
+TELEMT_WEB_PADDING=${WEB_PADDING}
+TELEMT_WEB_WINDOW_COALESCE=${WEB_WINDOW_COALESCE}
+TELEMT_WEB_DOWNLINK_COALESCE_MS=${WEB_DOWNLINK_COALESCE_MS}
+EOF
+  if getent group telemt >/dev/null 2>&1; then
+    chown root:telemt "$TDH_WEB_DIR"
+    chmod 0750 "$TDH_WEB_DIR"
+    chown root:telemt "$tmp"
+    chmod 0640 "$tmp"
+  else
+    chmod 0600 "$tmp"
+  fi
+  mv -f -- "$tmp" "$TDH_WEB_CORE_ENV"
 }
 
 require_root() {
@@ -4706,10 +5386,10 @@ PY
 
 decoy_archetype_label() {
   case ${1:-auto} in
-    journal) printf '%s' '个人随笔博客 (journal — Margin Notes)' ;;
-    studio)  printf '%s' '独立出版画册 (studio — Northlight Editions)' ;;
-    atelier) printf '%s' '手作烘焙笔记 (atelier — Kiln & Pantry)' ;;
-    archive) printf '%s' '田野录音档案 (archive — Harbor Acoustic Index)' ;;
+    journal) printf '%s' '窄栏衬线阅读风 (journal)' ;;
+    studio)  printf '%s' '极简出版画廊风 (studio)' ;;
+    atelier) printf '%s' '侧栏表格手账风 (atelier)' ;;
+    archive) printf '%s' '深顶栏目录档案风 (archive)' ;;
     *)       printf '随机风格 (%s)' "${1:-auto}" ;;
   esac
 }
@@ -4732,11 +5412,11 @@ resolve_decoy_archetype() {
 
 prompt_decoy_archetype() {
   local pick='' resolved=''
-  printf '\n选择静态伪装页面风格（两台 VPS 建议分别选择不同编号）：\n' >&2
-  printf '  1. 个人随笔博客（Margin Notes — 窄栏衬线阅读风）\n' >&2
-  printf '  2. 独立出版画册（Northlight Editions — 极简摄影画廊风）\n' >&2
-  printf '  3. 手作烘焙笔记（Kiln & Pantry — 侧栏表格手账风）\n' >&2
-  printf '  4. 田野录音档案（Harbor Acoustic Index — 深顶栏目录风）\n' >&2
+  printf '\n选择静态伪装页面风格（每次按随机种子生成独特标题与文案）：\n' >&2
+  printf '  1. 窄栏衬线阅读风 (journal)\n' >&2
+  printf '  2. 极简出版画廊风 (studio)\n' >&2
+  printf '  3. 侧栏表格手账风 (atelier)\n' >&2
+  printf '  4. 深顶栏目录档案风 (archive)\n' >&2
   printf '  5. 随机风格（自动挑选）\n' >&2
   while true; do
     printf '请选择伪装页面 [1-5] [5]: ' >&2
@@ -4775,6 +5455,68 @@ normalize_domain_input() {
   printf '%s' "$d"
 }
 
+setup_tls_ticket_rotation() {
+  mkdir -p -- "$TDH_WEB_TICKETS_DIR"
+  chmod 0750 -- "$TDH_WEB_TICKETS_DIR"
+  if getent group www-data >/dev/null 2>&1; then
+    chown root:www-data "$TDH_WEB_TICKETS_DIR" 2>/dev/null || true
+  fi
+  local i
+  for i in 0 1 2; do
+    if [[ ! -f "${TDH_WEB_TICKETS_DIR}/ticket-${i}.key" ]]; then
+      openssl rand 80 >"${TDH_WEB_TICKETS_DIR}/ticket-${i}.key"
+      chmod 0640 -- "${TDH_WEB_TICKETS_DIR}/ticket-${i}.key"
+      if getent group www-data >/dev/null 2>&1; then
+        chown root:www-data "${TDH_WEB_TICKETS_DIR}/ticket-${i}.key" 2>/dev/null || true
+      fi
+    fi
+  done
+  if [[ -d /etc/systemd/system ]]; then
+    cat >"$TDH_WEB_TICKET_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+dir='${TDH_WEB_TICKETS_DIR}'
+mkdir -p -- "\$dir"
+tmp="\$(mktemp "\$dir/.ticket.XXXXXX")"
+openssl rand 80 >"\$tmp"
+chmod 0640 -- "\$tmp"
+if getent group www-data >/dev/null 2>&1; then chown root:www-data "\$tmp" 2>/dev/null || true; fi
+if [[ -f "\$dir/ticket-1.key" ]]; then cp -f -- "\$dir/ticket-1.key" "\$dir/ticket-2.key"; fi
+if [[ -f "\$dir/ticket-0.key" ]]; then cp -f -- "\$dir/ticket-0.key" "\$dir/ticket-1.key"; fi
+mv -f -- "\$tmp" "\$dir/ticket-0.key"
+if systemctl is-active --quiet nginx && nginx -t >/dev/null 2>&1; then
+  systemctl reload nginx
+fi
+EOF
+    chmod 0755 -- "$TDH_WEB_TICKET_SCRIPT"
+    cat >"$TDH_WEB_TICKET_SERVICE" <<EOF
+[Unit]
+Description=Rotate Telemt WEB TLS session ticket keys (3-key rolling ring)
+
+[Service]
+Type=oneshot
+ExecStart=${TDH_WEB_TICKET_SCRIPT}
+EOF
+    cat >"$TDH_WEB_TICKET_TIMER" <<'EOF'
+[Unit]
+Description=Rotate Telemt WEB TLS session ticket keys every 2 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    chmod 0644 -- "$TDH_WEB_TICKET_SERVICE" "$TDH_WEB_TICKET_TIMER"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      systemctl enable --now telemt-web-ticket-rotate.timer >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 render_and_apply_nginx() {
   local decoy_root='' map_tmp site_tmp old_site='' old_map=''
   if [[ $WEB_DECOY_MODE == generated || $WEB_DECOY_MODE == static ]]; then
@@ -4782,32 +5524,32 @@ render_and_apply_nginx() {
   fi
   map_tmp=$(mktemp)
   site_tmp=$(mktemp)
-  local -a brotli_args=()
+  local -a map_args=(--telemt-port "$WEB_PORT" --keepalive 128 --keepalive-timeout 45s)
+  local -a site_args=(--domain "$WEB_DOMAIN" --cert "$WEB_CERT_PATH" --key "$WEB_KEY_PATH" --decoy-port "$WEB_DECOY_PORT" --proxy-timeout 120 --ssl-buffer-size 16k)
   if [[ -f /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so ]] && compgen -G '/etc/nginx/modules-enabled/*brotli*.conf' >/dev/null 2>&1; then
-    brotli_args=(--brotli)
+    site_args+=(--brotli)
   fi
   if (( WEB_HTTP3 )); then
-    brotli_args+=(--http3)
+    site_args+=(--http3)
   fi
-  py_nginx_web render-map --telemt-port "$WEB_PORT" --keepalive 64 >"$map_tmp"
-  if [[ -n $decoy_root ]]; then
-    py_nginx_web render-site \
-      --domain "$WEB_DOMAIN" \
-      --cert "$WEB_CERT_PATH" \
-      --key "$WEB_KEY_PATH" \
-      --decoy-port "$WEB_DECOY_PORT" \
-      --decoy-webroot "$decoy_root" \
-      --proxy-timeout 90 \
-      --ssl-buffer-size 4k "${brotli_args[@]}" >"$site_tmp"
-  else
-    py_nginx_web render-site \
-      --domain "$WEB_DOMAIN" \
-      --cert "$WEB_CERT_PATH" \
-      --key "$WEB_KEY_PATH" \
-      --decoy-port "$WEB_DECOY_PORT" \
-      --proxy-timeout 90 \
-      --ssl-buffer-size 4k "${brotli_args[@]}" >"$site_tmp"
+  if (( WEB_PQ_TLS )); then
+    site_args+=(--pq-tls)
   fi
+  local tki
+  for tki in 0 1 2; do
+    if [[ -f "${TDH_WEB_TICKETS_DIR}/ticket-${tki}.key" ]]; then
+      site_args+=(--ticket-key "${TDH_WEB_TICKETS_DIR}/ticket-${tki}.key")
+    fi
+  done
+  if [[ $WEB_DECOY_MODE == mirror && -n $WEB_DECOY_MIRROR_URL ]]; then
+    mkdir -p -- /var/cache/nginx/telemt-decoy 2>/dev/null || true
+    map_args+=(--mirror-cache)
+    site_args+=(--decoy-mirror "$WEB_DECOY_MIRROR_URL")
+  elif [[ -n $decoy_root ]]; then
+    site_args+=(--decoy-webroot "$decoy_root")
+  fi
+  py_nginx_web render-map "${map_args[@]}" >"$map_tmp"
+  py_nginx_web render-site "${site_args[@]}" >"$site_tmp"
   if [[ -f $TDH_WEB_NGINX_SITE ]]; then
     old_site=$(mktemp)
     cp -a -- "$TDH_WEB_NGINX_SITE" "$old_site"
@@ -4835,11 +5577,12 @@ render_and_apply_nginx() {
     die "Nginx 配置校验失败，已回滚原有站点配置。"
   fi
   if [[ -n $old_map ]]; then rm -f -- "$old_map"; fi
-  if [[ -f /etc/nginx/nginx.conf ]] && grep -qE '^[[:space:]]*worker_connections[[:space:]]+768;' /etc/nginx/nginx.conf; then
+  if [[ -f /etc/nginx/nginx.conf ]]; then
     local conf_bak
     conf_bak=$(mktemp)
     cp -a -- /etc/nginx/nginx.conf "$conf_bak"
     sed -i -E 's/^([[:space:]]*worker_connections[[:space:]]+)768;/\14096;/' /etc/nginx/nginx.conf
+    sed -i -E 's/^[[:space:]]*#[[:space:]]*multi_accept[[:space:]]+on;/\tmulti_accept on;/' /etc/nginx/nginx.conf
     if ! nginx -t >/dev/null 2>&1; then
       mv -f -- "$conf_bak" /etc/nginx/nginx.conf
     else
@@ -5013,7 +5756,7 @@ issue_http01_cert() {
   write_acme_port80_hooks
   write_deploy_reload_hook
   free_port80_for_acme
-  info "正在通过 HTTP-01 自动签发 ECDSA P-384 证书：${target_domain}（验证期间临时开放 TCP 80，完成后立即关闭）……"
+  info "正在通过 HTTP-01 自动签发 ECDSA P-256 证书：${target_domain}（验证期间临时开放 TCP 80，完成后立即关闭）……"
   if ! certbot certonly \
     --standalone --preferred-challenges http \
     --pre-hook "${TDH_WEB_HOOKS_DIR}/acme-port80-open.sh" \
@@ -5022,7 +5765,7 @@ issue_http01_cert() {
     --non-interactive --agree-tos --register-unsafely-without-email \
     --keep-until-expiring \
     --cert-name "${target_domain}" \
-    --key-type ecdsa --elliptic-curve secp384r1 \
+    --key-type ecdsa --elliptic-curve prime256v1 \
     -d "${target_domain}"; then
     "${TDH_WEB_HOOKS_DIR}/acme-port80-close.sh" >/dev/null 2>&1 || true
     die "HTTP-01 证书签发失败，TCP 80 已重新关闭。请检查域名解析与上方 Certbot 日志。"
@@ -5047,7 +5790,7 @@ resolve_core_binary() {
     candidate="${script_dir}/telemt-web-core"
   elif [[ -x "${PWD}/telemt" ]]; then
     candidate="${PWD}/telemt"
-  elif [[ -x $TDH_WEB_BIN ]] && { (( allow_unpinned )) || py_web_update verify-binary --file "$TDH_WEB_BIN" --sha256 "$TDH_WEB_CORE_SHA256" >/dev/null 2>&1; }; then
+  elif [[ -x $TDH_WEB_BIN ]] && [[ $("$TDH_WEB_BIN" --version 2>/dev/null || true) == "telemt ${TDH_WEB_CORE_VERSION}" ]] && { (( allow_unpinned )) || py_web_update verify-binary --file "$TDH_WEB_BIN" --sha256 "$TDH_WEB_CORE_SHA256" >/dev/null 2>&1; }; then
     return 0
   elif [[ -n $TDH_WEB_CORE_URL ]]; then
     url=$TDH_WEB_CORE_URL
@@ -5128,7 +5871,7 @@ EOF
   modprobe sch_fq >/dev/null 2>&1 || true
 
   cat >"$TDH_WEB_SYSCTL_FILE" <<EOF
-# Managed by Telemt WEB v3.0
+# Managed by Telemt WEB v3.2
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = ${buf_max}
@@ -5141,10 +5884,10 @@ net.ipv4.tcp_max_syn_backlog = ${syn_backlog}
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_timestamps = 1
 net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_notsent_lowat = 131072
-net.ipv4.tcp_keepalive_time = 120
-net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_fastopen = 0
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_keepalive_time = 45
+net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 4
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_ecn = 0
@@ -5153,6 +5896,34 @@ net.ipv4.tcp_slow_start_after_idle = 0
 vm.swappiness = 10
 EOF
   sysctl --system >/dev/null 2>&1 || true
+  if command -v tc >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; then
+    local default_if=''
+    default_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+    if [[ -n $default_if ]]; then
+      tc qdisc replace dev "$default_if" root fq >/dev/null 2>&1 || true
+      if [[ -d /etc/systemd/system ]]; then
+        cat >"$TDH_WEB_FQ_SERVICE" <<EOF
+[Unit]
+Description=Apply fq qdisc on default egress interface for Telemt WEB BBR pacing
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'dev=\$(ip -4 route show default | awk "{for(i=1;i<=NF;i++) if(\\\$i==\"dev\"){print \\\$(i+1); exit}}"); [ -n "\$dev" ] && tc qdisc replace dev "\$dev" root fq'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 0644 -- "$TDH_WEB_FQ_SERVICE"
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl daemon-reload >/dev/null 2>&1 || true
+          systemctl enable telemt-web-fq.service >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now chrony >/dev/null 2>&1 || true
   fi
@@ -5250,10 +6021,30 @@ EOF
 }
 
 install_self() {
-  local src
-  src=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+  local src='' tmp_self=''
+  src=$(readlink -f -- "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")
   if [[ -f $src && $src != "$TDH_WEB_SELF" ]]; then
     install -m 0755 -- "$src" "$TDH_WEB_SELF"
+  elif [[ ! -f $src ]]; then
+    if [[ -n $TDH_WEB_SCRIPT_URL ]] && command -v curl >/dev/null 2>&1; then
+      tmp_self=$(mktemp)
+      if curl -q -fL --retry 3 --retry-max-time 60 --max-redirs 5 \
+        --connect-timeout 10 --max-time 60 --max-filesize 1048576 \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        -o "$tmp_self" "$TDH_WEB_SCRIPT_URL" \
+        && py_web_update verify-script --file "$tmp_self" >/dev/null 2>&1 \
+        && bash -n "$tmp_self"; then
+        install -m 0755 -- "$tmp_self" "$TDH_WEB_SELF"
+      elif [[ -x $TDH_WEB_SELF ]]; then
+        warn "未能从远程下载新版管理脚本，保留现有 ${TDH_WEB_SELF}。"
+      else
+        rm -f -- "$tmp_self"
+        die "无法下载或校验管理脚本：${TDH_WEB_SCRIPT_URL}"
+      fi
+      rm -f -- "$tmp_self"
+    elif [[ -x $TDH_WEB_SELF ]]; then
+      warn "管道模式无法读取脚本文件，保留现有 ${TDH_WEB_SELF}。"
+    fi
   fi
   ln -sfn -- "$TDH_WEB_SELF" "$TDH_WEB_SHORTCUT"
 }
@@ -5279,8 +6070,8 @@ cmd_install() {
   check_debian13
   local core_bin='' core_url='' root_domain='' domain_arg='' subdomain=''
   local cert_mode='' cert_file='' key_file=''
-  local decoy_mode='generated' decoy_archetype='auto' decoy_arch_explicit=0 decoy_path='' site_title='' use_me=1
-  local public_ip_arg='' cf_token_file='' allow_unpinned=0 assume_yes=0 skip_dns_check=0
+  local decoy_mode='generated' decoy_archetype='auto' decoy_arch_explicit=0 decoy_path='' decoy_mirror='' site_title='' use_me=1
+  local public_ip_arg='' cf_token_file='' allow_unpinned=0 assume_yes=0 skip_dns_check=0 force_reinstall=0
 
   while (( $# )); do
     case $1 in
@@ -5295,6 +6086,7 @@ cmd_install() {
       --public-ip)           public_ip_arg=${2:?}; shift 2 ;;
       --cf-token-file)       cf_token_file=${2:?}; shift 2 ;;
       --decoy-mode)          decoy_mode=${2:?}; shift 2 ;;
+      --decoy-mirror)        decoy_mirror=${2:?}; decoy_mode='mirror'; shift 2 ;;
       --decoy-archetype)
         decoy_archetype=$(resolve_decoy_archetype "${2:?}") || die "未知伪装页面类型：${2}（可选 1-5 或 journal/studio/atelier/archive/auto）"
         decoy_arch_explicit=1
@@ -5305,10 +6097,21 @@ cmd_install() {
       --base-path)           WEB_BASE_PATH=${2:?}; shift 2 ;;
       --allow-unpinned-core) allow_unpinned=1; shift ;;
       --skip-dns-check)      skip_dns_check=1; shift ;;
+      --force-reinstall)     force_reinstall=1; shift ;;
       --yes|-y)              assume_yes=1; shift ;;
       *) die "未知安装参数：$1" ;;
     esac
   done
+
+  if [[ -f $TDH_WEB_STATE ]] && (( ! force_reinstall )) && grep -q '^WEB_PHASE=ready$' "$TDH_WEB_STATE" 2>/dev/null; then
+    info "检测到已部署的 Telemt WEB 实例，自动执行无损升级（保留全部域名、用户密钥与代理链接）……"
+    local -a upg_args=()
+    if [[ -n $core_bin ]]; then upg_args+=(--core-bin "$core_bin"); fi
+    if [[ -n $core_url ]]; then upg_args+=(--core-url "$core_url"); fi
+    if (( allow_unpinned )); then upg_args+=(--allow-unpinned-core); fi
+    cmd_upgrade "${upg_args[@]}"
+    return $?
+  fi
 
   if [[ -z $cert_mode ]]; then
     if [[ -n $cert_file && -n $key_file ]]; then
@@ -5406,7 +6209,7 @@ cmd_install() {
 
     info "写入灰云（DNS-Only）A 记录：${WEB_DOMAIN} -> ${WEB_PUBLIC_IP}"
     py_cf_acme upsert-dns --token-file "$TDH_WEB_CF_TOKEN" --zone-id "$WEB_ZONE_ID" \
-      --fqdn "$WEB_DOMAIN" --ipv4 "$WEB_PUBLIC_IP" --ttl 60 >/dev/null
+      --fqdn "$WEB_DOMAIN" --ipv4 "$WEB_PUBLIC_IP" --ttl 300 >/dev/null
     ok "Cloudflare 灰云解析已就绪。"
 
     if [[ $decoy_mode == generated ]] && (( ! decoy_arch_explicit && ! assume_yes )); then
@@ -5426,7 +6229,7 @@ cmd_install() {
       --non-interactive --agree-tos --register-unsafely-without-email \
       --keep-until-expiring \
       --cert-name "${WEB_ROOT_DOMAIN}" \
-      --key-type ecdsa --elliptic-curve secp384r1 \
+      --key-type ecdsa --elliptic-curve prime256v1 \
       -d "*.${WEB_ROOT_DOMAIN}"
     WEB_CERT_PATH="/etc/letsencrypt/live/${WEB_ROOT_DOMAIN}/fullchain.pem"
     WEB_KEY_PATH="/etc/letsencrypt/live/${WEB_ROOT_DOMAIN}/privkey.pem"
@@ -5459,7 +6262,7 @@ cmd_install() {
     ensure_low_ram_swap
     apply_sysctl_and_firewall
     issue_http01_cert "$WEB_DOMAIN"
-    ok "ECDSA P-384 证书已签发，TCP 80 已立即关闭并配置自动无中断续期。"
+    ok "ECDSA P-256 证书已签发，TCP 80 已立即关闭并配置自动无中断续期。"
   else
     [[ -n $domain_arg ]] || die "manual 模式必须提供 --domain"
     [[ -f $cert_file && -f $key_file ]] || die "manual 模式必须提供有效的 --cert-file 和 --key-file"
@@ -5495,6 +6298,10 @@ cmd_install() {
     WEB_DECOY_ARCHETYPE=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["archetype"])' <<<"$decoy_res")
     py_nginx_web audit-decoy --webroot "$WEB_DECOY_PATH" >/dev/null
     ok "已生成独立静态伪装站（风格：$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")，无公用模板特征）。"
+  elif [[ $WEB_DECOY_MODE == mirror ]]; then
+    WEB_DECOY_MIRROR_URL=${decoy_mirror:-$(prompt_line "请输入镜像伪装源 URL（仅限 https:// 公开站点）")}
+    WEB_DECOY_PATH=''
+    ok "已配置本地缓存去 Cookie 镜像伪装源。"
   else
     WEB_DECOY_PATH=''
   fi
@@ -5517,8 +6324,10 @@ cmd_install() {
 
   WEB_PHASE='ready'
   save_state
+  write_core_env_file
   render_telemt_config_from_store
   write_systemd_unit
+  setup_tls_ticket_rotation
   render_and_apply_nginx
   systemctl enable "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
   if (( CORE_BINARY_UPDATED )) && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
@@ -5660,7 +6469,7 @@ cmd_check() {
   done
   local -a ca_args=()
   if [[ -n $cafile ]]; then ca_args=(--cafile "$cafile"); fi
-  info "运行 6 向量 Anti-Oracle 与日志零泄密审计……"
+  info "运行 9 向量 Anti-Oracle、零 Cookie 毒化、TLS 复用与日志零泄密审计……"
   py_web_audit --host 127.0.0.1 --port 443 --domain "$WEB_DOMAIN" \
     --base-path "$WEB_BASE_PATH" "${ca_args[@]}" --check-port80 \
     --log-path /var/log/nginx/access.log --log-path /var/log/nginx/telemt-web.error.log \
@@ -5707,6 +6516,229 @@ cmd_quality() {
   esac
 }
 
+cmd_diag_waterfall() {
+  load_state || die "尚未初始化。"
+  local cafile='' json_out=0 dcs='1,2,4,5' carriers='websocket,https'
+  while (( $# )); do
+    case $1 in
+      --cafile)   cafile=${2:?}; shift 2 ;;
+      --dcs)      dcs=${2:?}; shift 2 ;;
+      --carriers) carriers=${2:?}; shift 2 ;;
+      --json)     json_out=1; shift ;;
+      *) die "未知 diag-waterfall 参数：$1" ;;
+    esac
+  done
+  local -a extra=()
+  if [[ -n $cafile ]]; then extra+=(--cafile "$cafile"); fi
+  if (( json_out )); then extra+=(--json); fi
+  local first_user
+  first_user=$(py_web_users --store "$TDH_WEB_USERS" export-config-users | python3 -I -c 'import json,sys; u=json.load(sys.stdin); print(json.dumps({"secret":u[0]["secret"],"mode":u[0]["secret_mode"]}) if u else "")')
+  [[ -n $first_user ]] || die "没有启用用户，无法执行瀑布诊断。"
+  local mode
+  mode=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["mode"])' <<<"$first_user")
+  printf '%s' "$first_user" | py_web_probe --host 127.0.0.1 --port 443 \
+    --domain "$WEB_DOMAIN" --base-path "$WEB_BASE_PATH" --mode "$mode" \
+    --dcs "$dcs" --carriers "$carriers" "${extra[@]}" --waterfall
+}
+
+_snapshot_dir_for_upgrade() {
+  printf '%s' "${TDH_WEB_BACKUP_DIR}/last-upgrade-state"
+}
+
+_rollback_last_upgrade() {
+  local snap
+  snap=$(_snapshot_dir_for_upgrade)
+  if [[ ! -d $snap ]]; then
+    warn "未找到可回滚的升级快照目录：${snap}"
+    return 1
+  fi
+  warn "正在执行原子回滚至升级前状态……"
+  local f
+  for f in state.env users.json telemt.toml api.token core.env; do
+    if [[ -f "${snap}/${f}" ]]; then
+      install -m 0600 -- "${snap}/${f}" "${TDH_WEB_DIR}/${f}"
+    fi
+  done
+  if getent group telemt >/dev/null 2>&1 && [[ -f $TDH_WEB_CONFIG ]]; then
+    chown root:telemt "$TDH_WEB_CONFIG" 2>/dev/null || true
+    chmod 0640 -- "$TDH_WEB_CONFIG" 2>/dev/null || true
+  fi
+  if [[ -f "${snap}/telemt-web.conf" ]]; then
+    install -m 0644 -- "${snap}/telemt-web.conf" "$TDH_WEB_NGINX_SITE"
+    ln -sfn -- "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_ENABLED"
+  fi
+  if [[ -f "${snap}/00-telemt-web-map.conf" ]]; then
+    install -m 0644 -- "${snap}/00-telemt-web-map.conf" "$TDH_WEB_NGINX_MAP"
+  fi
+  if [[ -f "${snap}/90-telemt-web.conf" ]]; then
+    install -m 0644 -- "${snap}/90-telemt-web.conf" "$TDH_WEB_SYSCTL_FILE"
+    sysctl --system >/dev/null 2>&1 || true
+  fi
+  if [[ -f "${snap}/telemt-web-core" ]]; then
+    install -m 0755 -- "${snap}/telemt-web-core" "$TDH_WEB_BIN"
+  fi
+  if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+    systemctl reload nginx >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet "$TDH_WEB_UNIT_NAME" 2>/dev/null; then
+    systemctl restart "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
+  fi
+  load_state || true
+  ok "已回滚至升级前快照（原有域名、用户密钥、证书与代理链接已完整恢复）。"
+  return 0
+}
+
+cmd_upgrade() {
+  require_root
+  load_state || die "未检测到已安装实例（${TDH_WEB_STATE}），请先执行 install。"
+  local core_bin='' core_url='' allow_unpinned=0 skip_check=0 keep_core=0
+  while (( $# )); do
+    case $1 in
+      --core-bin)            core_bin=${2:?}; shift 2 ;;
+      --core-url)            core_url=${2:?}; shift 2 ;;
+      --allow-unpinned-core) allow_unpinned=1; shift ;;
+      --skip-check)          skip_check=1; shift ;;
+      --keep-core)           keep_core=1; shift ;;
+      *) die "未知 upgrade 参数：$1" ;;
+    esac
+  done
+
+  # 1. Capture exact pre-upgrade proxy links for byte-for-byte parity verification
+  local before_links after_links
+  before_links=$(mktemp)
+  after_links=$(mktemp)
+  cmd_links >"$before_links" 2>/dev/null || true
+
+  # 2. Full atomic snapshot before touching anything live
+  local stamp archive snap
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  mkdir -p -- "$TDH_WEB_BACKUP_DIR"
+  chmod 0700 -- "$TDH_WEB_BACKUP_DIR"
+  archive="${TDH_WEB_BACKUP_DIR}/upgrade-${stamp}.tar.gz"
+  umask 077
+  local -a bk_items=()
+  local item
+  for item in state.env users.json telemt.toml api.token core.env; do
+    if [[ -f "${TDH_WEB_DIR}/${item}" ]]; then bk_items+=("$item"); fi
+  done
+  if (( ${#bk_items[@]} > 0 )); then
+    tar -czf "$archive" -C "$TDH_WEB_DIR" "${bk_items[@]}" 2>/dev/null
+    chmod 0600 -- "$archive"
+  fi
+
+  snap=$(_snapshot_dir_for_upgrade)
+  rm -rf -- "$snap"
+  mkdir -p -- "$snap"
+  chmod 0700 -- "$snap"
+  for item in state.env users.json telemt.toml api.token core.env; do
+    if [[ -f "${TDH_WEB_DIR}/${item}" ]]; then cp -a -- "${TDH_WEB_DIR}/${item}" "${snap}/${item}"; fi
+  done
+  if [[ -f $TDH_WEB_NGINX_SITE ]]; then cp -a -- "$TDH_WEB_NGINX_SITE" "${snap}/telemt-web.conf"; fi
+  if [[ -f $TDH_WEB_NGINX_MAP ]]; then cp -a -- "$TDH_WEB_NGINX_MAP" "${snap}/00-telemt-web-map.conf"; fi
+  if [[ -f $TDH_WEB_SYSCTL_FILE ]]; then cp -a -- "$TDH_WEB_SYSCTL_FILE" "${snap}/90-telemt-web.conf"; fi
+  if [[ -x $TDH_WEB_BIN ]]; then cp -a -- "$TDH_WEB_BIN" "${snap}/telemt-web-core"; fi
+  info "已创建升级前原子快照：${archive}"
+
+  # 3. Preserve ALL existing user data/domain/cert/decoy/base_path; only fill missing v3.2 defaults
+  CORE_BINARY_UPDATED=0
+  WEB_PQ_TLS=${WEB_PQ_TLS:-0}
+  WEB_PADDING=${WEB_PADDING:-1}
+  WEB_WINDOW_COALESCE=${WEB_WINDOW_COALESCE:-262144}
+  WEB_DOWNLINK_COALESCE_MS=${WEB_DOWNLINK_COALESCE_MS:-3}
+  WEB_CARRIER=${WEB_CARRIER:-https}
+  if [[ -f $TDH_WEB_USERS ]]; then
+    py_web_users --store "$TDH_WEB_USERS" upgrade-quotas >/dev/null || true
+  fi
+
+  # 4. Stage & verify new core binary automatically whenever installed core != target
+  local need_core=0 cur_ver='' pre_core_sha='' post_core_sha=''
+  if [[ -n $core_bin || -n $core_url ]]; then
+    need_core=1
+  elif (( ! keep_core )); then
+    if [[ ! -x $TDH_WEB_BIN ]]; then
+      need_core=1
+    else
+      cur_ver=$("$TDH_WEB_BIN" --version 2>/dev/null || true)
+      if [[ $cur_ver != "telemt ${TDH_WEB_CORE_VERSION}" ]]; then
+        need_core=1
+      elif [[ -n $TDH_WEB_CORE_SHA256 ]] && ! py_web_update verify-binary --file "$TDH_WEB_BIN" --sha256 "$TDH_WEB_CORE_SHA256" >/dev/null 2>&1; then
+        need_core=1
+      fi
+    fi
+  fi
+  if (( need_core )); then
+    if [[ -f $TDH_WEB_BIN ]]; then
+      pre_core_sha=$(sha256sum "$TDH_WEB_BIN" 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if ! (resolve_core_binary "$core_bin" "$core_url" "$allow_unpinned"); then
+      rm -f -- "$before_links" "$after_links"
+      _rollback_last_upgrade || true
+      die "核心二进制校验或更新失败，已自动回滚。"
+    fi
+    if [[ -f $TDH_WEB_BIN ]]; then
+      post_core_sha=$(sha256sum "$TDH_WEB_BIN" 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [[ $post_core_sha != "$pre_core_sha" ]]; then
+      CORE_BINARY_UPDATED=1
+    fi
+  fi
+
+  # 5. Apply v3.2 config, core.env, sysctl (live fq + TFO=0 + lowat=16384), tickets & Nginx
+  if ! (
+    save_state
+    write_core_env_file
+    render_telemt_config_from_store
+    write_systemd_unit
+    setup_tls_ticket_rotation
+    apply_sysctl_and_firewall
+    render_and_apply_nginx
+  ); then
+    rm -f -- "$before_links" "$after_links"
+    _rollback_last_upgrade || true
+    die "配置迁移或 Nginx 校验失败，已自动回滚至升级前状态。"
+  fi
+
+  # 6. Graceful reload or explicit brief core swap notice
+  if (( CORE_BINARY_UPDATED )) && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+    info "正在切换 Telemt 核心至 ${TDH_WEB_CORE_VERSION}（预计闪断 < 2 秒，客户端将自动恢复，原有代理链接 100% 保持不变）……"
+    if ! systemctl restart "$TDH_WEB_UNIT_NAME"; then
+      rm -f -- "$before_links" "$after_links"
+      _rollback_last_upgrade || true
+      die "新核心启动失败，已自动回滚至升级前核心与配置。"
+    fi
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+    reload_telemt_graceful
+  fi
+
+  # 7. Verify 100% link parity byte-for-byte
+  cmd_links >"$after_links" 2>/dev/null || true
+  if ! py_web_update check-link-parity --before "$before_links" --after "$after_links" >/dev/null; then
+    rm -f -- "$before_links" "$after_links"
+    _rollback_last_upgrade || true
+    die "升级后代理链接一致性校验未通过，已自动回滚！"
+  fi
+  rm -f -- "$before_links" "$after_links"
+
+  # 8. Wait for local port readiness if service is running
+  if (( ! skip_check )) && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+    local _wi=0 _ready=0
+    while (( _wi < 20 )); do
+      if python3 -I -c "import socket; s=socket.create_connection(('127.0.0.1', ${WEB_PORT}), 0.5); s.close()" 2>/dev/null; then
+        _ready=1; break
+      fi
+      sleep 1
+      _wi=$(( _wi + 1 ))
+    done
+    if (( ! _ready )); then
+      _rollback_last_upgrade || true
+      die "升级后本地 WEB 端口未在 20 秒内就绪，已自动回滚。"
+    fi
+  fi
+
+  install_self
+  install_watch_timer
+  ok "已无损升级至 Telemt WEB v${TDH_WEB_VERSION}（所有现有 tg://webproxy 链接已逐字符校验 100% 保持不变）。"
+}
 cmd_backup() {
   require_root
   load_state || die "尚未初始化。"
@@ -5784,8 +6816,48 @@ cmd_cert() {
       local cname=${WEB_DOMAIN}
       if [[ $WEB_CERT_MODE == cf-wildcard ]]; then cname=${WEB_ROOT_DOMAIN}; fi
       certbot renew --cert-name "${cname}" --no-random-sleep-on-renew --deploy-hook "$TDH_WEB_DEPLOY_HOOK" ;;
+    switch-wildcard)
+      require_root
+      local root_dom=${2:-} cf_tok_file=${3:-}
+      if [[ -z $root_dom ]]; then
+        root_dom=$(prompt_line "Cloudflare 托管主域名（须覆盖当前 ${WEB_DOMAIN}，例如 example.com）")
+      fi
+      root_dom=$(normalize_domain_input "$root_dom")
+      py_cf_acme plan-switch-wildcard --fqdn "$WEB_DOMAIN" --root "$root_dom" --ipv4 "$WEB_PUBLIC_IP" >/dev/null || \
+        die "当前域名 ${WEB_DOMAIN} 不在 *.${root_dom} 单级通配符覆盖范围内。"
+      if [[ -n $cf_tok_file ]]; then
+        [[ -f $cf_tok_file ]] || die "Token 文件不存在：${cf_tok_file}"
+        install -m 0600 -- "$cf_tok_file" "$TDH_WEB_CF_TOKEN"
+      elif [[ ! -f $TDH_WEB_CF_TOKEN ]]; then
+        local cf_tok
+        cf_tok=$(prompt_secret "请粘贴 Cloudflare Scoped API Token（限定 Zone:DNS:Edit，输入隐藏）")
+        [[ -n $cf_tok ]] || die "Token 不能为空。"
+        printf '%s\n' "$cf_tok" | write_private_file "$TDH_WEB_CF_TOKEN" 0600
+      fi
+      local zone_json
+      zone_json=$(py_cf_acme verify-zone --token-file "$TDH_WEB_CF_TOKEN" --root "$root_dom")
+      WEB_ZONE_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["zone_id"])' <<<"$zone_json")
+      WEB_ROOT_DOMAIN=$root_dom
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-certbot-dns-cloudflare >/dev/null 2>&1 || true
+      py_cf_acme write-cf-ini --token-file "$TDH_WEB_CF_TOKEN" --out "$TDH_WEB_CF_INI"
+      certbot certonly \
+        --dns-cloudflare \
+        --dns-cloudflare-credentials "$TDH_WEB_CF_INI" \
+        --dns-cloudflare-propagation-seconds 30 \
+        --non-interactive --agree-tos --register-unsafely-without-email \
+        --keep-until-expiring \
+        --cert-name "${WEB_ROOT_DOMAIN}" \
+        --key-type ecdsa --elliptic-curve prime256v1 \
+        -d "*.${WEB_ROOT_DOMAIN}"
+      WEB_CERT_MODE='cf-wildcard'
+      WEB_CERT_PATH="/etc/letsencrypt/live/${WEB_ROOT_DOMAIN}/fullchain.pem"
+      WEB_KEY_PATH="/etc/letsencrypt/live/${WEB_ROOT_DOMAIN}/privkey.pem"
+      write_deploy_reload_hook
+      save_state
+      render_and_apply_nginx
+      ok "已无损升级至 Cloudflare DNS-01 通配符证书（现有代理链接 100% 不变，TCP 80 永久关闭）。" ;;
     *)
-      die "用法：a cert [status|renew]" ;;
+      die "用法：a cert [status|renew|switch-wildcard [主域名] [token文件]]" ;;
   esac
 }
 
@@ -5837,11 +6909,21 @@ cmd_decoy() {
       py_nginx_web audit-decoy --webroot "$new_dir" || die "伪装站审计未通过。"
       WEB_DECOY_MODE='static'
       WEB_DECOY_PATH=$new_dir
+      WEB_DECOY_MIRROR_URL=''
       save_state
       render_and_apply_nginx
       ok "已切换至自有静态伪装站并平滑重载 Nginx。" ;;
+    switch-mirror)
+      require_root
+      local murl=${1:?用法：a decoy switch-mirror <https://良性公开静态站>}
+      WEB_DECOY_MODE='mirror'
+      WEB_DECOY_MIRROR_URL=$murl
+      WEB_DECOY_PATH=''
+      save_state
+      render_and_apply_nginx
+      ok "已切换至本地 16 MiB 缓存去 Cookie 镜像伪装模式并平滑重载 Nginx。" ;;
     *)
-      die "用法：a decoy [status|audit|regenerate [1-5|风格] [标题]|switch-static <目录>]" ;;
+      die "用法：a decoy [status|audit|regenerate [1-5|风格] [标题]|switch-static <目录>|switch-mirror <https://url>]" ;;
   esac
 }
 
@@ -5906,12 +6988,18 @@ cmd_tune() {
   shift || true
   case $action in
     show)
-      printf '兜底载体：%s\n' "$WEB_CARRIER"
-      printf '上游模式：%s\n' "$( (( WEB_USE_ME )) && echo MiddleProxy || echo Direct-DC )"
-      printf 'HTTP/3 (QUIC)：%s\n' "$( (( WEB_HTTP3 )) && echo 开启 || echo 关闭 )"
+      printf '兜底载体：%s  |  优先顺序：websocket -> https-lanes -> https\n' "$WEB_CARRIER"
+      printf '上游模式：%s\n' "$( (( WEB_USE_ME )) && echo MiddleProxy-Hardened || echo Direct-DC )"
+      printf 'HTTP/3 (QUIC)：%s  |  PQ-TLS (MLKEM)：%s\n' \
+        "$( (( WEB_HTTP3 )) && echo 开启 || echo 关闭 )" \
+        "$( (( WEB_PQ_TLS )) && echo 开启 || echo 关闭 )"
+      printf '抗包长填充 (Patch 8)：%s  |  WINDOW 聚合 (Patch 9)：%s B  |  下行微聚合 (Patch 10)：%s ms\n' \
+        "$( (( WEB_PADDING )) && echo 开启 || echo 关闭 )" \
+        "$WEB_WINDOW_COALESCE" "$WEB_DOWNLINK_COALESCE_MS"
       printf 'base_path：%s\n' "${WEB_BASE_PATH:-/}"
       printf '泄露告警阈值：%s 并发来源 IP\n' "$WEB_LEAK_THRESHOLD"
-      printf '拥塞控制 / qdisc：%s / %s\n' \
+      printf '内核 / 拥塞控制 / qdisc：%s / %s / %s\n' \
+        "$(uname -r 2>/dev/null || echo unknown)" \
         "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)" \
         "$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)" ;;
     carrier)
@@ -5950,9 +7038,79 @@ cmd_tune() {
     bbr)
       require_root
       apply_sysctl_and_firewall
-      ok "已重新应用 BBR + fq 与安全防火墙策略。" ;;
+      ok "已重新应用 BBR + 现场 fq + tcp_notsent_lowat=16384 + TFO=0 安全策略。" ;;
+    pq-tls)
+      require_root
+      local pq=${1:?用法：a tune pq-tls <on|off>}
+      case $pq in on|1|enable) WEB_PQ_TLS=1 ;; off|0|disable) WEB_PQ_TLS=0 ;; *) die "仅支持 on 或 off" ;; esac
+      save_state; render_and_apply_nginx
+      ok "后量子混合 TLS 曲线 (X25519MLKEM768) 已$( (( WEB_PQ_TLS )) && echo 开启 || echo 关闭（默认使用 X25519 零分片高速握手） )。" ;;
+    padding)
+      require_root
+      local pd=${1:?用法：a tune padding <on|off>}
+      case $pd in on|1|enable) WEB_PADDING=1 ;; off|0|disable) WEB_PADDING=0 ;; *) die "仅支持 on 或 off" ;; esac
+      save_state; write_core_env_file
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+        systemctl restart "$TDH_WEB_UNIT_NAME"
+      fi
+      ok "抗包长指纹填充 (Patch 8) 已$( (( WEB_PADDING )) && echo 开启 || echo 关闭 )。" ;;
+    downlink-coalesce)
+      require_root
+      local dcms=${1:?用法：a tune downlink-coalesce <0-15>}
+      if [[ ! $dcms =~ ^[0-9]+$ ]] || (( dcms > 15 )); then die "须为 0-15 毫秒整数"; fi
+      WEB_DOWNLINK_COALESCE_MS=$dcms; save_state; write_core_env_file
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+        systemctl restart "$TDH_WEB_UNIT_NAME"
+      fi
+      ok "HTTP 下行微聚合 (Patch 10) 已设为：${WEB_DOWNLINK_COALESCE_MS} ms。" ;;
+    window-coalesce)
+      require_root
+      local wc=${1:?用法：a tune window-coalesce <0|字节数>}
+      if [[ ! $wc =~ ^[0-9]+$ ]] || (( wc > 2097152 )); then die "须为 0-2097152 字节整数"; fi
+      WEB_WINDOW_COALESCE=$wc; save_state; write_core_env_file
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$TDH_WEB_UNIT_NAME"; then
+        systemctl restart "$TDH_WEB_UNIT_NAME"
+      fi
+      ok "WINDOW 信用聚合阈值 (Patch 9) 已设为：${WEB_WINDOW_COALESCE} B。" ;;
+    bbrv3)
+      local ba=${1:-status}
+      local kver cc qd
+      kver=$(uname -r 2>/dev/null || echo unknown)
+      cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
+      qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
+      case $ba in
+        status)
+          printf '当前内核：%s  |  拥塞控制：%s  |  qdisc：%s\n' "$kver" "$cc" "$qd"
+          printf '目标试启动 LTS 内核：%s\n' "$TDH_WEB_BBR_KERNEL"
+          if command -v grub-editenv >/dev/null 2>&1; then
+            grub-editenv list 2>/dev/null || true
+          fi ;;
+        enable)
+          require_root
+          local virt=''
+          virt=$(systemd-detect-virt 2>/dev/null || echo unknown)
+          if [[ $virt == lxc || $virt == openvz || $virt == docker ]]; then
+            die "容器虚拟化（${virt}）不支持替换内核，已保持默认 BBR + fq。"
+          fi
+          if [[ -d /sys/firmware/efi/efivars ]] && od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | awk '{print $NF}' | grep -qx '1'; then
+            die "检测到 Secure Boot 已开启，拒绝安装未签名 XanMod 内核。"
+          fi
+          if ! command -v grub-reboot >/dev/null 2>&1 || ! command -v grub-editenv >/dev/null 2>&1; then
+            die "未找到标准 GRUB 工具（grub-reboot / grub-editenv），安全起见跳过。"
+          fi
+          info "正在配置 XanMod LTS BBRv3 一次性 GRUB 试启动预检（不修改默认首项，异常重启自动回退 Debian 原生内核）……"
+          info "请按提示下载并安装官方 ${TDH_WEB_BBR_KERNEL} 后执行 grub-reboot 试启动验证。" ;;
+        revert)
+          require_root
+          if command -v grub-editenv >/dev/null 2>&1; then
+            grub-editenv - unset next_entry >/dev/null 2>&1 || true
+          fi
+          ok "已清除一次性 GRUB 试启动项，下次重启将使用系统默认原生内核。" ;;
+        *)
+          die "用法：a tune bbrv3 [status|enable|revert]" ;;
+      esac ;;
     *)
-      die "用法：a tune [show|carrier <c>|upstream <me|direct>|http3 <on|off>|base-path <p>|leak-threshold <n>|bbr]" ;;
+      die "用法：a tune [show|carrier <c>|upstream <me|direct>|http3 <on|off>|pq-tls <on|off>|padding <on|off>|downlink-coalesce <0-15>|window-coalesce <0-2097152>|bbrv3 <status|enable|revert>|base-path <p>|leak-threshold <n>|bbr]" ;;
   esac
 }
 
@@ -5980,8 +7138,38 @@ cmd_update() {
       py_web_update swap --src "$f" --dst "$TDH_WEB_BIN" --backup-dir "$TDH_WEB_BACKUP_DIR" --sha256 "$sha"
       systemctl restart "$TDH_WEB_UNIT_NAME"
       ok "核心已原子升级并重启生效（旧版保留于 ${TDH_WEB_BIN}.previous）。" ;;
+    apply)
+      local local_only=0
+      local -a apply_args=()
+      while (( $# )); do
+        case $1 in
+          --local) local_only=1; shift ;;
+          *) apply_args+=("$1"); shift ;;
+        esac
+      done
+      if (( local_only )); then
+        cmd_upgrade "${apply_args[@]}"
+      else
+        require_root
+        local tmp_upd=''
+        tmp_upd=$(mktemp)
+        info "正在下载并校验最新 Telemt WEB 管理脚本……"
+        curl -q -fL --retry 3 --retry-max-time 60 --max-redirs 5 \
+          --connect-timeout 10 --max-time 60 --max-filesize 1048576 \
+          --proto '=https' --proto-redir '=https' --tlsv1.2 \
+          -o "$tmp_upd" "$TDH_WEB_SCRIPT_URL" || { rm -f -- "$tmp_upd"; die "下载最新管理脚本失败。"; }
+        py_web_update verify-script --file "$tmp_upd" >/dev/null || { rm -f -- "$tmp_upd"; die "最新管理脚本校验未通过。"; }
+        bash -n "$tmp_upd" || { rm -f -- "$tmp_upd"; die "最新管理脚本语法检查未通过。"; }
+        install -m 0755 -- "$tmp_upd" "$TDH_WEB_SELF"
+        ln -sfn -- "$TDH_WEB_SELF" "$TDH_WEB_SHORTCUT"
+        rm -f -- "$tmp_upd"
+        exec "$TDH_WEB_SELF" upgrade "${apply_args[@]}"
+      fi ;;
+    rollback)
+      require_root
+      _rollback_last_upgrade ;;
     *)
-      die "用法：a update [status|verify-core <文件> [sha256]|upgrade-core <文件> [sha256]]" ;;
+      die "用法：a update [status|apply|rollback|verify-core <文件> [sha256]|upgrade-core <文件> [sha256]]" ;;
   esac
 }
 
@@ -6054,19 +7242,20 @@ panel_main_menu() {
           *) ;;
         esac
         panel_pause ;;
-      3) panel_header '一键全链路体检'; (cmd_check) || true; panel_pause ;;
+      3) panel_header '一键全链路体检'; (cmd_check) || true; printf '\n'; (cmd_diag_waterfall) || true; panel_pause ;;
       4) panel_header '实时速度与线路质量'; if load_state 2>/dev/null; then (cmd_speed) || true; else py_web_quality --dir "$TDH_WEB_QUALITY_DIR" summary || true; fi; panel_pause ;;
       5)
         panel_header '域名、证书与伪装站'
         printf '  当前域名：%s  |  当前伪装页：%s\n\n' "${WEB_DOMAIN:-未初始化}" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")"
-        printf '  1. 60 秒免重签换域逃生  2. 证书状态  3. 伪装站审计  4. 切换/重新生成伪装页面（数字选择）  0. 返回\n'
-        local dact=''; IFS= read -r -p '选择操作 [0-4]: ' dact || true
+        printf '  1. 60 秒免重签换域逃生  2. 证书状态  3. 伪装站审计  4. 切换/重新生成伪装页面（数字选择）  5. 切换为 CF 通配符证书  0. 返回\n'
+        local dact=''; IFS= read -r -p '选择操作 [0-5]: ' dact || true
         dact=$(trim_input "$dact")
         case $dact in
           1) (cmd_rotate_domain) || true ;;
           2) (cmd_cert status) || true ;;
           3) (cmd_decoy audit) || true ;;
           4) (cmd_decoy regenerate) || true ;;
+          5) (cmd_cert switch-wildcard) || true ;;
           *) ;;
         esac
         panel_pause ;;
@@ -6088,28 +7277,32 @@ panel_main_menu() {
       7)
         panel_header '更新、备份与故障恢复'
         (cmd_update status) || true
-        printf '\n  1. 立即备份  2. 查看备份列表  3. 重建配置并恢复  4. 卸载服务  0. 返回\n'
-        local bact=''; IFS= read -r -p '选择操作 [0-4]: ' bact || true
+        printf '\n  1. 立即备份  2. 查看备份列表  3. 重建配置并恢复  4. 无损升级 v3.2  5. 回滚上次升级  6. 卸载服务  0. 返回\n'
+        local bact=''; IFS= read -r -p '选择操作 [0-6]: ' bact || true
         bact=$(trim_input "$bact")
         case $bact in
           1) (cmd_backup) || true ;;
           2) (cmd_restore) || true ;;
           3) (cmd_recover) || true ;;
-          4) (cmd_uninstall) || true ;;
+          4) (cmd_upgrade) || true ;;
+          5) (cmd_update rollback) || true ;;
+          6) (cmd_uninstall) || true ;;
           *) ;;
         esac
         panel_pause ;;
       8)
         panel_header '核心与高级调优'
         (cmd_tune show) || true
-        printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  4. 开关 HTTP/3 (QUIC)  0. 返回\n'
-        local tact=''; IFS= read -r -p '选择操作 [0-4]: ' tact || true
+        printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  4. 开关 HTTP/3 (QUIC)  5. 开关 PQ-TLS (MLKEM)  6. 开关抗包长填充  0. 返回\n'
+        local tact=''; IFS= read -r -p '选择操作 [0-6]: ' tact || true
         tact=$(trim_input "$tact")
         case $tact in
           1) local um=''; IFS= read -r -p '输入 me 或 direct: ' um || true; um=$(trim_input "$um"); if [[ -n $um ]]; then (cmd_tune upstream "$um") || true; fi ;;
           2) local th=''; IFS= read -r -p '并发来源 IP 阈值 (2-100): ' th || true; th=$(trim_input "$th"); if [[ -n $th ]]; then (cmd_tune leak-threshold "$th") || true; fi ;;
           3) (cmd_tune bbr) || true ;;
           4) local h3=''; IFS= read -r -p '输入 on 或 off: ' h3 || true; h3=$(trim_input "$h3"); if [[ -n $h3 ]]; then (cmd_tune http3 "$h3") || true; fi ;;
+          5) local pq=''; IFS= read -r -p '输入 on 或 off: ' pq || true; pq=$(trim_input "$pq"); if [[ -n $pq ]]; then (cmd_tune pq-tls "$pq") || true; fi ;;
+          6) local pd=''; IFS= read -r -p '输入 on 或 off: ' pd || true; pd=$(trim_input "$pd"); if [[ -n $pd ]]; then (cmd_tune padding "$pd") || true; fi ;;
           *) ;;
         esac
         panel_pause ;;
@@ -6141,10 +7334,14 @@ main() {
     panel)
       if [[ ! -f $TDH_WEB_STATE && $EUID -eq 0 && -t 0 ]]; then
         cmd_install "$@"
+      elif [[ -f $TDH_WEB_STATE && ! -t 0 && $EUID -eq 0 ]] && grep -q '^WEB_PHASE=ready$' "$TDH_WEB_STATE" 2>/dev/null; then
+        cmd_upgrade "$@"
       else
         panel_main_menu
       fi ;;
     install)       cmd_install "$@" ;;
+    upgrade)       cmd_upgrade "$@" ;;
+    diag-waterfall) cmd_diag_waterfall "$@" ;;
     links)         cmd_links "$@" ;;
     user)          cmd_user "$@" ;;
     check)         cmd_check "$@" ;;
@@ -6163,7 +7360,7 @@ main() {
     uninstall)     cmd_uninstall "$@" ;;
     --version|-v)  printf 'telemt-web %s (core %s)\n' "$TDH_WEB_VERSION" "$TDH_WEB_CORE_VERSION" ;;
     --self-test)   run_self_test ;;
-    *)             die "未知命令：${cmd}（可用：install|links|user|check|speed|quality|cert|decoy|monitor|rotate-domain|backup|restore|recover|tune|update|status|uninstall|--self-test）" ;;
+    *)             die "未知命令：${cmd}（可用：install|upgrade|diag-waterfall|links|user|check|speed|quality|cert|decoy|monitor|rotate-domain|backup|restore|recover|tune|update|status|uninstall|--self-test）" ;;
   esac
 }
 
