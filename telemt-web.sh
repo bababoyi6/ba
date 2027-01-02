@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Telemt WEB v3.0 — Standalone Native Telegram WEB Proxy Manager (Debian 13 x86_64)
-# Architecture: Cloudflare DNS-01 wildcard cert (TCP 80 closed) -> Nginx (7 Iron Rules)
-#               -> Loopback Telemt 3.5.18+tdh.web1 (zero caps) -> MiddleProxy/Direct DC
-#               -> Private unique decoy site (zero shared templates)
+# Architecture: HTTP-01 (default, zero token, ephemeral TCP 80) or optional CF DNS-01
+#               -> Nginx (7 Iron Rules) -> Loopback Telemt 3.5.18+tdh.web1 (zero caps)
+#               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.1'
+readonly TDH_WEB_VERSION='3.0.2'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -104,6 +104,8 @@ prompt_line() {
   fi
   IFS= read -r val || val=''
   val=${val//$'\r'/}
+  val=${val#"${val%%[![:space:]]*}"}
+  val=${val%"${val##*[![:space:]]}"}
   if [[ -z $val ]]; then val=$default; fi
   printf '%s' "$val"
 }
@@ -926,7 +928,7 @@ server {{
 '''
 
     return f'''# Managed by Telemt WEB v3.0
-# TCP 80 is intentionally closed; certificates renew via Cloudflare DNS-01.
+# TCP 80 stays closed; ACME certificates renew via ephemeral HTTP-01 hook or DNS-01.
 {default_block}server {{
     listen 443 ssl;
     http2 on;
@@ -1021,7 +1023,7 @@ def audit_decoy_directory(webroot):
     }
 
 
-def generate_unique_starter_site(webroot, site_title='', seed_hex=None, archetype='auto'):
+def generate_unique_starter_site(webroot, site_title='', seed_hex=None, archetype='auto', clean=False):
     """Generate one of 4 structurally distinct, template-free static websites.
     Zero external scripts, CDNs, fonts, or Service Workers; distinct DOM/CSS/routes."""
     if seed_hex is None:
@@ -1254,6 +1256,29 @@ body{{margin:0;background:{bg};color:{fg};font-family:"Helvetica Neue",Arial,san
             f.write(content)
         os.chmod(dest, 0o644)
         written.append(rel)
+    if clean:
+        real_root = os.path.realpath(webroot)
+        parts = [p for p in real_root.split(os.sep) if p]
+        if real_root == os.sep or len(parts) < 2:
+            raise ValueError(f'拒绝清理过浅的伪装站目录：{real_root}')
+        written_set = {rel.replace('\\', '/') for rel in written}
+        for dirpath, dirnames, filenames in os.walk(real_root, topdown=False):
+            for fname in filenames:
+                full = os.path.join(dirpath, fname)
+                rel = os.path.relpath(full, real_root).replace('\\', '/')
+                if rel not in written_set:
+                    os.unlink(full)
+            for dname in dirnames:
+                full = os.path.join(dirpath, dname)
+                if os.path.islink(full):
+                    os.unlink(full)
+                    continue
+                rel = os.path.relpath(full, real_root).replace('\\', '/')
+                if rel != css_dir:
+                    try:
+                        os.rmdir(full)
+                    except OSError:
+                        pass
     return {
         'ok': True,
         'archetype': chosen_arch,
@@ -1291,6 +1316,7 @@ def main(argv=None):
     p_init.add_argument('--title', default='')
     p_init.add_argument('--seed')
     p_init.add_argument('--archetype', default='auto', choices=('auto',) + DECOY_ARCHETYPES)
+    p_init.add_argument('--clean', action='store_true')
 
     args = parser.parse_args(argv)
     try:
@@ -1317,7 +1343,9 @@ def main(argv=None):
                     print(f'  [警告] {w}')
             return 0 if res['ok'] else 1
         if args.cmd == 'init-decoy':
-            res = generate_unique_starter_site(args.webroot, args.title, args.seed, archetype=args.archetype)
+            res = generate_unique_starter_site(
+                args.webroot, args.title, args.seed, archetype=args.archetype, clean=args.clean
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
     except ValueError as exc:
@@ -2082,8 +2110,6 @@ import json
 import os
 import re
 import secrets
-import shutil
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -2098,7 +2124,7 @@ STORE_VERSION = 1
 CLIENT_GUIDANCE = (
     '支持范围：Telegram Desktop 7.1.1+ / Android 12.10+ / 支持 WEB 代理的官方 iOS 版。\n'
     '提示：Android 代理列表显示 1000-1500 ms 为 WebView 冷启动开销，iOS 列表显示"未测速"均属正常。\n'
-    '提示：官方客户端不会后台自动轮换未启用的 WEB 条目，建议同时导入 LA-A 与 LA-B 两条链接按需手动切换。'
+    '提示：官方客户端不会后台自动轮换未启用的 WEB 条目，建议同时导入两台节点的代理链接，按需手动切换。'
 )
 
 
@@ -2284,24 +2310,6 @@ def format_user_links(user, host, base_path=''):
     }
 
 
-def render_qr_ansi(text):
-    qrencode = shutil.which('qrencode')
-    if not qrencode:
-        return ''
-    try:
-        proc = subprocess.run(
-            [qrencode, '-t', 'ANSIUTF8', '-m', '1'],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=True,
-        )
-        return proc.stdout
-    except (OSError, subprocess.SubprocessError):
-        return ''
-
-
 def _masked_row(u):
     exp = u.get('expires_at')
     exp_str = (
@@ -2343,7 +2351,7 @@ def main(argv=None):
     p_lk.add_argument('--host', required=True)
     p_lk.add_argument('--base-path', default='')
     p_lk.add_argument('--name')
-    p_lk.add_argument('--qr', action='store_true')
+    p_lk.add_argument('--qr', action='store_true', help=argparse.SUPPRESS)
     p_lk.add_argument('--json', action='store_true')
 
     sub.add_parser('export-config-users')
@@ -2406,10 +2414,6 @@ def main(argv=None):
                 print(f"\n用户：{item['user']}（{state}）")
                 print(f"  Telegram 深链：{item['tg_link']}")
                 print(f"  HTTPS 备用链 ：{item['https_link']}")
-                if args.qr and item['enabled']:
-                    qr = render_qr_ansi(item['tg_link'])
-                    if qr:
-                        print(qr)
             print(f'\n{CLIENT_GUIDANCE}')
             return 0
     except (ValueError, PermissionError, OSError, json.JSONDecodeError) as exc:
@@ -4591,6 +4595,77 @@ PY
   mv -f -- "$tmp" "$TDH_WEB_CONFIG"
 }
 
+decoy_archetype_label() {
+  case ${1:-auto} in
+    journal) printf '%s' '个人随笔博客 (journal — Margin Notes)' ;;
+    studio)  printf '%s' '独立出版画册 (studio — Northlight Editions)' ;;
+    atelier) printf '%s' '手作烘焙笔记 (atelier — Kiln & Pantry)' ;;
+    archive) printf '%s' '田野录音档案 (archive — Harbor Acoustic Index)' ;;
+    *)       printf '随机风格 (%s)' "${1:-auto}" ;;
+  esac
+}
+
+resolve_decoy_archetype() {
+  local raw=${1:-}
+  raw=${raw//$'\r'/}
+  raw=${raw#"${raw%%[![:space:]]*}"}
+  raw=${raw%"${raw##*[![:space:]]}"}
+  raw=${raw,,}
+  case $raw in
+    1|journal) printf '%s' 'journal' ;;
+    2|studio)  printf '%s' 'studio' ;;
+    3|atelier) printf '%s' 'atelier' ;;
+    4|archive) printf '%s' 'archive' ;;
+    5|auto)    printf '%s' 'auto' ;;
+    *)         return 1 ;;
+  esac
+}
+
+prompt_decoy_archetype() {
+  local pick='' resolved=''
+  printf '\n选择静态伪装页面风格（两台 VPS 建议分别选择不同编号）：\n' >&2
+  printf '  1. 个人随笔博客（Margin Notes — 窄栏衬线阅读风）\n' >&2
+  printf '  2. 独立出版画册（Northlight Editions — 极简摄影画廊风）\n' >&2
+  printf '  3. 手作烘焙笔记（Kiln & Pantry — 侧栏表格手账风）\n' >&2
+  printf '  4. 田野录音档案（Harbor Acoustic Index — 深顶栏目录风）\n' >&2
+  printf '  5. 随机风格（自动挑选）\n' >&2
+  while true; do
+    printf '请选择伪装页面 [1-5] [5]: ' >&2
+    if ! IFS= read -r pick; then
+      printf '%s' 'auto'
+      return 0
+    fi
+    pick=${pick//$'\r'/}
+    pick=${pick#"${pick%%[![:space:]]*}"}
+    pick=${pick%"${pick##*[![:space:]]}"}
+    if [[ -z $pick ]]; then pick='5'; fi
+    if resolved=$(resolve_decoy_archetype "$pick"); then
+      printf '%s' "$resolved"
+      return 0
+    fi
+    printf '无效选项，请输入 1-5。\n' >&2
+  done
+}
+
+trim_input() {
+  local v=${1:-}
+  v=${v//$'\r'/}
+  v=${v#"${v%%[![:space:]]*}"}
+  v=${v%"${v##*[![:space:]]}"}
+  printf '%s' "$v"
+}
+
+normalize_domain_input() {
+  local d
+  d=$(trim_input "${1:-}")
+  d=${d,,}
+  d=${d#http://}
+  d=${d#https://}
+  d=${d%%/*}
+  d=${d%.}
+  printf '%s' "$d"
+}
+
 render_and_apply_nginx() {
   local decoy_root='' map_tmp site_tmp old_site=''
   if [[ $WEB_DECOY_MODE == generated || $WEB_DECOY_MODE == static ]]; then
@@ -5018,7 +5093,7 @@ cmd_install() {
   check_debian13
   local core_bin='' core_url='' root_domain='' domain_arg='' subdomain=''
   local cert_mode='' cert_file='' key_file=''
-  local decoy_mode='generated' decoy_archetype='auto' decoy_path='' site_title='' use_me=1
+  local decoy_mode='generated' decoy_archetype='auto' decoy_arch_explicit=0 decoy_path='' site_title='' use_me=1
   local public_ip_arg='' cf_token_file='' allow_unpinned=0 assume_yes=0 skip_dns_check=0
 
   while (( $# )); do
@@ -5034,7 +5109,10 @@ cmd_install() {
       --public-ip)           public_ip_arg=${2:?}; shift 2 ;;
       --cf-token-file)       cf_token_file=${2:?}; shift 2 ;;
       --decoy-mode)          decoy_mode=${2:?}; shift 2 ;;
-      --decoy-archetype)     decoy_archetype=${2:?}; shift 2 ;;
+      --decoy-archetype)
+        decoy_archetype=$(resolve_decoy_archetype "${2:?}") || die "未知伪装页面类型：${2}（可选 1-5 或 journal/studio/atelier/archive/auto）"
+        decoy_arch_explicit=1
+        shift 2 ;;
       --decoy-path)          decoy_path=${2:?}; shift 2 ;;
       --site-title)          site_title=${2:?}; shift 2 ;;
       --direct-dc)           use_me=0; shift ;;
@@ -5058,14 +5136,23 @@ cmd_install() {
       printf '  1. 自动签发证书（推荐，零 Cloudflare API Token；仅验证/续期时临时放行 80 端口 ~10 秒）\n'
       printf '  2. Cloudflare DNS-01 通配符证书（进阶，需 Scoped API Token，子域名不进 CT 日志）\n'
       local cm_pick=''
-      cm_pick=$(prompt_line "请选择" "1")
-      if [[ $cm_pick == 2 ]]; then cert_mode='cf-wildcard'; else cert_mode='http01'; fi
+      while true; do
+        cm_pick=$(prompt_line "请选择 [1-2]" "1")
+        if [[ $cm_pick == 1 ]]; then
+          cert_mode='http01'
+          break
+        elif [[ $cm_pick == 2 ]]; then
+          cert_mode='cf-wildcard'
+          break
+        fi
+        warn "无效选项，请输入 1 或 2。"
+      done
     fi
   fi
   case $cert_mode in http01|cf-wildcard|manual) ;; *) die "未知证书模式：${cert_mode}" ;; esac
   WEB_CERT_MODE=$cert_mode
 
-  local -a pkgs=(curl ca-certificates nginx certbot openssl python3 qrencode chrony nftables)
+  local -a pkgs=(curl ca-certificates nginx certbot openssl python3 chrony nftables)
   if [[ $WEB_CERT_MODE == cf-wildcard ]]; then
     pkgs+=(python3-certbot-dns-cloudflare)
   fi
@@ -5082,6 +5169,8 @@ cmd_install() {
     WEB_PUBLIC_IP=$(prompt_line "本机公网 IPv4" "$(detect_public_ipv4)")
   fi
   [[ -n $WEB_PUBLIC_IP ]] || die "公网 IPv4 不能为空。"
+  python3 -I -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$WEB_PUBLIC_IP" 2>/dev/null || \
+    die "公网 IPv4 格式无效：${WEB_PUBLIC_IP}"
 
   mkdir -p -- "$TDH_WEB_DIR" "$TDH_WEB_QUALITY_DIR" "$TDH_WEB_BACKUP_DIR" "$TDH_WEB_MONITOR_DIR" "$TDH_WEB_HOOKS_DIR"
   chmod 0700 -- "$TDH_WEB_QUALITY_DIR" "$TDH_WEB_BACKUP_DIR" "$TDH_WEB_MONITOR_DIR" "$TDH_WEB_HOOKS_DIR"
@@ -5096,10 +5185,8 @@ cmd_install() {
     if [[ -z $root_domain ]]; then
       root_domain=$(prompt_line "Cloudflare 托管主域名（例如 example.com）")
     fi
-    WEB_ROOT_DOMAIN=${root_domain,,}
-    WEB_ROOT_DOMAIN=${WEB_ROOT_DOMAIN#http://}
-    WEB_ROOT_DOMAIN=${WEB_ROOT_DOMAIN#https://}
-    WEB_ROOT_DOMAIN=${WEB_ROOT_DOMAIN%%/*}
+    WEB_ROOT_DOMAIN=$(normalize_domain_input "$root_domain")
+    [[ -n $WEB_ROOT_DOMAIN ]] || die "主域名不能为空。"
 
     if [[ -n $cf_token_file ]]; then
       [[ -f $cf_token_file ]] || die "Cloudflare Token 文件不存在：${cf_token_file}"
@@ -5126,7 +5213,8 @@ cmd_install() {
         subdomain=$(prompt_line "代理子域名（单级，不进 CT 日志）" "$suggested")
       fi
     fi
-    WEB_DOMAIN=${subdomain,,}
+    WEB_DOMAIN=$(normalize_domain_input "$subdomain")
+    [[ -n $WEB_DOMAIN ]] || die "代理子域名不能为空。"
     py_cf_acme check-wildcard --fqdn "$WEB_DOMAIN" --root "$WEB_ROOT_DOMAIN" >/dev/null || \
       die "子域名 ${WEB_DOMAIN} 必须是 *.${WEB_ROOT_DOMAIN} 的单级子域名。"
 
@@ -5134,6 +5222,11 @@ cmd_install() {
     py_cf_acme upsert-dns --token-file "$TDH_WEB_CF_TOKEN" --zone-id "$WEB_ZONE_ID" \
       --fqdn "$WEB_DOMAIN" --ipv4 "$WEB_PUBLIC_IP" --ttl 60 >/dev/null
     ok "Cloudflare 灰云解析已就绪。"
+
+    if [[ $decoy_mode == generated ]] && (( ! decoy_arch_explicit && ! assume_yes )); then
+      decoy_archetype=$(prompt_decoy_archetype)
+      decoy_arch_explicit=1
+    fi
 
     ensure_low_ram_swap
     apply_sysctl_and_firewall
@@ -5157,17 +5250,24 @@ cmd_install() {
     if [[ -z $domain_arg ]]; then
       domain_arg=$(prompt_line "代理域名（请先将其灰云 A 记录指向 ${WEB_PUBLIC_IP}，例如 notes.example.com）")
     fi
-    WEB_DOMAIN=${domain_arg,,}
-    WEB_DOMAIN=${WEB_DOMAIN#http://}
-    WEB_DOMAIN=${WEB_DOMAIN#https://}
-    WEB_DOMAIN=${WEB_DOMAIN%%/*}
-    WEB_ROOT_DOMAIN=${root_domain:-$WEB_DOMAIN}
+    WEB_DOMAIN=$(normalize_domain_input "$domain_arg")
+    [[ -n $WEB_DOMAIN ]] || die "代理域名不能为空。"
+    if [[ -n $root_domain ]]; then
+      WEB_ROOT_DOMAIN=$(normalize_domain_input "$root_domain")
+    else
+      WEB_ROOT_DOMAIN=$WEB_DOMAIN
+    fi
 
     if (( skip_dns_check == 0 )); then
       info "正在执行灰云 DNS 预检……"
       py_cf_acme check-dns --fqdn "$WEB_DOMAIN" --ipv4 "$WEB_PUBLIC_IP" || \
         die "DNS 预检未通过，请按上方提示修改后重试。"
       ok "灰云 DNS 预检通过。"
+    fi
+
+    if [[ $decoy_mode == generated ]] && (( ! decoy_arch_explicit && ! assume_yes )); then
+      decoy_archetype=$(prompt_decoy_archetype)
+      decoy_arch_explicit=1
     fi
 
     ensure_low_ram_swap
@@ -5177,12 +5277,21 @@ cmd_install() {
   else
     [[ -n $domain_arg ]] || die "manual 模式必须提供 --domain"
     [[ -f $cert_file && -f $key_file ]] || die "manual 模式必须提供有效的 --cert-file 和 --key-file"
-    WEB_DOMAIN=${domain_arg,,}
-    WEB_ROOT_DOMAIN=${root_domain:-$WEB_DOMAIN}
+    WEB_DOMAIN=$(normalize_domain_input "$domain_arg")
+    [[ -n $WEB_DOMAIN ]] || die "manual 模式代理域名不能为空。"
+    if [[ -n $root_domain ]]; then
+      WEB_ROOT_DOMAIN=$(normalize_domain_input "$root_domain")
+    else
+      WEB_ROOT_DOMAIN=$WEB_DOMAIN
+    fi
     install -m 0644 -- "$cert_file" "${TDH_WEB_DIR}/manual-fullchain.pem"
     install -m 0600 -- "$key_file" "${TDH_WEB_DIR}/manual-privkey.pem"
     WEB_CERT_PATH="${TDH_WEB_DIR}/manual-fullchain.pem"
     WEB_KEY_PATH="${TDH_WEB_DIR}/manual-privkey.pem"
+    if [[ $decoy_mode == generated ]] && (( ! decoy_arch_explicit && ! assume_yes )); then
+      decoy_archetype=$(prompt_decoy_archetype)
+      decoy_arch_explicit=1
+    fi
     ensure_low_ram_swap
     apply_sysctl_and_firewall
     ok "已导入手动证书。"
@@ -5196,10 +5305,10 @@ cmd_install() {
   elif [[ $WEB_DECOY_MODE == generated ]]; then
     WEB_DECOY_PATH=$TDH_WEB_DECOY_DIR
     local decoy_res
-    decoy_res=$(py_nginx_web init-decoy --webroot "$WEB_DECOY_PATH" --title "$site_title" --archetype "$WEB_DECOY_ARCHETYPE")
+    decoy_res=$(py_nginx_web init-decoy --webroot "$WEB_DECOY_PATH" --title "$site_title" --archetype "$WEB_DECOY_ARCHETYPE" --clean)
     WEB_DECOY_ARCHETYPE=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["archetype"])' <<<"$decoy_res")
     py_nginx_web audit-decoy --webroot "$WEB_DECOY_PATH" >/dev/null
-    ok "已生成独立静态伪装站（风格：${WEB_DECOY_ARCHETYPE}，无公用模板特征）。"
+    ok "已生成独立静态伪装站（风格：$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")，无公用模板特征）。"
   else
     WEB_DECOY_PATH=''
   fi
@@ -5223,7 +5332,8 @@ cmd_install() {
   render_telemt_config_from_store
   write_systemd_unit
   render_and_apply_nginx
-  systemctl enable --now "$TDH_WEB_UNIT_NAME"
+  systemctl enable "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
+  reload_telemt_graceful
   install_self
   install_watch_timer
 
@@ -5242,21 +5352,20 @@ cmd_install() {
   else
     cmd_check || warn "部分体检项存在提醒，请按上方提示检查。"
   fi
-  cmd_links default --qr
+  cmd_links default
 }
 
 cmd_links() {
   load_state || die "尚未初始化。"
-  local user='' qr_flag=''
+  local user=''
   while (( $# )); do
     case $1 in
-      --qr) qr_flag='--qr'; shift ;;
+      --qr) shift ;;
       *) user=$1; shift ;;
     esac
   done
   local -a args=(--store "$TDH_WEB_USERS" links --host "$WEB_DOMAIN" --base-path "$WEB_BASE_PATH")
   if [[ -n $user ]]; then args+=(--name "$user"); fi
-  if [[ -n $qr_flag ]]; then args+=("$qr_flag"); fi
   py_web_users "${args[@]}"
 }
 
@@ -5273,7 +5382,7 @@ cmd_user() {
       py_web_users --store "$TDH_WEB_USERS" add --name "$uname" "$@"
       render_telemt_config_from_store
       reload_telemt_graceful
-      cmd_links "$uname" --qr ;;
+      cmd_links "$uname" ;;
     disable)
       local uname=${1:?用法：a user disable <用户名>}
       py_web_users --store "$TDH_WEB_USERS" disable --name "$uname"
@@ -5290,7 +5399,7 @@ cmd_user() {
       py_web_users --store "$TDH_WEB_USERS" rotate --name "$uname"
       render_telemt_config_from_store
       reload_telemt_graceful
-      cmd_links "$uname" --qr ;;
+      cmd_links "$uname" ;;
     revoke)
       local uname=${1:?用法：a user revoke <用户名>}
       py_telemt_api --port "$WEB_API_PORT" --token-file "$TDH_WEB_API_TOKEN" disable-user --user "$uname" >/dev/null 2>&1 || true
@@ -5331,7 +5440,7 @@ cmd_rotate_domain() {
     if [[ -z $new_sub ]]; then
       new_sub=$(prompt_line "请输入新的代理域名（请先将灰云 A 记录指向 ${WEB_PUBLIC_IP}）")
     fi
-    new_sub=${new_sub,,}
+    new_sub=$(normalize_domain_input "$new_sub")
     [[ -n $new_sub && $new_sub != "$old_domain" ]] || die "新域名无效或与当前域名相同。"
     py_cf_acme check-dns --fqdn "$new_sub" --ipv4 "$WEB_PUBLIC_IP" || \
       die "新域名灰云 DNS 预检未通过。"
@@ -5426,7 +5535,7 @@ cmd_status() {
   printf '  域名：%s  |  证书：%s\n' "$WEB_DOMAIN" "$cm_label"
   printf '  公网 IPv4：%s  |  公网 TCP 80：关闭\n' "$WEB_PUBLIC_IP"
   printf '  伪装站：%s（%s）  |  上游：%s  |  兜底载体：%s + 自动协商\n' \
-    "$WEB_DECOY_MODE" "$WEB_DECOY_ARCHETYPE" \
+    "$WEB_DECOY_MODE" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")" \
     "$( (( WEB_USE_ME )) && echo MiddleProxy || echo Direct-DC )" "$WEB_CARRIER"
   printf '  服务状态：Nginx=%s  Telemt=%s\n' \
     "$(systemctl is-active nginx 2>/dev/null || echo unknown)" \
@@ -5493,22 +5602,42 @@ cmd_decoy() {
   shift || true
   case $action in
     status)
-      printf '伪装模式：%s  |  目录：%s\n' "$WEB_DECOY_MODE" "${WEB_DECOY_PATH:-默认}" ;;
+      printf '伪装模式：%s  |  风格：%s  |  目录：%s\n' \
+        "$WEB_DECOY_MODE" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")" "${WEB_DECOY_PATH:-默认}" ;;
     audit)
       [[ -n $WEB_DECOY_PATH ]] || die "当前未配置静态伪装站目录。"
       py_nginx_web audit-decoy --webroot "$WEB_DECOY_PATH" ;;
     regenerate)
       require_root
-      local title=${1:-} arch=${2:-auto}
+      local title='' arch='' resolved_tmp=''
+      if (( $# == 0 )); then
+        arch=$(prompt_decoy_archetype)
+      elif [[ ${1:-} == --* ]]; then
+        while (( $# )); do
+          case $1 in
+            --archetype) arch=${2:?}; shift 2 ;;
+            --title)     title=${2:?}; shift 2 ;;
+            *) die "未知 decoy regenerate 参数：$1" ;;
+          esac
+        done
+        if [[ -z $arch ]]; then arch=$(prompt_decoy_archetype); fi
+      elif resolved_tmp=$(resolve_decoy_archetype "${1:-}"); then
+        arch=$resolved_tmp
+        title=${2:-}
+      else
+        title=${1:-}
+        arch=${2:-auto}
+      fi
+      arch=$(resolve_decoy_archetype "$arch") || die "未知伪装页面类型：${arch}（可选 1-5 或 journal/studio/atelier/archive/auto）"
       WEB_DECOY_MODE='generated'
       WEB_DECOY_PATH=$TDH_WEB_DECOY_DIR
       local decoy_res
-      decoy_res=$(py_nginx_web init-decoy --webroot "$WEB_DECOY_PATH" --title "$title" --archetype "$arch")
+      decoy_res=$(py_nginx_web init-decoy --webroot "$WEB_DECOY_PATH" --title "$title" --archetype "$arch" --clean)
       WEB_DECOY_ARCHETYPE=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["archetype"])' <<<"$decoy_res")
       py_nginx_web audit-decoy --webroot "$WEB_DECOY_PATH"
       save_state
       render_and_apply_nginx
-      ok "已重新生成独特伪装站（风格：${WEB_DECOY_ARCHETYPE}）并平滑重载 Nginx。" ;;
+      ok "已切换并生成独立静态伪装站（风格：$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")）并平滑重载 Nginx。" ;;
     switch-static)
       require_root
       local new_dir=${1:?用法：a decoy switch-static <绝对目录路径>}
@@ -5519,7 +5648,7 @@ cmd_decoy() {
       render_and_apply_nginx
       ok "已切换至自有静态伪装站并平滑重载 Nginx。" ;;
     *)
-      die "用法：a decoy [status|audit|regenerate [标题]|switch-static <目录>]" ;;
+      die "用法：a decoy [status|audit|regenerate [1-5|风格] [标题]|switch-static <目录>]" ;;
   esac
 }
 
@@ -5692,7 +5821,7 @@ panel_main_menu() {
     if load_state 2>/dev/null; then
       printf '  当前域名：%s  |  主节点 IP：%s  |  核心：%s\n\n' "$WEB_DOMAIN" "$WEB_PUBLIC_IP" "$TDH_WEB_CORE_VERSION"
     fi
-    printf '  1. 代理链接与二维码\n'
+    printf '  1. 查看代理链接\n'
     printf '  2. 用户与配额管理（零中断）\n'
     printf '  3. 一键全链路体检（防探测 + 业务探针）\n'
     printf '  4. 实时速度与线路质量（30m/24h/7d/30d）\n'
@@ -5704,20 +5833,21 @@ panel_main_menu() {
     printf '  0. 退出\n\n'
     printf '请选择 [0-8]: '
     IFS= read -r choice || return 0
-    choice=${choice//$'\r'/}
+    choice=$(trim_input "$choice")
     case $choice in
-      1) panel_header '代理链接与二维码'; cmd_links --qr || true; panel_pause ;;
+      1) panel_header '查看代理链接'; (cmd_links) || true; panel_pause ;;
       2)
         panel_header '用户与配额管理'
-        cmd_user list || true
+        (cmd_user list) || true
         printf '\n  1. 新增用户  2. 轮换密钥  3. 禁用用户  4. 启用用户  5. 删除用户  0. 返回\n'
         local uact=''; IFS= read -r -p '选择操作 [0-5]: ' uact || true
+        uact=$(trim_input "$uact")
         case $uact in
-          1) local un=''; IFS= read -r -p '用户名: ' un || true; [[ -n $un ]] && cmd_user add "$un" || true ;;
-          2) local un=''; IFS= read -r -p '用户名: ' un || true; [[ -n $un ]] && cmd_user rotate "$un" || true ;;
-          3) local un=''; IFS= read -r -p '用户名: ' un || true; [[ -n $un ]] && cmd_user disable "$un" || true ;;
-          4) local un=''; IFS= read -r -p '用户名: ' un || true; [[ -n $un ]] && cmd_user enable "$un" || true ;;
-          5) local un=''; IFS= read -r -p '用户名: ' un || true; [[ -n $un ]] && cmd_user revoke "$un" || true ;;
+          1) local un=''; IFS= read -r -p '用户名: ' un || true; un=$(trim_input "$un"); if [[ -n $un ]]; then (cmd_user add "$un") || true; fi ;;
+          2) local un=''; IFS= read -r -p '用户名: ' un || true; un=$(trim_input "$un"); if [[ -n $un ]]; then (cmd_user rotate "$un") || true; fi ;;
+          3) local un=''; IFS= read -r -p '用户名: ' un || true; un=$(trim_input "$un"); if [[ -n $un ]]; then (cmd_user disable "$un") || true; fi ;;
+          4) local un=''; IFS= read -r -p '用户名: ' un || true; un=$(trim_input "$un"); if [[ -n $un ]]; then (cmd_user enable "$un") || true; fi ;;
+          5) local un=''; IFS= read -r -p '用户名: ' un || true; un=$(trim_input "$un"); if [[ -n $un ]]; then (cmd_user revoke "$un") || true; fi ;;
           *) ;;
         esac
         panel_pause ;;
@@ -5725,9 +5855,10 @@ panel_main_menu() {
       4) panel_header '实时速度与线路质量'; if load_state 2>/dev/null; then (cmd_speed) || true; else py_web_quality --dir "$TDH_WEB_QUALITY_DIR" summary || true; fi; panel_pause ;;
       5)
         panel_header '域名、证书与伪装站'
-        printf '  当前域名：%s\n\n' "${WEB_DOMAIN:-未初始化}"
-        printf '  1. 60 秒免重签换域逃生  2. 证书状态  3. 伪装站审计  4. 重新生成伪装站  0. 返回\n'
+        printf '  当前域名：%s  |  当前伪装页：%s\n\n' "${WEB_DOMAIN:-未初始化}" "$(decoy_archetype_label "$WEB_DECOY_ARCHETYPE")"
+        printf '  1. 60 秒免重签换域逃生  2. 证书状态  3. 伪装站审计  4. 切换/重新生成伪装页面（数字选择）  0. 返回\n'
         local dact=''; IFS= read -r -p '选择操作 [0-4]: ' dact || true
+        dact=$(trim_input "$dact")
         case $dact in
           1) (cmd_rotate_domain) || true ;;
           2) (cmd_cert status) || true ;;
@@ -5738,28 +5869,30 @@ panel_main_menu() {
         panel_pause ;;
       6)
         panel_header '监控与 TG Bot 通知'
-        cmd_monitor status || true
+        (cmd_monitor status) || true
         printf '\n  1. 绑定 TG Bot  2. 发送测试消息  3. 检查链接泄露  4. 开启推送  5. 暂停推送  0. 返回\n'
         local mact=''; IFS= read -r -p '选择操作 [0-5]: ' mact || true
+        mact=$(trim_input "$mact")
         case $mact in
-          1) cmd_monitor bind || true ;;
-          2) cmd_monitor test || true ;;
-          3) cmd_quality leaks || true ;;
-          4) cmd_monitor enable || true ;;
-          5) cmd_monitor disable || true ;;
+          1) (cmd_monitor bind) || true ;;
+          2) (cmd_monitor test) || true ;;
+          3) (cmd_quality leaks) || true ;;
+          4) (cmd_monitor enable) || true ;;
+          5) (cmd_monitor disable) || true ;;
           *) ;;
         esac
         panel_pause ;;
       7)
         panel_header '更新、备份与故障恢复'
-        cmd_update status || true
+        (cmd_update status) || true
         printf '\n  1. 立即备份  2. 查看备份列表  3. 重建配置并恢复  4. 卸载服务  0. 返回\n'
         local bact=''; IFS= read -r -p '选择操作 [0-4]: ' bact || true
+        bact=$(trim_input "$bact")
         case $bact in
-          1) cmd_backup || true ;;
-          2) cmd_restore || true ;;
-          3) cmd_recover || true ;;
-          4) cmd_uninstall || true ;;
+          1) (cmd_backup) || true ;;
+          2) (cmd_restore) || true ;;
+          3) (cmd_recover) || true ;;
+          4) (cmd_uninstall) || true ;;
           *) ;;
         esac
         panel_pause ;;
@@ -5768,9 +5901,10 @@ panel_main_menu() {
         (cmd_tune show) || true
         printf '\n  1. 切换上游 (ME/Direct)  2. 调整泄露阈值  3. 重应用 BBR 与防火墙  0. 返回\n'
         local tact=''; IFS= read -r -p '选择操作 [0-3]: ' tact || true
+        tact=$(trim_input "$tact")
         case $tact in
-          1) local um=''; IFS= read -r -p '输入 me 或 direct: ' um || true; [[ -n $um ]] && (cmd_tune upstream "$um") || true ;;
-          2) local th=''; IFS= read -r -p '并发来源 IP 阈值 (2-100): ' th || true; [[ -n $th ]] && (cmd_tune leak-threshold "$th") || true ;;
+          1) local um=''; IFS= read -r -p '输入 me 或 direct: ' um || true; um=$(trim_input "$um"); if [[ -n $um ]]; then (cmd_tune upstream "$um") || true; fi ;;
+          2) local th=''; IFS= read -r -p '并发来源 IP 阈值 (2-100): ' th || true; th=$(trim_input "$th"); if [[ -n $th ]]; then (cmd_tune leak-threshold "$th") || true; fi ;;
           3) (cmd_tune bbr) || true ;;
           *) ;;
         esac
