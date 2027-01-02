@@ -5,7 +5,7 @@
 #               -> MiddleProxy/Direct DC -> Selectable unique static decoy site
 set -Eeuo pipefail
 
-readonly TDH_WEB_VERSION='3.0.2'
+readonly TDH_WEB_VERSION='3.0.3'
 readonly TDH_WEB_CORE_VERSION='3.5.18+tdh.web1'
 # Pinned Telemt 3.5.18 commit for CI build verification (tools/build_v3_web_core.py)
 # shellcheck disable=SC2034
@@ -539,8 +539,9 @@ max_streams_per_session = {msps}'''
         raise ValueError('至少需要一个启用用户')
 
     use_me = bool(cfg.get('use_middle_proxy', True))
+    tg_connect = 4 if ram_mb <= 1536 else 6
     if use_me:
-        pool_size = 2 if ram_mb <= 1536 else 4
+        pool_size = 4 if ram_mb <= 1536 else 6
         upstream_block = f'''use_middle_proxy = true
 me2dc_fallback = true
 me2dc_fast = true
@@ -589,7 +590,7 @@ middle_proxy_pool_size = {pool_size}'''
     return f'''[general]
 config_strict = true
 fast_mode = true
-tg_connect = 4
+tg_connect = {tg_connect}
 upstream_connect_retry_attempts = 2
 upstream_connect_budget_ms = 9000
 {upstream_block}
@@ -853,6 +854,9 @@ def render_nginx_http_map(telemt_port=18080, keepalive=64):
     if isinstance(keepalive, bool) or not isinstance(keepalive, int) or not 8 <= keepalive <= 1024:
         raise ValueError('keepalive 须在 8-1024 之间')
     return f'''# Managed by Telemt WEB v3.0 (http context)
+access_log off;
+server_tokens off;
+
 map $http_upgrade $telemt_connection_upgrade {{
     default upgrade;
     ''      '';
@@ -861,6 +865,8 @@ map $http_upgrade $telemt_connection_upgrade {{
 upstream telemt_web {{
     server 127.0.0.1:{telemt_port};
     keepalive {keepalive};
+    keepalive_requests 10000;
+    keepalive_timeout 75s;
 }}
 '''
 
@@ -891,11 +897,12 @@ def render_nginx_web_site(
     default_block = ''
     if enable_default_reject:
         default_block = '''server {
-    listen 443 ssl default_server;
+    listen 443 ssl default_server backlog=4096;
     server_name _;
     access_log off;
     server_tokens off;
     ssl_reject_handshake on;
+    return 421;
 }
 
 '''
@@ -913,12 +920,22 @@ server {{
     gzip on;
     gzip_types text/plain text/css application/json image/svg+xml application/javascript;
 
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
     root {decoy_webroot};
     index index.html;
 
     error_page 404 /404.html;
     location = /404.html {{
         internal;
+    }}
+
+    location ~* \\.(?:css|svg|ico|txt)$ {{
+        expires 1d;
+        add_header Cache-Control "public, max-age=86400";
+        add_header X-Content-Type-Options "nosniff" always;
+        try_files $uri =404;
     }}
 
     location / {{
@@ -935,14 +952,16 @@ server {{
     server_name {domain};
 
     access_log off;
-    error_log /var/log/nginx/telemt-web.error.log warn;
+    error_log /var/log/nginx/telemt-web.error.log error;
     server_tokens off;
     tcp_nodelay on;
+    keepalive_timeout 75s;
+    keepalive_requests 10000;
 
     ssl_certificate     {cert_path};
     ssl_certificate_key {key_path};
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ecdh_curve X25519:prime256v1:secp384r1;
+    ssl_ecdh_curve auto;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_prefer_server_ciphers off;
     ssl_buffer_size {ssl_buffer_size};
@@ -960,6 +979,7 @@ server {{
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $telemt_connection_upgrade;
 
+        proxy_socket_keepalive on;
         proxy_connect_timeout 5s;
         proxy_send_timeout {proxy_timeout_secs}s;
         proxy_read_timeout {proxy_timeout_secs}s;
@@ -2625,6 +2645,34 @@ def audit_web_endpoint(
     else:
         vectors['unknown_sni'] = {'status': 'pass', 'detail': f'未知 SNI 已安全拒绝（{unknown}）'}
 
+    # 2b. Valid SNI with mismatched Host header must not leak default nginx page
+    try:
+        st_hm, _, body_hm = _https_raw_request(
+            host, port, domain, 'GET', '/',
+            headers={'Host': 'mismatched-audit.invalid'},
+            cafile=cafile, timeout=timeout,
+        )
+        body_hm_txt = body_hm.decode('utf-8', 'ignore')
+        if st_hm == 200 or 'welcome to nginx' in body_hm_txt.lower():
+            vectors['host_mismatch'] = {
+                'status': 'fail',
+                'detail': f'伪造 Host 头暴露默认站点（status={st_hm}）',
+            }
+        elif st_hm in (400, 403, 404, 421):
+            vectors['host_mismatch'] = {
+                'status': 'pass',
+                'detail': f'伪造 Host 头已安全隔离（HTTP {st_hm}）',
+            }
+        else:
+            vectors['host_mismatch'] = {
+                'status': 'warn',
+                'detail': f'伪造 Host 头返回非预期状态码（HTTP {st_hm}）',
+            }
+    except (ConnectionResetError, BrokenPipeError, EOFError, ssl.SSLError):
+        vectors['host_mismatch'] = {'status': 'pass', 'detail': '伪造 Host 头连接已安全关闭'}
+    except (OSError, ValueError) as exc:
+        vectors['host_mismatch'] = {'status': 'fail', 'detail': f'伪造 Host 头探测失败：{exc}'}
+
     # 3. Decoy parity: GET /, random path, and bogus ?bridge=<43 chars>
     fake_cap = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode('ascii')
     rand_path = f'/probe-{secrets.token_hex(6)}'
@@ -2774,6 +2822,7 @@ def main(argv=None):
         labels = {
             'tls_profile': '1. TLS 配置与双 ALPN',
             'unknown_sni': '2. 未知 SNI 拒绝握手',
+            'host_mismatch': '2b. 伪造 Host 头隔离',
             'decoy_parity': '3. 伪装站一致性',
             'carrier_unauth_oracle': '4. 未认证载体零 Oracle',
             'port80_closed': '5. TCP 80 关闭检查',
@@ -3932,7 +3981,7 @@ def _format_digest(cfg, samples, cert_days, disk_pct, kind, now):
         f"{cfg['name']} · Telemt WEB {title}\n"
         f"本机可用率：{avail}（采样 {total} 次）\n"
         f"平均活跃会话：{avg_sess}\n"
-        f"通配符证书剩余：{cert_s}\n"
+        f"TLS 证书剩余：{cert_s}\n"
         f"系统盘占用：{disk_pct:.1f}%"
     )
 
@@ -4089,7 +4138,7 @@ def run_tick(
             _enqueue(
                 state,
                 f'cert-{ts}',
-                f"{node_name} · 通配符证书到期{lvl}\n剩余：{cert_days} 天\n请检查：a cert status",
+                f"{node_name} · TLS 证书到期{lvl}\n剩余：{cert_days} 天\n请检查：a cert status",
                 ts,
                 priority=1,
             )
@@ -4707,6 +4756,28 @@ render_and_apply_nginx() {
     fi
     die "Nginx 配置校验失败，已回滚原有站点配置。"
   fi
+  if [[ -f /etc/nginx/nginx.conf ]] && grep -qE '^[[:space:]]*worker_connections[[:space:]]+768;' /etc/nginx/nginx.conf; then
+    local conf_bak
+    conf_bak=$(mktemp)
+    cp -a -- /etc/nginx/nginx.conf "$conf_bak"
+    sed -i -E 's/^([[:space:]]*worker_connections[[:space:]]+)768;/\14096;/' /etc/nginx/nginx.conf
+    if ! nginx -t >/dev/null 2>&1; then
+      mv -f -- "$conf_bak" /etc/nginx/nginx.conf
+    else
+      rm -f -- "$conf_bak"
+    fi
+  fi
+  if [[ -d /etc/systemd/system ]]; then
+    local dropin='/etc/systemd/system/nginx.service.d/telemt-web.conf'
+    if [[ ! -f $dropin ]] || ! grep -q 'LimitNOFILE=65535' "$dropin"; then
+      mkdir -p -- /etc/systemd/system/nginx.service.d
+      printf '[Service]\nLimitNOFILE=65535\n' >"$dropin"
+      chmod 0644 -- "$dropin"
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
   if [[ -n $old_site ]]; then rm -f -- "$old_site"; fi
   if systemctl is-active --quiet nginx; then
     systemctl reload nginx
@@ -4957,6 +5028,17 @@ resolve_core_binary() {
 }
 
 apply_sysctl_and_firewall() {
+  local ram_mb=${WEB_RAM_MB:-0}
+  if [[ ! $ram_mb =~ ^[0-9]+$ ]] || (( ram_mb < 256 )); then
+    ram_mb=$(detect_ram_mb)
+  fi
+  local buf_max=16777216 netdev_backlog=16384 syn_backlog=8192
+  if (( ram_mb <= 1200 )); then
+    buf_max=8388608
+    netdev_backlog=8192
+    syn_backlog=4096
+  fi
+
   mkdir -p -- "$(dirname -- "$TDH_WEB_MODULES_FILE")"
   cat >"$TDH_WEB_MODULES_FILE" <<'EOF'
 tcp_bbr
@@ -4965,10 +5047,20 @@ EOF
   modprobe tcp_bbr >/dev/null 2>&1 || true
   modprobe sch_fq >/dev/null 2>&1 || true
 
-  cat >"$TDH_WEB_SYSCTL_FILE" <<'EOF'
+  cat >"$TDH_WEB_SYSCTL_FILE" <<EOF
 # Managed by Telemt WEB v3.0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = ${buf_max}
+net.core.wmem_max = ${buf_max}
+net.ipv4.tcp_rmem = 4096 131072 ${buf_max}
+net.ipv4.tcp_wmem = 4096 65536 ${buf_max}
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = ${netdev_backlog}
+net.ipv4.tcp_max_syn_backlog = ${syn_backlog}
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_keepalive_time = 120
@@ -4981,6 +5073,9 @@ net.ipv4.tcp_slow_start_after_idle = 0
 vm.swappiness = 10
 EOF
   sysctl --system >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now chrony >/dev/null 2>&1 || true
+  fi
 
   local ssh_ports p ssh_rules=''
   ssh_ports=$(detect_ssh_ports)
@@ -5790,7 +5885,8 @@ cmd_uninstall() {
   systemctl disable --now "$TDH_WEB_UNIT_NAME" >/dev/null 2>&1 || true
   rm -f -- "$TDH_WEB_UNIT" "$TDH_WEB_WATCH_SERVICE" "$TDH_WEB_WATCH_TIMER" \
     "$TDH_WEB_NGINX_ENABLED" "$TDH_WEB_NGINX_SITE" "$TDH_WEB_NGINX_MAP" \
-    "$TDH_WEB_SYSCTL_FILE" "$TDH_WEB_MODULES_FILE"
+    "$TDH_WEB_SYSCTL_FILE" "$TDH_WEB_MODULES_FILE" \
+    /etc/systemd/system/nginx.service.d/telemt-web.conf
   nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
   systemctl daemon-reload
   ok "已停止服务并移除运行单元。"
